@@ -15,7 +15,10 @@ The databases get a new version of the schema. The server and the Worker migrate
 - Large requests share 256 MiB of memory, so a burst of them cannot end the server
 - `stepwell-server migrate` does not hold up running servers while it waits for a backup
 - A server with many finished graphs needs less memory and fewer open files
-- Higher throughput: SQLite compiles each statement once, and a transaction on PostgreSQL or MySQL needs fewer round trips
+- A slow sink gets events as fast as it accepts them. On a shared database, pushes that wait longer than 20 seconds are still repeated a minute later
+- On Cloudflare, units that do not answer no longer keep the others from being checked
+- A transaction on PostgreSQL or MySQL needs fewer round trips. If the database is a millisecond away, this gives 10% to 20% more tasks per second. If it runs on the same computer, the difference is small
+- SQLite compiles each statement only once
 - The compiler and tests with real databases check all SQL statements
 
 ## 0.1.0
