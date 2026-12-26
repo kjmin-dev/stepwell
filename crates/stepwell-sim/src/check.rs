@@ -6,7 +6,7 @@ use stepwell_core::graph::TaskSpec;
 use stepwell_core::hash::{Hash, inputs_hash};
 use stepwell_core::memory::{GraphData, Memory, PoolData};
 use stepwell_core::model::{
-    AttemptState, Condition, GraphRow, GraphState, Outcome, PoolRow, PoolState, TaskState,
+    AttemptState, Condition, GraphRow, GraphState, Outcome, PoolRow, PoolState, TaskRow, TaskState,
 };
 use stepwell_core::pool;
 use stepwell_core::{Name, UnitId};
@@ -120,6 +120,10 @@ pub(crate) fn graph(memory: &Memory, unit: &UnitId) -> Result<(), String> {
             "open_tasks is {}, but {open} tasks are open",
             graph.open_tasks
         ));
+    }
+    let was_open = |task: &TaskRow| task.state == TaskState::Canceled;
+    if graph.state == GraphState::Canceled && !data.tasks.values().any(was_open) {
+        return Err("the graph was canceled after all of its tasks had finished".into());
     }
     let live = data
         .attempts

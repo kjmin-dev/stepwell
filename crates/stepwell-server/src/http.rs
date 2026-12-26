@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::body::{Body, Bytes, to_bytes};
-use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Version, header};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
+use futures_util::StreamExt;
 use stepwell_core::graph::{self, Graph};
 use stepwell_core::pool::Pool;
 use stepwell_core::view::{Query, View};
@@ -19,9 +20,15 @@ use stepwell_protocol::{Claimed, ErrorCode, REQUEST_ID_HEADER, RUN_TOKEN_HEADER}
 use tokio::sync::SemaphorePermit;
 
 use crate::engine::Engine;
+use crate::listener::Connection;
 
 /// How often a waiting request looks for events of other instances.
 const POLL: Duration = Duration::from_millis(500);
+
+/// Longest time without any new part of a body.
+const BODY_PAUSE: Duration = Duration::from_secs(30);
+/// Bytes of a body that have to arrive in each second after that time, on average.
+const BODY_RATE: usize = 1_024;
 
 /// The router of the public protocol.
 pub fn public(engine: Arc<Engine>) -> Router {
@@ -67,7 +74,12 @@ fn request_id(headers: &HeaderMap) -> String {
     )
 }
 
-async fn handle(State(engine): State<Arc<Engine>>, request: Request<Body>) -> HttpResponse {
+async fn handle(
+    State(engine): State<Arc<Engine>>,
+    ConnectInfo(connection): ConnectInfo<Connection>,
+    request: Request<Body>,
+) -> HttpResponse {
+    let _handling = connection.handle(request.version() == Version::HTTP_2);
     // A shutdown waits until the answer is ready.
     let _working = engine.working();
     let started = Instant::now();
@@ -159,7 +171,27 @@ async fn read_body(headers: &HeaderMap, body: Body) -> Result<Bytes, ApiError> {
     if length.is_some_and(|length| length > MAX_BODY) {
         return Err(too_large());
     }
-    to_bytes(body, MAX_BODY).await.map_err(|_| too_large())
+    let mut bytes = Vec::with_capacity(length.unwrap_or(0));
+    let mut parts = body.into_data_stream();
+    let started = tokio::time::Instant::now();
+    loop {
+        // Slow connections are fine, but a client that is gone must not hold its place.
+        let seconds = u64::try_from(bytes.len() / BODY_RATE).unwrap_or(0);
+        let by_rate = started + BODY_PAUSE + Duration::from_secs(seconds);
+        let deadline = by_rate.min(tokio::time::Instant::now() + BODY_PAUSE);
+        let part = tokio::time::timeout_at(deadline, parts.next()).await;
+        let part = part.map_err(|_| {
+            ApiError::new(ErrorCode::RequestTimeout, "the body did not arrive in time")
+        })?;
+        let Some(part) = part else {
+            return Ok(bytes.into());
+        };
+        let part = part.map_err(|_| ApiError::invalid("the body is not complete"))?;
+        if bytes.len() + part.len() > MAX_BODY {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&part);
+    }
 }
 
 #[allow(
@@ -418,4 +450,50 @@ async fn claim(
         outcome.waited = started.elapsed();
     }
     Ok(Response::json(200, &Claimed { attempts }))
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::stream;
+
+    use super::*;
+
+    async fn part(
+        left: usize,
+        bytes: usize,
+        pause: Duration,
+    ) -> Option<(std::io::Result<Vec<u8>>, usize)> {
+        tokio::time::sleep(pause).await;
+        (left > 0).then(|| (Ok(vec![b'1'; bytes]), left - 1))
+    }
+
+    /// A body that consists of equal parts with a pause before each one.
+    fn slow(parts: usize, bytes: usize, pause: Duration) -> Body {
+        let parts = stream::unfold(parts, move |left| part(left, bytes, pause));
+        Body::from_stream(parts)
+    }
+
+    async fn read_slowly(body: Body) -> Result<usize, ErrorCode> {
+        let headers = [(header::CONTENT_TYPE, "application/json")];
+        let headers = headers.map(|(name, value)| (name, HeaderValue::from_static(value)));
+        let result = read_body(&HeaderMap::from_iter(headers), body).await;
+        result.map(|bytes| bytes.len()).map_err(|error| error.code)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_may_be_slow_but_has_to_make_progress() {
+        let second = Duration::from_secs(1);
+        // This takes more than an hour.
+        let steady = slow(4_000, 2_000, second);
+        assert_eq!(read_slowly(steady).await, Ok(8_000_000));
+        let stuck = slow(1, 100_000, second).into_data_stream();
+        let stuck = Body::from_stream(stuck.chain(stream::pending()));
+        assert_eq!(read_slowly(stuck).await, Err(ErrorCode::RequestTimeout));
+        let started = tokio::time::Instant::now();
+        let trickle = slow(10_000, 1, second);
+        assert_eq!(read_slowly(trickle).await, Err(ErrorCode::RequestTimeout));
+        assert_eq!(started.elapsed().as_secs(), BODY_PAUSE.as_secs());
+        let large = slow(9, 1 << 20, second);
+        assert_eq!(read_slowly(large).await, Err(ErrorCode::TooLarge));
+    }
 }

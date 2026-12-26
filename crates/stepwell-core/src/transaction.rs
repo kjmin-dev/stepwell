@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::constants::FOLLOW_UP_ROWS;
+use crate::constants::{FOLLOW_UP_ROWS, TIMER_ROWS};
 use crate::{Millis, Name};
 
 /// Which kind of state machine an ID belongs to.
@@ -62,6 +62,8 @@ pub struct Context {
     pub token_key: u32,
     /// Changed rows after which follow-ups move to the next transaction. Tests lower it.
     pub follow_up_rows: usize,
+    /// Rows that one timer event handles. Tests lower it.
+    pub timer_rows: u32,
 }
 
 impl Context {
@@ -72,6 +74,7 @@ impl Context {
             random,
             token_key,
             follow_up_rows: FOLLOW_UP_ROWS,
+            timer_rows: TIMER_ROWS,
         }
     }
 

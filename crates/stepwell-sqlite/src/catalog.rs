@@ -104,7 +104,8 @@ pub fn put_pool<C: Connection>(
     Ok(())
 }
 
-/// Removes a graph up to an incarnation, unless it is being submitted again.
+/// Removes a graph up to an incarnation. If it is being submitted again, only the announcement
+/// stays.
 ///
 /// # Errors
 ///
@@ -125,6 +126,11 @@ pub fn remove_graph<C: Connection>(
             up_to.into(),
             (now - GRACE).into(),
         ],
+    )?;
+    db.execute(
+        "UPDATE graph_entry SET incarnation = 0 \
+         WHERE namespace = ?1 AND graph_id = ?2 AND incarnation <= ?3",
+        &[namespace.into(), graph.into(), up_to.into()],
     )?;
     Ok(())
 }
@@ -172,7 +178,8 @@ pub fn due<C: Connection>(
     Ok(units)
 }
 
-/// Stores when a unit has to be checked next.
+/// Stores when a unit that exists has to be checked next. The host may have stopped after it stored
+/// a submission and before it entered the graph, so this also stores the incarnation of a graph.
 ///
 /// # Errors
 ///
@@ -180,24 +187,26 @@ pub fn due<C: Connection>(
 pub fn set_check<C: Connection>(
     db: &C,
     unit: &UnitId,
+    incarnation: Option<Millis>,
     check_at: Millis,
 ) -> Result<(), Error<C::Error>> {
-    let sql = match unit.kind {
-        UnitKind::Graph => {
-            "UPDATE graph_entry SET check_at = ?3 WHERE namespace = ?1 AND graph_id = ?2"
-        }
-        UnitKind::Pool => {
-            "UPDATE pool_entry SET check_at = ?3 WHERE namespace = ?1 AND pool_id = ?2"
-        }
-    };
-    db.execute(
-        sql,
-        &[
-            unit.namespace.as_str().into(),
-            unit.name.as_str().into(),
-            check_at.into(),
-        ],
-    )?;
+    let (namespace, name) = (unit.namespace.as_str().into(), unit.name.as_str().into());
+    match unit.kind {
+        UnitKind::Graph => db.execute(
+            "UPDATE graph_entry SET check_at = ?3, incarnation = max(incarnation, ?4) \
+             WHERE namespace = ?1 AND graph_id = ?2",
+            &[
+                namespace,
+                name,
+                check_at.into(),
+                incarnation.unwrap_or(0).into(),
+            ],
+        )?,
+        UnitKind::Pool => db.execute(
+            "UPDATE pool_entry SET check_at = ?3 WHERE namespace = ?1 AND pool_id = ?2",
+            &[namespace, name, check_at.into()],
+        )?,
+    }
     Ok(())
 }
 
@@ -214,7 +223,8 @@ pub fn all<C: Connection>(db: &C) -> Result<Vec<UnitId>, Error<C::Error>> {
     Ok(units.into_iter().map(|(unit, _)| unit).collect())
 }
 
-/// Graphs of a namespace after the given ID, in the order of their IDs.
+/// Graphs of a namespace after the given ID, in the order of their IDs. Submissions that are only
+/// announced are not among them, because they may be refused.
 ///
 /// # Errors
 ///
@@ -226,7 +236,8 @@ pub fn graphs<C: Connection>(
     limit: u32,
 ) -> Result<Vec<Entry>, Error<C::Error>> {
     let sql = "SELECT graph_id, incarnation, owner FROM graph_entry \
-               WHERE namespace = ?1 AND graph_id > ?2 ORDER BY graph_id LIMIT ?3";
+               WHERE namespace = ?1 AND graph_id > ?2 AND incarnation > 0 \
+               ORDER BY graph_id LIMIT ?3";
     read(
         db,
         sql,

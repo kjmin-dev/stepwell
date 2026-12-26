@@ -18,7 +18,8 @@ use stepwell_protocol::GraphEntry;
 use stepwell_sqlite::catalog::{self, Entry};
 use stepwell_sqlite::schema::{self, Kind};
 use stepwell_sqlite::{
-    Stored, granted, identity, interrupted_push, read_pool, transact, transact_absent, view,
+    Stored, granted, identity, incarnation, interrupted_push, read_pool, transact, transact_absent,
+    view,
 };
 use tokio::sync::{Semaphore, oneshot};
 
@@ -62,6 +63,8 @@ struct Change {
 /// What a unit has to do after a restart.
 #[derive(Default)]
 pub struct Woken {
+    /// The incarnation of a graph.
+    pub incarnation: Option<Millis>,
     /// Attempts that nobody has started.
     pub offers: Vec<Dispatch>,
     /// The time of the timer.
@@ -353,6 +356,7 @@ impl Files {
                 }
                 Ok(Some(match id.kind {
                     UnitKind::Graph => Woken {
+                        incarnation: incarnation(database)?,
                         offers: granted(database)?,
                         wake_at: Graph::wake_at(database)?,
                         push: interrupted_push(database)?,
@@ -474,10 +478,17 @@ impl Files {
             .await
     }
 
-    /// Stores when a unit has to be checked next.
-    pub async fn set_check(&self, id: UnitId, check_at: Millis) -> Result<()> {
-        self.change(false, move |db| Ok(catalog::set_check(db, &id, check_at)?))
-            .await
+    /// Stores when a unit that exists has to be checked next.
+    pub async fn set_check(
+        &self,
+        id: UnitId,
+        incarnation: Option<Millis>,
+        check_at: Millis,
+    ) -> Result<()> {
+        self.change(false, move |db| {
+            Ok(catalog::set_check(db, &id, incarnation, check_at)?)
+        })
+        .await
     }
 
     async fn catalog<T: Send + 'static>(
@@ -518,6 +529,8 @@ impl Files {
         after: String,
         limit: u32,
     ) -> Result<Vec<GraphEntry>> {
+        // Graphs whose submission was confirmed may still be on their way to the catalog.
+        self.change(true, |_| Ok(())).await?;
         self.catalog(move |db| {
             let entries = catalog::graphs(db, &namespace, &after, limit)?.into_iter();
             Ok(entries

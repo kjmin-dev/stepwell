@@ -12,14 +12,14 @@ use stepwell_core::columns::Value;
 
 use crate::Error;
 use crate::batch::{Param, Statement, Write};
-use crate::driver::{Options, Row};
+use crate::driver::{KEEPALIVE, Options, Row, answer};
 use crate::error::Result;
 use crate::tables::Kind;
 
 /// Size at which a text is sent. The server accepts at least 16 MiB.
 const TEXT: usize = 4 << 20;
-/// Size at which the rows of an insert are continued in another statement.
-const INSERT: usize = 1 << 20;
+/// Size at which rows are continued in another statement.
+const ROWS: usize = 1 << 20;
 /// From this number of rows on, an update joins a list of rows.
 const JOINED: usize = 8;
 
@@ -45,10 +45,12 @@ impl From<mysql_async::Error> for Error {
             mysql_async::Error::Server(error) => {
                 let message = format!("{} ({})", error.message, error.code);
                 match error.code {
-                    // Duplicate key, lock timeout and deadlock.
-                    1062 | 1205 | 1213 => Self::Conflict(message),
-                    // Too many connections, and shutdown.
-                    1040 | 1053 | 1203 => Self::Unavailable(message),
+                    // Duplicate key, lock timeout, deadlock, and a conflict in a replication group.
+                    1062 | 1205 | 1213 | 3101 => Self::Conflict(message),
+                    // Too many connections, shutdown, and a connection that the server has closed.
+                    // The last three mean that the server accepts no writes. It is probably not
+                    // the primary any more, so a new connection may help.
+                    1040 | 1053 | 1203 | 4031 | 1290 | 1836 | 3100 => Self::Unavailable(message),
                     _ => Self::Failed(message),
                 }
             }
@@ -63,7 +65,9 @@ impl Connector {
     pub fn new(options: &Options) -> Result<Self> {
         let opts = Opts::from_url(&options.url)
             .map_err(|error| Error::Unsuitable(format!("the address is invalid: {error}")))?;
+        let keepalive = opts.tcp_keepalive().unwrap_or(KEEPALIVE);
         let mut builder = OptsBuilder::from_opts(opts)
+            .tcp_keepalive(Some(keepalive))
             .tcp_nodelay(true)
             .prefer_socket(false)
             .stmt_cache_size(0)
@@ -212,14 +216,14 @@ impl Batch<'_> {
         }
         let sql = std::mem::take(&mut self.sql);
         let sql = sql.trim_end_matches(';');
-        let mut answer = self.connection.query_iter(sql).await?;
+        let mut results = answer(self.connection.query_iter(sql)).await?;
         for is_result in self.results.drain(..) {
-            let rows: Vec<mysql_async::Row> = answer.collect().await?;
+            let rows: Vec<mysql_async::Row> = answer(results.collect()).await?;
             if is_result {
                 self.out.push(rows.into_iter().map(Row::Mysql).collect());
             }
         }
-        answer.drop_result().await?;
+        answer(results.drop_result()).await?;
         Ok(())
     }
 
@@ -227,9 +231,10 @@ impl Batch<'_> {
         let table = write.table;
         let columns = write.columns.join(", ");
         let number = parent.map_or_else(String::new, |_| format!("{}, ", table.parent));
-        let mut start = 0;
+        let (mut is_first, mut start) = (true, 0);
         for (index, row) in write.rows.iter().enumerate() {
-            if index == start {
+            if is_first {
+                start = self.sql.len();
                 let _ = write!(
                     self.sql,
                     "INSERT INTO {} ({number}{columns}) VALUES ",
@@ -238,11 +243,10 @@ impl Batch<'_> {
             } else {
                 self.sql.push(',');
             }
-            let before = self.sql.len();
             push_row(&mut self.sql, parent, row);
             let is_last = index + 1 == write.rows.len();
-            let size = (self.sql.len() - before) * (index + 1 - start);
-            if is_last || size >= INSERT {
+            is_first = is_last || self.sql.len() - start >= ROWS;
+            if is_first {
                 if write.kind == Kind::Upsert {
                     self.sql.push_str(" AS v ON DUPLICATE KEY UPDATE ");
                     let changing = write
@@ -255,7 +259,6 @@ impl Batch<'_> {
                     }
                 }
                 self.end(is_last).await?;
-                start = index + 1;
             }
         }
         Ok(())
@@ -292,13 +295,18 @@ impl Batch<'_> {
             }
             return Ok(());
         }
-        let parts = write.rows.chunks(1_000);
-        let count = parts.len();
-        for (index, rows) in parts.enumerate() {
+        let mut rows = write.rows.iter().peekable();
+        while rows.peek().is_some() {
+            let start = self.sql.len();
             let _ = write!(self.sql, "UPDATE {} t JOIN (VALUES ", table.name);
-            for (index, row) in rows.iter().enumerate() {
-                self.sql.push_str(if index > 0 { ",ROW" } else { "ROW" });
+            let mut comma = "";
+            for row in rows.by_ref().take(1_000) {
+                let _ = write!(self.sql, "{comma}ROW");
                 push_row(&mut self.sql, None, row);
+                comma = ",";
+                if self.sql.len() - start >= ROWS {
+                    break;
+                }
             }
             let columns = write.columns.join(", ");
             let _ = write!(
@@ -312,7 +320,7 @@ impl Batch<'_> {
                 }
                 // Without this, MySQL would compare names in the character set of the connection,
                 // where upper and lower case are equal.
-                if matches!(rows[0][column], Value::Text(_)) {
+                if matches!(write.rows[0][column], Value::Text(_)) {
                     let _ = write!(
                         self.sql,
                         " AND t.{name} = CONVERT(v.{name} USING ascii) COLLATE ascii_bin"
@@ -331,7 +339,7 @@ impl Batch<'_> {
                 let comma = if index > 0 { ", " } else { "" };
                 let _ = write!(self.sql, "{comma}t.{name} = v.{name}");
             }
-            self.end(index + 1 == count).await?;
+            self.end(rows.peek().is_none()).await?;
         }
         Ok(())
     }
@@ -446,5 +454,22 @@ mod tests {
             "a = CONVERT(x'61273b2044524f50205441424c45207461736b3b202d2d' USING utf8mb4) \
              b = 'a/b:c-1.x_y' c IN (1,2) d IN (NULL) AND e = x'0027' AND f IN (SELECT 1);"
         );
+    }
+
+    #[test]
+    fn a_server_that_accepts_no_writes_is_not_available() {
+        for (code, is_unavailable) in [(1290, true), (1836, true), (3100, true), (1064, false)] {
+            let error = mysql_async::ServerError {
+                code,
+                message: String::new(),
+                state: "HY000".into(),
+            };
+            let error = Error::from(mysql_async::Error::Server(error));
+            assert_eq!(
+                matches!(error, Error::Unavailable(_)),
+                is_unavailable,
+                "{code}"
+            );
+        }
     }
 }

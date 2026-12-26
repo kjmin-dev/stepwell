@@ -184,7 +184,7 @@ impl CatalogUnit {
             let Some((unit, woken)) = check else { continue };
             if woken.exists || unit.kind == UnitKind::Pool {
                 let next = catalog::next_check(now(), woken.wake_at);
-                catalog::set_check(database, &unit, next).map_err(failed)?;
+                catalog::set_check(database, &unit, woken.incarnation, next).map_err(failed)?;
             } else {
                 // A graph that was submitted a moment ago may exist by now.
                 let up_to = started - catalog::GRACE;

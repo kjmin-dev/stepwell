@@ -508,6 +508,7 @@ impl<'a> World<'a> {
         let token_key = 1 + u32::try_from(self.rng.below(3)).unwrap_or(0);
         let mut context = Context::new(self.now, self.rng.next(), token_key);
         context.follow_up_rows = self.config.follow_up_rows;
+        context.timer_rows = self.config.timer_rows;
         context
     }
 

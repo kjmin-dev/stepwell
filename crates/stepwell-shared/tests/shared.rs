@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use stepwell_core::graph::{self, Graph};
+use stepwell_core::graph::{self, Graph, TaskSpec};
 use stepwell_core::memory::{Committed, GraphData, PoolData};
 use stepwell_core::pool::{self, Pool, Settings};
 use stepwell_core::{Context, Name, UnitId, UnitKind};
@@ -228,5 +228,86 @@ async fn an_interrupted_migration_continues() {
             assert_eq!(migrate(&options).await.unwrap(), 0);
             Shared::new(&options).unwrap().check().await.unwrap();
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_large_payloads_change_in_one_transaction() {
+    for server in servers() {
+        if server.starts_with("postgres") {
+            // Its statements are not text and have no limit that matters.
+            continue;
+        }
+        let options = create(&server).await;
+        migrate(&options).await.unwrap();
+        let shared = Shared::new(&options).unwrap();
+        let id = UnitId::graph(name("n"), name("g"));
+        // In hexadecimal, all payloads together have more bytes than MySQL accepts by default.
+        let tasks = |byte: u8| -> Vec<TaskSpec> {
+            let task = |number| TaskSpec {
+                key: name(&format!("t{number}")),
+                kind: name("k"),
+                pool: name("p"),
+                class: 0,
+                max_tries: 1,
+                max_attempts: 50,
+                after: Vec::new(),
+                payload: vec![byte; 64 << 10].into(),
+            };
+            (0..520).map(task).collect()
+        };
+        let submission = graph::Submission {
+            owner: name("o"),
+            sink: None,
+            retain_ms: 0,
+            tasks: tasks(b'1'),
+        };
+        let amendment = graph::Amendment {
+            base_revision: 1,
+            put: tasks(b'2'),
+            remove: Vec::new(),
+            rerun: Vec::new(),
+        };
+        for event in [
+            graph::Event::Submit(submission),
+            graph::Event::Amend(amendment),
+        ] {
+            let committed = shared.transact::<Graph>(&id, &[event], 1, 1).await.unwrap();
+            assert!(matches!(
+                committed.replies[..],
+                [graph::Reply::Applied { .. }]
+            ));
+        }
+        let data = shared.dump_graph(&id).await.unwrap();
+        assert!(data.bodies.values().all(|body| body.payload[0] == b'2'));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_of_postgres_counts_as_unavailable() {
+    for server in servers() {
+        if server.starts_with("mysql") {
+            continue;
+        }
+        let options = create(&server).await;
+        migrate(&options).await.unwrap();
+        // The setting applies to the connections of this test only.
+        let url = format!(
+            "{}?options=-c%20default_transaction_read_only%3Don",
+            options.url
+        );
+        let shared = Shared::new(&Options { url, ..options }).unwrap();
+        let id = UnitId::pool(name("n"), name("p"));
+        let settings = Settings {
+            route: name("r"),
+            capacity: 1,
+            max_attempt_ms: 60_000,
+            reserved: Vec::new(),
+            max_per_owner: None,
+        };
+        let event = [pool::Event::Configure(settings)];
+        let error = shared.transact::<Pool>(&id, &event, 1, 1).await;
+        let error = error.map(drop).unwrap_err();
+        assert!(matches!(error, Error::Unavailable(_)), "{error}");
     }
 }

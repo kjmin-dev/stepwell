@@ -195,7 +195,7 @@ fn the_catalog_finds_units_that_are_overdue() {
     assert_eq!(first.kind, UnitKind::Graph);
     let next = catalog::next_check(400_000, Some(900_000));
     assert_eq!(next, 1_200_000);
-    catalog::set_check(&db, &first, next).unwrap();
+    catalog::set_check(&db, &first, Some(1), next).unwrap();
     assert_eq!(due(2_000 + catalog::GRACE), "p b");
     // An amendment brings the check forward again.
     catalog::put_graph(&db, "n", &entry("a", 1), 10_000).unwrap();
@@ -257,16 +257,23 @@ fn an_announced_graph_is_not_forgotten() {
     put("first", 1_001, 1_600);
     // The first graph is deleted while the second submission is on its way.
     remove(1_001, 2_001);
-    assert_eq!(listed().len(), 1);
+    assert_eq!(listed(), []);
     put("second", 2_002, 2_000);
     remove(1_001, 2_003);
     assert_eq!(listed(), [entry("second", 2_002)]);
     remove(2_002, 2_004);
     assert_eq!(listed(), []);
     // A submission that was refused leaves an entry, which the sweep removes later.
+    let is_entered = || !catalog::all(&db).unwrap().is_empty();
     announce("third", 3_000);
     remove(3_000, 3_001);
-    assert_eq!(listed().len(), 1);
-    remove(3_000, 3_000 + catalog::GRACE);
+    assert!(is_entered());
     assert_eq!(listed(), []);
+    remove(3_000, 3_000 + catalog::GRACE);
+    assert!(!is_entered());
+    // If the host stops before it enters a graph, the sweep does it.
+    announce("fourth", 4_000);
+    assert_eq!(listed(), []);
+    catalog::set_check(&db, &unit, Some(4_001), 5_000).unwrap();
+    assert_eq!(listed(), [entry("fourth", 4_001)]);
 }

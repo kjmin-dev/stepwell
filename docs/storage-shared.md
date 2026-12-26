@@ -49,6 +49,15 @@ The lock needs `graph_no` or `pool_no`, so each instance remembers the numbers o
 
 Events that arrive during a transaction of the same graph or pool share the next one, as described in [core.md](core.md#several-events-in-one-transaction).
 
+### Lost connections
+
+After a failover, the old host may be gone without closing its connections, or it may still answer but refuse to write.
+
+- PostgreSQL cancels a statement after 30 seconds, and both databases stop waiting for a lock after 10 seconds. If a statement has no answer after 40 seconds, the server therefore gives up the connection. Each statement has this time for itself, so a large submission can take longer. A rollback has 5 seconds. Only migrations wait without a limit.
+- An error that says that the database is read-only counts as a lost connection (`25006` on PostgreSQL; `1290`, `1836`, and `3100` on MySQL).
+- When a connection is lost, the server closes the idle ones too, and does not use those again that are busy at that moment. The next transactions open new connections, which lead to the new primary. Requests get the error `overloaded` in the meantime.
+- TCP keepalive checks a connection after 30 seconds without traffic, unless the address of the database contains another value.
+
 ## Timers
 
 `graph.wake_at` and `pool.wake_at` store the earliest timestamp at which each graph or pool has work due, and every transition transaction keeps them updated. Twice per second, each instance polls for due rows:
@@ -110,7 +119,7 @@ Once the [core](core.md#settle) decides that a deleted graph is no longer needed
 | Index for ready tasks | Partial index covering only ready tasks | Composite index placing `state` ahead of scheduling columns, since MySQL lacks partial indexes |
 | Insert or update | `ON CONFLICT … DO UPDATE` | `ON DUPLICATE KEY UPDATE` |
 | Returning changed rows | Omits `RETURNING` so both backends follow the same query flow | Clause not supported |
-| Writing many rows | Arrays with `unnest` | Lists of rows in statements of about 1 MiB; `max_allowed_packet` has to be at least 16 MiB |
+| Writing many rows | Arrays with `unnest` | Lists of rows in statements of about 1 MiB, up to 5 MiB in one text; `max_allowed_packet` has to be at least 16 MiB |
 | Free space for updates | `fillfactor = 80` on frequently updated tables | Not needed |
 
 Neither schema uses foreign keys: each graph or pool has a single writer that maintains references in its own transactions, and foreign-key checks would add extra lock overhead on every insert.

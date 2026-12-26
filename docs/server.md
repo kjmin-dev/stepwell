@@ -90,6 +90,8 @@ The server uses [Tokio](https://tokio.rs) and [axum](https://github.com/tokio-rs
 
 Storage uses `rusqlite` (with bundled SQLite), `tokio-postgres` (which can send multiple statements without waiting for each response), and `mysql_async`.
 
+If a bug interrupts a transaction, the callers that wait for it get the error `internal`, and the graph or pool is woken again one second later.
+
 ### With SQLite
 
 The data directory has this layout:
@@ -105,6 +107,7 @@ pools/<first two digits>/<SHA-256 of "namespace|pool">.db
 - Transactions run on blocking threads, at most 64 at the same time. A database is closed after 60 seconds without an event. At most 512 databases are open at a time. If more are needed, the server closes the one that has been idle the longest.
 - Changes to the catalog are collected and written by one thread. A submission is confirmed only after the graph is in the catalog.
 - Timers are kept in memory, ordered by time. At startup, the server reads the timers of every unit in the catalog, 50 units at a time. The sweep is the same as on Cloudflare.
+- Time never goes backwards. If the system clock is set back, the time of the server continues at half the speed until the system clock has caught up. Leases and timers last up to twice as long during that time, which is safe.
 - Attempts waiting for an executor are kept in memory for each route, ordered by class and age. They are lost when the server stops. At startup, the server therefore offers all granted attempts again and repeats pushes that were interrupted, before it accepts requests.
 
 ### With a shared database
@@ -119,11 +122,24 @@ If the database does not answer when a server starts, the server tries again for
 
 When a graph sends a report, the same instance runs the transaction of the pool and then the transactions of the graphs that receive slots.
 
-At most 256 pushes are on their way at the same time, and 64 to one sink, so a slow sink does not delay the others. A push that does not get its turn within 20 seconds counts as failed and is repeated later.
-
 If an instance crashes while it sends events to a sink, the events are sent again after one minute, because the other instances cannot know whether it is still working.
 
+### Pushing events
+
+At most 256 pushes are on their way at the same time, and at most 64 to one sink. A sink that hangs keeps its places for up to 30 seconds, so three rules make sure that it does not delay the others, also in other namespaces:
+
+1. A sink can start another push only if it has fewer than half as many on their way as there are free places. Some places therefore stay free for sinks that have none.
+2. After three failures in a row, a sink has at most two pushes on their way until it accepts one, and all such sinks together have at most 64.
+3. A free place goes to the sink with the fewest pushes on their way, and then to the one that has waited longest.
+
+A push waits up to 20 seconds for its turn. If its sink is failing, it then counts as failed for the graph, which waits longer before the next one. Otherwise the sink is not to blame: the graph hears nothing and repeats the push one minute after the last one. Neither case counts in `stepwell_push_failures_total`, because nothing was sent.
+
 ### Overload
+
+A client that is gone must not hold a place forever:
+
+- The headers of a request have to arrive within 30 seconds after its first byte. Otherwise the server closes the connection. A connection without a request may stay open.
+- A body can be slow, but it has to make progress: at most 30 seconds may pass without new data, and after the first 30 seconds, at least 1 KiB per second has to arrive on average. Otherwise the answer is 408 with code `request_timeout`.
 
 A request that exceeds `limits.requests` or waits more than 5 seconds for a database connection receives 503 with code `overloaded` and `Retry-After: 1`. When `limits.waiting_requests` is reached, further `claim` and `events` requests return immediately, as if `wait_ms` were 0. The SDK then pauses for up to 5 seconds between its requests.
 
@@ -141,7 +157,7 @@ On `SIGTERM` or `SIGINT`, the server:
 
 1. Reports that it is not ready and, after `SIGTERM`, continues accepting requests for 5 seconds so load balancers notice.
 2. Responds to new requests with 503 and code `shutting_down`, and ends waiting `claim` and `events` requests with an empty result.
-3. Lets running requests, pushes, and commands finish for up to `shutdown_seconds`.
+3. Lets running requests and commands finish for up to `shutdown_seconds`. Pushes have only 2 seconds, because a sink may hang and unanswered events are sent again anyway, after the next start or by another instance.
 4. Closes storage and exits with code 0.
 
 On a second signal, the server exits immediately; as with a crash, this is safe.

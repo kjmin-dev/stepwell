@@ -95,13 +95,17 @@ impl Bench {
     }
 
     fn run(&mut self, event: Event) -> Committed<Graph> {
+        self.run_together(vec![event])
+    }
+
+    /// Runs events in one transaction.
+    fn run_together(&mut self, events: Vec<Event>) -> Committed<Graph> {
+        self.run_in(Context::new(self.now, 7, 1), events)
+    }
+
+    fn run_in(&mut self, context: Context, events: Vec<Event>) -> Committed<Graph> {
         let id = UnitId::graph(name("n"), name("g"));
-        transact(
-            &mut self.data,
-            id,
-            vec![event],
-            Context::new(self.now, 7, 1),
-        )
+        transact(&mut self.data, id, events, context)
     }
 
     fn reply(&mut self, event: Event) -> Reply {
@@ -1022,4 +1026,53 @@ fn a_batch_gives_the_same_result_as_single_events() {
     assert_eq!(one.data.tasks, many.data.tasks);
     assert_eq!(one.data.events, many.data.events);
     assert_eq!(many.state("last"), TaskState::Ready);
+}
+
+#[test]
+fn a_timer_leaves_tasks_that_were_loaded_without_their_attempts() {
+    let children = ["b", "c", "d", "e"];
+    let mut tasks = vec![spec("a", &[])];
+    tasks.extend(children.map(|key| spec(key, &[("a", Condition::Succeeded)])));
+    let mut bench = Bench::new(tasks);
+    let first = bench.begin("a");
+    bench.accepted("a", first, success("1"));
+    for _ in children {
+        bench.grant();
+    }
+    // The executor did not get the answer and repeats its report, which loads all dependents.
+    bench.now += 30_000;
+    let mut context = Context::new(bench.now, 7, 1);
+    context.timer_rows = 2;
+    let repeated = Event::Complete(caller("a", first), success("1"));
+    let mut dispatched = 0;
+    for events in [vec![repeated, Event::Timer], vec![Event::Timer]] {
+        let is_due = |wake_at: Option<Millis>| wake_at.is_some_and(|at| at <= context.now);
+        assert!(is_due(Data::<Graph>::wake_at(&bench.data)));
+        let commands = bench.run_in(context, events).commands;
+        let is_dispatch = |command: &&Command| matches!(command, Command::Dispatch(_));
+        dispatched += commands.iter().filter(is_dispatch).count();
+    }
+    assert_eq!(dispatched, 4);
+    assert!(Data::<Graph>::wake_at(&bench.data).is_some_and(|at| at > bench.now));
+}
+
+#[test]
+fn a_graph_settles_before_it_is_canceled_or_deleted() {
+    // The end of the first task skips the second one in a follow-up.
+    let tasks = || vec![spec("a", &[]), spec("b", &[("a", Condition::Succeeded)])];
+    for event in [Event::Cancel, Event::Delete] {
+        let mut separate = Bench::new(tasks());
+        let attempt = separate.begin("a");
+        let mut together = Bench::new(tasks());
+        together.begin("a");
+        let done = Event::Complete(caller("a", attempt), failure(Outcome::Permanent));
+        separate.run(done.clone());
+        assert_eq!(separate.graph(), GraphState::Settled);
+        let expected = separate.reply(event.clone());
+        let replies = together.run_together(vec![done, event]).replies;
+        assert_eq!(format!("{:?}", replies[1]), format!("{expected:?}"));
+        assert_eq!(together.graph(), separate.graph());
+        assert_eq!(together.state("b"), TaskState::Skipped);
+        assert_eq!(together.last_event(), separate.last_event());
+    }
 }

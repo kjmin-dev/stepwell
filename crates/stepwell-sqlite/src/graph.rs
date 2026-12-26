@@ -584,6 +584,15 @@ fn update_task<C: Connection>(db: &C, row: &TaskRow) -> Result<(), Error<C::Erro
     Ok(())
 }
 
+/// The incarnation of the graph, if it has rows.
+///
+/// # Errors
+///
+/// Fails if the statement fails.
+pub fn incarnation<C: Connection>(db: &C) -> Result<Option<Millis>, Error<C::Error>> {
+    read_int(db, "SELECT max(incarnation) FROM graph", &[])
+}
+
 /// The incarnation of a graph whose events were being pushed when the host stopped. A host that is
 /// the only one can report [`FeedFailed`](stepwell_core::graph::Event::FeedFailed) at once instead
 /// of waiting for the timeout.

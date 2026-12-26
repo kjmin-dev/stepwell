@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::task::Poll;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use rustls::pki_types::CertificateDer;
@@ -15,7 +16,7 @@ use tokio_postgres::{Client, Config, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::batch::{Param, Statement, Write};
-use crate::driver::{Options, Row};
+use crate::driver::{ANSWER, KEEPALIVE, Options, Row, answer};
 use crate::error::Result;
 use crate::tables::{Kind, Type, type_of};
 use crate::{Error, tables};
@@ -42,8 +43,9 @@ impl From<tokio_postgres::Error> for Error {
             return match code {
                 // Serialization failure, deadlock, unique violation and lock timeout.
                 "40001" | "40P01" | "23505" | "55P03" => Self::Conflict(message),
-                // The server is shutting down, starting, or has too many connections.
-                "57P01" | "57P02" | "57P03" | "53300" => Self::Unavailable(message),
+                // The server is shutting down, starting, or has too many connections, or it is a
+                // replica now.
+                "57P01" | "57P02" | "57P03" | "53300" | "25006" => Self::Unavailable(message),
                 _ => Self::Failed(message),
             };
         }
@@ -67,6 +69,19 @@ impl Connector {
             .parse()
             .map_err(|error: tokio_postgres::Error| invalid(error.to_string()))?;
         config.application_name("stepwell");
+        if config.get_tcp_user_timeout().is_none() {
+            config.tcp_user_timeout(ANSWER);
+        }
+        // The address can contain other values. Two hours are the default.
+        if config.get_keepalives_idle() == Duration::from_hours(2) {
+            config.keepalives_idle(KEEPALIVE);
+        }
+        if config.get_keepalives_interval().is_none() {
+            config.keepalives_interval(KEEPALIVE / 3);
+        }
+        if config.get_keepalives_retries().is_none() {
+            config.keepalives_retries(3);
+        }
         if !options.tls {
             config.ssl_mode(tokio_postgres::config::SslMode::Disable);
             return Ok(Self { config, tls: None });
@@ -357,7 +372,8 @@ impl Connection {
             for prepared in &list {
                 if !self.prepared.contains_key(&prepared.sql) {
                     let sql = &prepared.sql;
-                    let statement = self.client.prepare_typed(sql, &prepared.types).await?;
+                    let prepare = self.client.prepare_typed(sql, &prepared.types);
+                    let statement = answer(prepare).await?;
                     self.prepared.insert(sql.clone(), statement);
                 }
             }
@@ -386,32 +402,24 @@ impl Connection {
 /// order. Returns the first error.
 async fn in_order<T: Send, E: Send>(
     mut running: Vec<BoxFuture<'_, std::result::Result<T, E>>>,
-) -> std::result::Result<Vec<T>, E> {
-    let mut done = Vec::with_capacity(running.len());
-    let mut is_sent = false;
+) -> Result<Vec<T>>
+where
+    Error: From<E>,
+{
     poll_fn(|context| {
-        if !is_sent {
-            is_sent = true;
-            // The first poll of a query sends it. An answer can be here already only after an
-            // error of the connection, which the loop below finds as well.
-            let mut early = Vec::new();
-            for (index, query) in running.iter_mut().enumerate() {
-                if let Poll::Ready(result) = Pin::new(query).poll(context) {
-                    early.push((index, result));
-                }
-            }
-            for (index, result) in early {
-                running[index] = Box::pin(std::future::ready(result));
+        // The first poll of a query sends it. An answer can be here already only after an error of
+        // the connection, which the loop below finds as well.
+        for query in &mut running {
+            if let Poll::Ready(result) = Pin::new(&mut *query).poll(context) {
+                *query = Box::pin(std::future::ready(result));
             }
         }
-        while let Some(query) = running.get_mut(done.len()) {
-            match Pin::new(query).poll(context) {
-                Poll::Ready(Ok(value)) => done.push(value),
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-        Poll::Ready(Ok(std::mem::take(&mut done)))
+        Poll::Ready(())
     })
-    .await
+    .await;
+    let mut done = Vec::with_capacity(running.len());
+    for query in running {
+        done.push(answer(query).await?);
+    }
+    Ok(done)
 }

@@ -43,7 +43,8 @@ Events that arrive while a transaction of the same graph or pool is running can 
 
 1. Events are handled in the order in which they arrived, and each one gets its own reply. An event that is refused changes nothing and does not affect the others.
 2. `Start`, `Heartbeat`, `Complete`, `AckEvents`, `FeedAcked`, and `FeedFailed` name the rows that they need, so consecutive events of these kinds share one load. Consecutive grants share a load as well. Every other event loads its rows after the changes of the previous ones were stored.
-3. The follow-ups below run once, after all events. A graph therefore sends at most one report to each pool in a transaction.
+3. `Cancel` and `Delete` treat a settled graph differently from an active one. Before one of them, the graph therefore runs [Resolve](#resolve) for the events so far and, if no task is open, [Settle](#settle), as if those events had been in a transaction of their own.
+4. Apart from that, the follow-ups below run once, after all events. A graph therefore sends at most one report to each pool in a transaction.
 
 ### Follow-ups
 
@@ -228,7 +229,7 @@ The reasons for a refusal are `task_finished`, `superseded` (a newer generation 
 
 ### Timer
 
-The timer handles all rows whose `wake_at` has passed, at most 1,000 per transaction.
+The timer handles all rows whose `wake_at` has passed, at most 1,000 per transaction. Rows that are left stay due, so the host sends the next `Timer` at once. This also applies to a due task that another event of the transaction has loaded without its current attempt.
 
 | Row | Action |
 |---|---|

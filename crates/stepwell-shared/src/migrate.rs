@@ -58,7 +58,7 @@ pub async fn migrate(options: &Options) -> Result<u32> {
     } else {
         "SELECT GET_LOCK('stepwell_migrate', 600)".into()
     };
-    if first_int(&connection.raw(&lock).await?) != Some(1) {
+    if first_int(&connection.raw_slow(&lock).await?) != Some(1) {
         return Err(Error::Unavailable("another migration is running".into()));
     }
     let versions = if is_postgres { POSTGRES } else { MYSQL };
@@ -90,7 +90,7 @@ pub async fn migrate(options: &Options) -> Result<u32> {
                 // The first two steps create the table that records steps. Afterwards, both are
                 // recorded in one statement, so that an interruption cannot separate them.
                 if !exists(connection, if step == 1 { "meta" } else { "migration" }).await? {
-                    connection.raw(&sql).await?;
+                    connection.raw_slow(&sql).await?;
                 }
                 if step == 2 {
                     let time = elapsed.as_millis();
@@ -102,13 +102,13 @@ pub async fn migrate(options: &Options) -> Result<u32> {
             }
             if is_postgres {
                 connection.raw("BEGIN").await?;
-                connection.raw(&sql).await?;
+                connection.raw_slow(&sql).await?;
                 connection.raw(&record).await?;
                 connection.raw("COMMIT").await?;
             } else {
                 // MySQL commits after every change of the schema. The statements do nothing if
                 // their change exists already.
-                connection.raw(&sql).await?;
+                connection.raw_slow(&sql).await?;
                 connection.raw(&record).await?;
             }
             count += 1;

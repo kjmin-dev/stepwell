@@ -26,6 +26,8 @@ const errors = [
   ["use the checkpoint of an earlier generation", `${graph}/work.rs`, "(*generation == task.generation).then_some(", "(*generation == task.generation || true).then_some("],
   ["ignore max_attempts", `${graph}/attempt.rs`, "if is_final || attempts >= task.max_attempts {", "if is_final {"],
   ["count an interruption as a try", `${graph}/attempt.rs`, "task.tries += u32::from(class.is_try());", "task.tries += u32::from(class.is_try() || class == Outcome::Interrupted);"],
+  ["handle a due task without its attempt", `${graph}/machine.rs`, "&& has_attempt(task))", "&& (true || has_attempt(task)))"],
+  ["cancel a graph after its last task has finished", `${graph}/machine.rs`, "if must_settle {", "if must_settle && false {"],
   ["keep released slots during a recovery", `${graph}/work.rs`, "self.first.push(Change::DeleteAllSlots);", ""],
   ["grant more than the limit", pool, "let free = row.working.saturating_sub(used);", "let free = (row.working + 1).saturating_sub(used);"],
   ["ignore the limit of an owner", pool, "if has_more && *slots < limit {", "if has_more {"],

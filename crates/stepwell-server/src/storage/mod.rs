@@ -3,9 +3,8 @@
 pub mod sqlite;
 
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use stepwell_core::graph::{self, Graph};
 use stepwell_core::memory::Committed;
@@ -70,14 +69,44 @@ pub enum Storage {
     Shared(Arc<Shared>),
 }
 
-/// The current time in milliseconds. It never goes backwards within this process.
-pub fn now() -> Millis {
-    static LAST: AtomicI64 = AtomicI64::new(0);
+/// The time of the system in milliseconds. It can go backwards.
+pub fn system_time() -> Millis {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let now = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
-    LAST.fetch_max(now, Ordering::Relaxed).max(now)
+    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Follows the clock of the system, but never goes backwards. If the system clock is set back,
+/// this one continues at half the speed until the other one has caught up. Leases and timers
+/// then last longer, which is safe, but they still end.
+struct Clock {
+    /// The last time at which this clock agreed with that of the system.
+    agreed: Millis,
+    agreed_at: Instant,
+}
+
+impl Clock {
+    fn read(&mut self, system: Millis, at: Instant) -> Millis {
+        let elapsed = at.saturating_duration_since(self.agreed_at) / 2;
+        let slow = self.agreed + i64::try_from(elapsed.as_millis()).unwrap_or(0);
+        if system >= slow {
+            (self.agreed, self.agreed_at) = (system, at);
+        }
+        system.max(slow)
+    }
+}
+
+/// The current time in milliseconds. It never goes backwards within this process.
+pub fn now() -> Millis {
+    static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+    let mut clock = CLOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let (system, at) = (system_time(), Instant::now());
+    let clock = clock.get_or_insert(Clock {
+        agreed: system,
+        agreed_at: at,
+    });
+    clock.read(system, at)
 }
 
 /// Everything that the core cannot know by itself.
@@ -254,5 +283,34 @@ impl Storage {
             Self::Sqlite(files) => files.check().await,
             Self::Shared(shared) => Ok(shared.ping().await?),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn time_continues_while_the_system_clock_is_behind() {
+        let start = Instant::now();
+        let after = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut clock = Clock {
+            agreed: 1_000_000,
+            agreed_at: start,
+        };
+        assert_eq!(clock.read(1_010_000, after(10)), 1_010_000);
+        // The system clock is set back by 100 seconds.
+        assert_eq!(clock.read(920_000, after(20)), 1_015_000);
+        // Reading it often does not stop it.
+        for millis in 0..2_000 {
+            clock.read(920_000, after(20) + Duration::from_millis(millis));
+        }
+        assert_eq!(clock.read(930_000, after(30)), 1_020_000);
+        // It needs twice as long to catch up.
+        assert_eq!(clock.read(1_109_000, after(209)), 1_109_500);
+        assert_eq!(clock.read(1_111_000, after(211)), 1_111_000);
+        assert_eq!(clock.read(1_112_000, after(212)), 1_112_000);
     }
 }

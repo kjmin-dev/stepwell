@@ -36,7 +36,7 @@ Each run picks a random probability for each fault, so some runs have almost no 
 | Misbehaving service | Failures of every class |
 | Restart from a backup | All units roll back to an earlier state at once, followed by `Recover` |
 
-Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and limits per owner, and resumes stopped pools. In some runs, attempts take many minutes in larger pools, and all services are down for a while, so that pools recover while their trials are still running. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached.
+Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and limits per owner, and resumes stopped pools. In some runs, attempts take many minutes in larger pools, and all services are down for a while, so that pools recover while their trials are still running. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached. For the same reason, a timer handles only one task in half of the runs. In some runs, the application cancels a graph at the moment when its last task finishes.
 
 ### Checks
 
@@ -47,6 +47,7 @@ After each step, the simulator checks the [invariants](design.md#invariants) and
 - A slot in use belongs to a current attempt or has a `wake_at`.
 - `tries` and `attempts` of a task agree with its attempts and stay within `max_tries` and `max_attempts`.
 - An executor that starts an attempt gets the newest checkpoint of its generation that the engine has confirmed.
+- A `canceled` graph has at least one `canceled` task, because a graph without open tasks settles.
 - A `blocked` task without open dependencies has a `wake_at`, as does any unconfirmed pool link.
 - The number of executors actively working according to their own clocks never exceeds the highest capacity that the pool has had, because attempts that are already running may continue after a reduction. The simulator measures this directly on the simulated executors rather than deriving it from engine rows.
 - A pool grants no slots beyond its current limit. A `probing` pool at most doubles its trials, and only after all of them were held and a minute has passed. If it could add trials, it does so or has a timer.
@@ -64,6 +65,8 @@ In half of the runs, executors compute their results from the payload and inputs
 |---|---|
 | Ignore `last_slot` | Simulation |
 | Release the slot of a superseded attempt at once | Simulation |
+| Handle a due task without its attempt | Simulation |
+| Cancel a graph after its last task has finished | Simulation |
 | Admit a second executor | Simulation |
 | Store a follow-up without `wake_at` | Simulation |
 | Apply a report with an old `seq` | Simulation |

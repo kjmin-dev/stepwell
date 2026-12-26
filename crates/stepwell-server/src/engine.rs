@@ -42,6 +42,33 @@ const BUSY: Duration = Duration::from_secs(10);
 
 type Answer<U> = oneshot::Sender<Result<<U as Unit>::Reply, ApiError>>;
 
+/// Events of a unit that are being handled. If this ends early because of a bug, the unit stays
+/// usable: nobody waits forever, the next event starts a new task, and the timer tries again.
+struct Handling<U: Handled> {
+    engine: Arc<Engine>,
+    id: UnitId,
+    answers: Vec<Option<Answer<U>>>,
+    is_done: bool,
+}
+
+impl<U: Handled> Drop for Handling<U> {
+    fn drop(&mut self) {
+        if self.is_done {
+            return;
+        }
+        let waiting = lock(&U::units(&self.engine).0).remove(&self.id);
+        let waiting = waiting.into_iter().flatten().map(|item| item.answer);
+        for answer in self.answers.drain(..).chain(waiting).flatten() {
+            let error = "the server has failed; the log contains the reason";
+            let _ = answer.send(Err(ApiError::new(ErrorCode::Internal, error)));
+        }
+        if std::thread::panicking() {
+            tracing::error!(unit = %self.id, "a bug has interrupted a transaction; trying again");
+        }
+        self.engine.set_timer(&self.id, Some(now() + RETRY));
+    }
+}
+
 struct Item<U: Unit> {
     event: U::Event,
     answer: Option<Answer<U>>,
@@ -91,7 +118,11 @@ pub struct Engine {
     active: AtomicUsize,
     idle: Notify,
     is_ready: AtomicBool,
-    stop: watch::Sender<bool>,
+    /// When the engine has started to stop.
+    stop: watch::Sender<Option<tokio::time::Instant>>,
+    /// Lets the next transaction panic.
+    #[cfg(test)]
+    panics: AtomicBool,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -190,7 +221,9 @@ impl Engine {
             active: AtomicUsize::new(0),
             idle: Notify::new(),
             is_ready: AtomicBool::new(false),
-            stop: watch::Sender::new(false),
+            stop: watch::Sender::new(None),
+            #[cfg(test)]
+            panics: AtomicBool::new(false),
         }))
     }
 
@@ -219,19 +252,28 @@ impl Engine {
 
     /// Whether the engine is stopping.
     pub fn is_stopping(&self) -> bool {
-        *self.stop.borrow()
+        self.stop.borrow().is_some()
     }
 
     /// Resolves when the engine starts to stop.
     pub async fn stopped(&self) {
         let mut stop = self.stop.subscribe();
         // An error means that the engine is gone, which is the same for the caller.
-        let _ = stop.wait_for(|stopping| *stopping).await;
+        let _ = stop.wait_for(Option::is_some).await;
+    }
+
+    /// Resolves some time after the engine has started to stop.
+    pub async fn stopped_for(&self, time: Duration) {
+        self.stopped().await;
+        let stopped_at = *self.stop.borrow();
+        if let Some(at) = stopped_at {
+            tokio::time::sleep_until(at + time).await;
+        }
     }
 
     /// Ends waiting requests and waits until all work is done.
     pub async fn shut_down(&self, time: Duration) {
-        self.stop.send_replace(true);
+        self.stop.send_replace(Some(tokio::time::Instant::now()));
         let finished = async {
             loop {
                 let idle = self.idle.notified();
@@ -471,6 +513,12 @@ fn kind_of(event: &impl std::fmt::Debug) -> String {
 
 /// Handles the events of a unit until none are left.
 async fn run_unit<U: Handled>(engine: Arc<Engine>, id: UnitId, _working: Working) {
+    let mut handling = Handling::<U> {
+        engine: engine.clone(),
+        id: id.clone(),
+        answers: Vec::new(),
+        is_done: false,
+    };
     loop {
         let items = {
             let mut units = lock(&U::units(&engine).0);
@@ -481,14 +529,18 @@ async fn run_unit<U: Handled>(engine: Arc<Engine>, id: UnitId, _working: Working
                 }
                 _ => {
                     units.remove(&id);
+                    handling.is_done = true;
                     return;
                 }
             }
         };
-        let (events, answers): (Vec<_>, Vec<_>) = items
+        let (events, answers) = items
             .into_iter()
             .map(|item| (item.event, item.answer))
-            .unzip();
+            .unzip::<_, _, Vec<_>, _>();
+        handling.answers = answers;
+        #[cfg(test)]
+        assert!(!engine.panics.swap(false, Ordering::Relaxed), "injected");
         if tracing::enabled!(tracing::Level::DEBUG) {
             let kinds: Vec<String> = events.iter().map(kind_of).collect();
             tracing::debug!(unit = %id, events = kinds.join(","), "transaction");
@@ -509,7 +561,7 @@ async fn run_unit<U: Handled>(engine: Arc<Engine>, id: UnitId, _working: Working
                 notes,
                 wake_at,
             }) => {
-                for (answer, reply) in answers.into_iter().zip(replies) {
+                for (answer, reply) in handling.answers.drain(..).zip(replies) {
                     if let Some(answer) = answer {
                         let _ = answer.send(Ok(reply));
                     }
@@ -523,7 +575,7 @@ async fn run_unit<U: Handled>(engine: Arc<Engine>, id: UnitId, _working: Working
             }
             Err(error) => {
                 let error = ApiError::from(error);
-                for answer in answers.into_iter().flatten() {
+                for answer in handling.answers.drain(..).flatten() {
                     let _ = answer.send(Err(error.clone()));
                 }
                 engine.set_timer(&id, Some(now() + RETRY));
@@ -580,7 +632,11 @@ async fn run_sweep(engine: Arc<Engine>, files: Arc<Files>) {
         for unit in due {
             let started = now();
             let result = match files.wake(unit.clone()).await {
-                Ok(Some(Woken { wake_at, .. })) => {
+                Ok(Some(Woken {
+                    incarnation,
+                    wake_at,
+                    ..
+                })) => {
                     if wake_at.is_some_and(|at| at < now() - catalog::GRACE) {
                         let label = if unit.kind == UnitKind::Graph {
                             "graph"
@@ -594,13 +650,13 @@ async fn run_sweep(engine: Arc<Engine>, files: Arc<Files>) {
                         engine.wake(&unit);
                     }
                     let next = catalog::next_check(now(), wake_at);
-                    files.set_check(unit, next).await
+                    files.set_check(unit, incarnation, next).await
                 }
                 Ok(None) if unit.kind == UnitKind::Graph => {
                     // A graph that was submitted since then exists.
                     files.erase(unit, started - catalog::GRACE).await
                 }
-                Ok(None) => files.set_check(unit, now() + catalog::IDLE).await,
+                Ok(None) => files.set_check(unit, None, now() + catalog::IDLE).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
@@ -829,6 +885,50 @@ impl Handled for Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An engine with a data directory that is deleted afterwards.
+    struct Bench(Arc<Engine>, std::path::PathBuf);
+
+    impl Bench {
+        fn new(name: &str) -> Self {
+            let directory = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&directory);
+            let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+            let config = format!("storage = \"sqlite:x\"\n[keys]\ncurrent = 1\n1 = \"{key}\"");
+            let config = crate::config::Config::parse(&config).unwrap();
+            let storage = Storage::Sqlite(Files::open(&directory).unwrap());
+            let engine = Engine::new(storage, config.access, &config.limits).unwrap();
+            Self(engine, directory)
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            self.0.storage.close();
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_unit_stays_usable_after_a_panic() {
+        let bench = Bench::new("stepwell-panic");
+        let engine = &bench.0;
+        let name = |text: &str| Name::new(text).unwrap();
+        let id = UnitId::pool(name("n"), name("p"));
+        engine.panics.store(true, Ordering::Relaxed);
+        // The second one arrives while the first one is handled.
+        let (first, second) = tokio::join!(
+            engine.ask::<Pool>(&id, pool::Event::Resume),
+            engine.ask::<Pool>(&id, pool::Event::Resume)
+        );
+        for result in [first, second] {
+            assert_eq!(result.unwrap_err().code, ErrorCode::Internal);
+        }
+        assert!(lock(&engine.timers.times).1.contains_key(&id));
+        engine.ask::<Pool>(&id, pool::Event::Resume).await.unwrap();
+        engine.shut_down(Duration::from_secs(1)).await;
+        assert_eq!(engine.active.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn logs_do_not_contain_the_contents_of_events() {

@@ -441,7 +441,9 @@ impl World<'_> {
         execution.reported += 1;
         execution.report = Some(report.clone());
         let event = Event::Complete(execution.caller.clone(), report);
+        let graph = execution.dispatch.graph.id.clone();
         self.call(id, event);
+        self.last_report_sent(&graph);
         self.after(1_000, Action::Executor(id, Tick::ReportAgain));
     }
 }
