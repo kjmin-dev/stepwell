@@ -112,8 +112,8 @@ pub enum Load {
     /// All rows of the pool. Of `pool_graph`, only the rows of graphs with demand or slots, and
     /// of the graphs in the list.
     Everything {
-        /// Senders of the events.
-        graphs: Vec<Name>,
+        /// Senders of the events. Without a list, all rows of `pool_graph` are read.
+        graphs: Option<Vec<Name>>,
     },
 }
 
@@ -312,6 +312,9 @@ impl Unit for Pool {
                 .collect();
             graphs.sort_unstable();
             graphs.dedup();
+            // A recovery deletes all rows, also those that no other event needs.
+            let recovers = self.events.contains(&Event::Recover);
+            let graphs = (!recovers).then_some(graphs);
             return Step::Load {
                 changes: Vec::new(),
                 loads: vec![Load::Everything { graphs }],

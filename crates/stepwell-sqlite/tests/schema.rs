@@ -323,9 +323,14 @@ fn a_pool_loads_only_the_graphs_that_matter() {
         )
         .unwrap();
     let graphs = vec![Name::new("sender").unwrap()];
-    let rows = Pool::load(&db, &[pool::Load::Everything { graphs }]).unwrap();
-    let names: Vec<&str> = rows.graphs.keys().map(Name::as_str).collect();
-    assert_eq!(names, ["sender", "waits"]);
+    for (graphs, expected) in [
+        (Some(graphs), vec!["sender", "waits"]),
+        (None, vec!["idle", "sender", "waits"]),
+    ] {
+        let rows = Pool::load(&db, &[pool::Load::Everything { graphs }]).unwrap();
+        let names: Vec<&str> = rows.graphs.keys().map(Name::as_str).collect();
+        assert_eq!(names, expected);
+    }
 }
 
 #[test]

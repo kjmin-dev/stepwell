@@ -758,6 +758,8 @@ fn a_stopped_pool_ignores_outcomes_from_before_it_was_resumed() {
 fn recovery_keeps_only_the_settings() {
     let mut bench = Bench::new(2, &[(0, 1)]);
     bench.wait("g", 0, 5);
+    // This graph has neither demand nor slots.
+    bench.wait("idle", 0, 0);
     let (pool, classes) = (bench.pool().clone(), bench.rows.classes.clone());
     bench.run(Event::Recover);
     let expected = Rows {

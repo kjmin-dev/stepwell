@@ -35,6 +35,7 @@ const errors = [
   ["handle a due task without its attempt", `${graph}/machine.rs`, "&& has_attempt(task))", "&& (true || has_attempt(task)))"],
   ["cancel a graph after its last task has finished", `${graph}/machine.rs`, "if must_settle {", "if must_settle && false {"],
   ["keep released slots during a recovery", `${graph}/work.rs`, "self.first.push(Change::DeleteAllSlots);", ""],
+  ["keep the graphs of a pool during a recovery", pool, "let recovers = self.events.contains(&Event::Recover);", "let recovers = false;"],
   ["grant more than the limit", pool, "let free = row.working.saturating_sub(used);", "let free = (row.working + 1).saturating_sub(used);"],
   ["ignore the limit of an owner", pool, "if has_more && *slots < limit {", "if has_more {"],
   ["let an owner at its limit block the others", pool, ".filter(|owner| by_owner.get(*owner).is_none_or(|slots| *slots < limit))\n                .map(|owner| (self.rows.turns[owner], owner.clone()))", ".map(|owner| (self.rows.turns[owner], owner.clone()))\n                .take_while(|(_, owner)| by_owner.get(owner).is_none_or(|slots| *slots < limit))"],

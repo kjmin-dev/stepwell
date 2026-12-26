@@ -144,7 +144,7 @@ impl Machine for Pool {
     fn queries(no: i64, loads: &[Load]) -> Vec<Query<'_, Rows>> {
         loads
             .iter()
-            .flat_map(|Load::Everything { graphs }| queries(no, Some(graphs)))
+            .flat_map(|Load::Everything { graphs }| queries(no, graphs.as_deref()))
             .collect()
     }
 
