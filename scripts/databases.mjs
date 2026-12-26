@@ -1,4 +1,4 @@
-// Runs the tests of the shared storage.
+// Runs the tests of the shared storage, and then those of the server once for each database.
 // STEPWELL_TEST_DATABASES contains the addresses; see scripts/databases.yaml.
 import { spawnSync } from "node:child_process";
 
@@ -18,3 +18,8 @@ function test(name, args, environment = {}) {
 }
 
 test("storage", ["--release", "-p", "stepwell-shared"]);
+for (const database of databases) {
+  test(`server on ${new URL(database).host}`, ["-p", "stepwell-server"], {
+    STEPWELL_TEST_STORAGE: database,
+  });
+}

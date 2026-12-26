@@ -1,0 +1,17 @@
+[package]
+name = "books"
+description = "Example: a program that submits a graph, runs its tasks, and processes the events."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+stepwell = { workspace = true, features = ["http"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
