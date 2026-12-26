@@ -145,6 +145,12 @@ impl Attempt {
         self.0.started.max_attempts
     }
 
+    /// Time until the attempt has to end, whatever it does. The pool sets this limit, and
+    /// heartbeats do not extend it. The attempt is canceled a few seconds earlier.
+    pub fn time_left(&self) -> Duration {
+        self.0.port.time_left()
+    }
+
     /// Whether a failure that counts as a try is final.
     pub fn is_last_try(&self) -> bool {
         self.tries() + 1 >= self.max_tries() || self.attempts() >= self.max_attempts()

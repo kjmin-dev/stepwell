@@ -15,7 +15,7 @@ use stepwell_protocol::{
 };
 
 use crate::attempt::{Signal, WAITING};
-use crate::client::{encode, random, random_part};
+use crate::client::{Retry, URGENT_DELAY, encode, random, random_part};
 use crate::{Attempt, Client, Error, Failure, MaybeSend, MaybeSync, Success, Transport};
 
 /// Time that a handler has to finish after its attempt was canceled. An attempt that reaches a time
@@ -25,17 +25,17 @@ const GRACE: Duration = Duration::from_secs(5);
 const REPORT_FOR: Duration = Duration::from_mins(10);
 /// Time for which saving a checkpoint is repeated. The lease ends the attempt if this takes longer.
 const SAVE_FOR: Duration = Duration::from_mins(5);
-/// Time for which the start of an attempt is repeated.
-const START_FOR: Duration = Duration::from_secs(20);
-/// Longest time for one answer to a start. An answer that got lost must leave time for further
-/// tries, because the engine may already count the attempt as running.
+/// Time for which the start of an attempt is repeated. If the engine has started it although no
+/// answer arrives, the lease lasts for a minute at least, and the last answer has to leave some of
+/// that.
+const START_FOR: Duration = Duration::from_secs(45);
+/// Time for the first answer to a start. It doubles with every further one.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time for which reading inputs is repeated. The attempt always ends earlier.
 const INPUTS_FOR: Duration = Duration::from_hours(24);
-/// Longest time for the answer to a request of a running attempt, except for its report.
+/// Time for the answer to a heartbeat, and for the first answer to other requests of a running
+/// attempt.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Shortest pause after a heartbeat that failed. The longest one is twice as long.
-const HEARTBEAT_RETRY: Duration = Duration::from_secs(1);
 /// Bytes of a result that the engine accepts.
 const MAX_RESULT: usize = 64 * 1024;
 
@@ -83,10 +83,11 @@ where
     }
 }
 
-/// Reads inputs without knowing the type of the transport.
+/// What an attempt asks its session, without knowing the type of the transport.
 pub(crate) trait Port: MaybeSend + MaybeSync {
     fn inputs(&self, cursor: Option<String>) -> BoxFuture<'_, Result<Inputs, Error>>;
     fn save(&self, checkpoint: Checkpoint) -> BoxFuture<'_, Result<(), Error>>;
+    fn time_left(&self) -> Duration;
 }
 
 /// The requests of one attempt.
@@ -125,13 +126,15 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    async fn start(&self) -> Result<Started, Error> {
+    /// Starts the attempt. Also returns when the request was sent that the engine has answered,
+    /// because the times in the answer begin there.
+    async fn start(&self) -> Result<(Started, Duration), Error> {
         let mut request = self
             .client
             .request("POST", self.path("start"), Some(&self.body()))?;
         request.timeout = START_TIMEOUT;
-        let response = self.client.send(request, START_FOR).await?;
-        Ok(serde_json::from_slice(&response.body)?)
+        let (response, sent) = self.client.send(request, Retry::attempt(START_FOR)).await?;
+        Ok((serde_json::from_slice(&response.body)?, sent))
     }
 
     async fn heartbeat(&self, timeout: Duration) -> Result<Lease, Error> {
@@ -139,7 +142,7 @@ impl<T: Transport> Session<T> {
             self.client
                 .request("POST", self.path("heartbeat"), Some(&self.body()))?;
         request.timeout = timeout;
-        let response = self.client.send_once(request).await?;
+        let response = self.client.send_once(request, true).await?;
         Ok(serde_json::from_slice(&response.body)?)
     }
 
@@ -157,15 +160,27 @@ impl<T: Transport> Session<T> {
             executor,
             outcome,
         };
-        let request = self
+        let mut request = self
             .client
             .request("POST", self.path("complete"), Some(&body))?;
-        let response = self.client.send(request, REPORT_FOR).await?;
+        request.timeout = HEARTBEAT_TIMEOUT;
+        // No heartbeat extends the lease any more. When it ends, the result can lose to another
+        // attempt, or the task fails.
+        let retry = Retry {
+            urgent_until: lock(&self.lease).limit(),
+            ..Retry::attempt(REPORT_FOR)
+        };
+        let (response, _) = self.client.send(request, retry).await?;
         Ok(serde_json::from_slice(&response.body)?)
     }
 }
 
 impl<T: Transport> Port for Session<T> {
+    fn time_left(&self) -> Duration {
+        let end = lock(&self.lease).end;
+        end.saturating_sub(self.client.0.transport.elapsed())
+    }
+
     fn save(&self, checkpoint: Checkpoint) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
             let AttemptRequest {
@@ -184,8 +199,7 @@ impl<T: Transport> Port for Session<T> {
             let path = self.path("heartbeat");
             let mut request = self.client.request("POST", path, Some(&body))?;
             request.timeout = HEARTBEAT_TIMEOUT;
-            let sent = self.client.0.transport.elapsed();
-            let response = self.client.send(request, SAVE_FOR).await?;
+            let (response, sent) = self.client.send(request, Retry::attempt(SAVE_FOR)).await?;
             // The engine has extended the lease, so the next heartbeat can wait.
             if let Ok(answer) = serde_json::from_slice::<Lease>(&response.body) {
                 lock(&self.lease).extend(sent, answer);
@@ -211,7 +225,10 @@ impl<T: Transport> Port for Session<T> {
             request
                 .headers
                 .push((stepwell_protocol::RUN_TOKEN_HEADER, token));
-            let response = self.client.send(request, INPUTS_FOR).await?;
+            let (response, _) = self
+                .client
+                .send(request, Retry::attempt(INPUTS_FOR))
+                .await?;
             Ok(serde_json::from_slice(&response.body)?)
         })
     }
@@ -367,11 +384,33 @@ impl<T: Transport> Executor<T> {
     /// Works on one attempt from its start to the acknowledged report.
     pub async fn process(&self, message: AttemptMessage) -> Processed {
         let (_stop, never) = Signal::new();
-        self.process_until(message, &never).await
+        self.process_with(message, &never).await
+    }
+
+    /// Like [`Executor::process`], but cancels the attempt when the future resolves. The attempt is
+    /// then reported as `interrupted`, which costs no try, and another executor continues.
+    ///
+    /// A service that receives its messages from a queue calls this to stop without waiting for
+    /// all attempts. Dropping the future of [`Executor::process`] instead would leave the engine
+    /// without a report, and the attempt would count as a try when its lease ends.
+    pub async fn process_until(
+        &self,
+        message: AttemptMessage,
+        stop: impl Future<Output = ()>,
+    ) -> Processed {
+        let (sender, stopping) = Signal::new();
+        let processed = pin!(self.process_with(message, &stopping));
+        match select(processed, pin!(stop)).await {
+            Either::Left((processed, _)) => processed,
+            Either::Right(((), processed)) => {
+                let _ = sender.send(());
+                processed.await
+            }
+        }
     }
 
     /// Works on one attempt. It is canceled when the signal is set.
-    async fn process_until(&self, message: AttemptMessage, stop: &Signal) -> Processed {
+    async fn process_with(&self, message: AttemptMessage, stop: &Signal) -> Processed {
         let Some(handler) = self.0.handlers.get(&message.kind) else {
             tracing::error!(
                 kind = message.kind,
@@ -387,8 +426,7 @@ impl<T: Transport> Executor<T> {
             executor: format!("{:016x}{:016x}", random(), random()),
             lease: Arc::default(),
         };
-        let sent = transport.elapsed();
-        let started = match session.start().await {
+        let (started, sent) = match session.start().await {
             Ok(started) => started,
             Err(error)
                 if error.is(&ErrorCode::AlreadyStarted) || error.is(&ErrorCode::AttemptOver) =>
@@ -536,6 +574,20 @@ impl LeaseTimes {
         }
     }
 
+    /// When the next heartbeat is due. A lease that began long before its answer arrived can be
+    /// shorter than the usual interval.
+    fn next_beat(&self, interval: Duration) -> Duration {
+        let third = self.lease_end.saturating_sub(self.sent) / 3;
+        // Nothing extends the lease beyond the end of the attempt.
+        let can_extend = self.lease_end < self.end;
+        self.sent
+            + if can_extend {
+                interval.min(third)
+            } else {
+                interval
+            }
+    }
+
     /// When another executor may get the slot.
     fn limit(&self) -> Duration {
         self.lease_end.min(self.end)
@@ -561,7 +613,7 @@ async fn keep_alive<T: Transport>(
     let beat = async {
         let mut next = Duration::ZERO;
         loop {
-            next = next.max(lock(lease).sent + interval);
+            next = next.max(lock(lease).next_beat(interval));
             let pause = next.saturating_sub(transport.elapsed());
             transport.sleep(pause.min(time_left())).await;
             let sent = transport.elapsed();
@@ -570,7 +622,7 @@ async fn keep_alive<T: Transport>(
                 return "a time limit was reached";
             }
             // A checkpoint that was saved in the meantime has extended the lease as well.
-            if sent < next.max(lock(lease).sent + interval) {
+            if sent < next.max(lock(lease).next_beat(interval)) {
                 continue;
             }
             // A request that hangs must leave time for another one.
@@ -591,7 +643,7 @@ async fn keep_alive<T: Transport>(
             }
             // The work goes on until the lease ends. A longer pause, whoever asks for it, could
             // miss the moment when the engine answers again.
-            next = transport.elapsed() + HEARTBEAT_RETRY + random_part(HEARTBEAT_RETRY);
+            next = transport.elapsed() + URGENT_DELAY + random_part(URGENT_DELAY);
         }
     };
     match select(pin!(beat), pin!(stop.wait())).await {
@@ -603,11 +655,13 @@ async fn keep_alive<T: Transport>(
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 mod run {
     use super::{Duration, Error, Executor, GRACE, Signal, Transport, pin};
-    use crate::client::IdlePause;
+    use crate::client::{IdlePause, random_part};
     use tokio::task::JoinSet;
 
     /// Longest time of one claim.
     const CLAIM: Duration = Duration::from_secs(30);
+    /// Longest pause while claims fail. Work may be waiting.
+    const LONGEST_PAUSE: Duration = Duration::from_secs(15);
 
     impl<T: Transport> Executor<T> {
         /// Claims and runs attempts until the process ends.
@@ -671,7 +725,7 @@ mod run {
                         for message in claimed.attempts {
                             let (executor, stopping) = (self.clone(), stopping.clone());
                             running.spawn(async move {
-                                executor.process_until(message, &stopping).await;
+                                executor.process_with(message, &stopping).await;
                             });
                         }
                     }
@@ -679,10 +733,11 @@ mod run {
                     Err(error) => {
                         tracing::warn!(route = self.0.route, %error, "no attempts were claimed");
                         tokio::select! {
-                            () = tokio::time::sleep(delay) => {}
+                            // Executors must not come back all at the same time.
+                            () = transport.sleep(delay / 2 + random_part(delay / 2)) => {}
                             () = &mut shutdown => break,
                         }
-                        delay = (delay * 2).min(CLAIM);
+                        delay = (delay * 2).min(LONGEST_PAUSE);
                     }
                 }
             }

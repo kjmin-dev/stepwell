@@ -30,6 +30,8 @@ pub(crate) fn encode(text: &str) -> impl fmt::Display + '_ {
 /// Time limit of a request, not counting the time that the engine is asked to wait.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_DELAY: Duration = Duration::from_millis(500);
+/// Shortest pause while the lease of an attempt runs out. The longest one is twice as long.
+pub(crate) const URGENT_DELAY: Duration = Duration::from_secs(1);
 /// The engine never asks for a longer pause. A proxy might, for example during maintenance.
 const LONGEST_DELAY: Duration = Duration::from_secs(30);
 /// Longest pause after an empty answer that came too early. Work may arrive in the meantime.
@@ -170,9 +172,47 @@ fn query(parameters: &[(&str, Option<String>)]) -> String {
     text
 }
 
-fn error_of(response: &Response) -> Error {
-    if let Ok(body) = serde_json::from_slice::<ErrorBody>(&response.body) {
-        return Error::Api(body.error);
+/// How a failed request is repeated.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Retry {
+    /// For how long.
+    pub time: Duration,
+    /// Until this moment, the pauses are short, whatever `Retry-After` says. Otherwise the lease
+    /// of an attempt could end although the engine answers again.
+    pub urgent_until: Duration,
+    /// Whether only the engine itself can refuse the request. A proxy may not find the engine for
+    /// a moment, which must not end an attempt.
+    pub is_attempt: bool,
+}
+
+impl Retry {
+    /// Repeats a request that does not belong to an attempt.
+    fn slowly(time: Duration) -> Self {
+        Self {
+            time,
+            urgent_until: Duration::ZERO,
+            is_attempt: false,
+        }
+    }
+
+    /// Repeats a request of an attempt.
+    pub fn attempt(time: Duration) -> Self {
+        Self {
+            is_attempt: true,
+            ..Self::slowly(time)
+        }
+    }
+}
+
+/// The error that the engine has sent, unless something else has answered.
+pub(crate) fn engine_error(response: &Response) -> Option<ErrorInfo> {
+    let body = serde_json::from_slice::<ErrorBody>(&response.body);
+    body.ok().map(|body| body.error)
+}
+
+fn error_of(response: &Response, is_attempt: bool) -> Error {
+    if let Some(error) = engine_error(response) {
+        return Error::Api(error);
     }
     // A proxy in front of the engine has answered. It can have a lower limit for bodies.
     let code = match response.status {
@@ -183,7 +223,11 @@ fn error_of(response: &Response) -> Error {
         .chars()
         .take(200)
         .collect();
-    let retryable = response.status >= 500 || response.status == 429;
+    let retryable = match response.status {
+        413 => false,
+        429 | 500.. => true,
+        _ => is_attempt,
+    };
     Error::Api(ErrorInfo::new(code, text, retryable))
 }
 
@@ -231,7 +275,11 @@ impl<T: Transport> Client<T> {
     }
 
     /// Sends a request once.
-    pub(crate) async fn send_once(&self, request: Request) -> Result<Response, Error> {
+    pub(crate) async fn send_once(
+        &self,
+        request: Request,
+        is_attempt: bool,
+    ) -> Result<Response, Error> {
         let response = self
             .0
             .transport
@@ -241,37 +289,58 @@ impl<T: Transport> Client<T> {
         if (200..300).contains(&response.status) {
             Ok(response)
         } else {
-            Err(error_of(&response))
+            Err(error_of(&response, is_attempt))
         }
     }
 
-    /// Sends a request and repeats it for some time if it fails, the last time at the end.
+    /// Sends a request and repeats it if it fails, the last time when the time is over. Returns the
+    /// answer and when the request was sent that it belongs to.
     pub(crate) async fn send(
         &self,
-        request: Request,
-        retry_for: Duration,
-    ) -> Result<Response, Error> {
+        mut request: Request,
+        retry: Retry,
+    ) -> Result<(Response, Duration), Error> {
         let transport = &self.0.transport;
-        let end = transport.elapsed() + retry_for;
+        let end = transport.elapsed().saturating_add(retry.time);
         let mut delay = FIRST_DELAY;
+        let mut timeout = request.timeout;
+        let longest = TIMEOUT.max(timeout);
         loop {
-            let response = transport.send(request.clone()).await;
-            let (error, wait) = match response {
-                Ok(response) if (200..300).contains(&response.status) => return Ok(response),
+            let sent = transport.elapsed();
+            // A request that hangs must leave time for another one.
+            let urgent = retry.urgent_until.saturating_sub(sent) / 2;
+            let is_urgent = urgent >= URGENT_DELAY;
+            request.timeout = if is_urgent {
+                timeout.min(urgent)
+            } else {
+                timeout
+            };
+            let (error, wait) = match transport.send(request.clone()).await {
+                Ok(response) if (200..300).contains(&response.status) => {
+                    return Ok((response, sent));
+                }
                 Ok(response) => {
                     let wait = Duration::from_secs(response.retry_after.unwrap_or(0));
-                    (error_of(&response), wait)
+                    (error_of(&response, retry.is_attempt), wait)
                 }
                 Err(error) => (Error::Transport(error), Duration::ZERO),
             };
-            let left = end.saturating_sub(transport.elapsed());
+            let now = transport.elapsed();
+            let left = end.saturating_sub(now);
             if !error.is_retryable() || left.is_zero() {
                 return Err(error);
             }
             tracing::debug!(%error, ?request, "repeating a request");
-            let pause = wait.min(LONGEST_DELAY).max(random_part(delay));
+            let pause = if now < retry.urgent_until {
+                URGENT_DELAY + random_part(URGENT_DELAY)
+            } else {
+                let pause = wait.min(LONGEST_DELAY).max(random_part(delay));
+                delay = (delay * 2).min(LONGEST_DELAY);
+                pause
+            };
             transport.sleep(pause.min(left)).await;
-            delay = (delay * 2).min(LONGEST_DELAY);
+            // The engine may be slow and not away.
+            timeout = (timeout * 2).min(longest);
         }
     }
 
@@ -305,7 +374,7 @@ impl<T: Transport> Client<T> {
         body: Option<&B>,
     ) -> Result<R, Error> {
         let request = self.request(method, path, body)?;
-        let response = self.send(request, self.0.retry_for).await?;
+        let (response, _) = self.send(request, Retry::slowly(self.0.retry_for)).await?;
         Ok(serde_json::from_slice(&response.body)?)
     }
 
@@ -368,7 +437,9 @@ impl<T: Transport> Client<T> {
     /// `graph_active` if the graph has to be canceled first.
     pub async fn delete(&self, id: &str) -> Result<(), Error> {
         let request = self.request::<()>("DELETE", format!("/v1/graphs/{}", encode(id)), None)?;
-        self.send(request, self.0.retry_for).await.map(drop)
+        self.send(request, Retry::slowly(self.0.retry_for))
+            .await
+            .map(drop)
     }
 
     /// Reads the state of a graph and the number of tasks in each state.
@@ -439,7 +510,7 @@ impl<T: Transport> Client<T> {
         );
         let mut request = self.request::<()>("GET", path, None)?;
         request.timeout += wait;
-        let response = self.send(request, self.0.retry_for).await?;
+        let (response, _) = self.send(request, Retry::slowly(self.0.retry_for)).await?;
         Ok(serde_json::from_slice(&response.body)?)
     }
 
@@ -452,7 +523,9 @@ impl<T: Transport> Client<T> {
         let body = Acknowledgment { incarnation, seq };
         let path = format!("/v1/graphs/{}/events/ack", encode(id));
         let request = self.request("POST", path, Some(&body))?;
-        self.send(request, self.0.retry_for).await.map(drop)
+        self.send(request, Retry::slowly(self.0.retry_for))
+            .await
+            .map(drop)
     }
 
     /// Reads the events of a graph one batch after the other, for applications without a sink.
@@ -556,7 +629,7 @@ impl<T: Transport> Client<T> {
         let mut request = self.request("POST", path, Some(&body))?;
         request.timeout += wait;
         Ok(serde_json::from_slice(
-            &self.send_once(request).await?.body,
+            &self.send_once(request, false).await?.body,
         )?)
     }
 }

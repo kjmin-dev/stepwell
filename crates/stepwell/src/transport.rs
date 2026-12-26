@@ -27,6 +27,7 @@ pub use bounds::{MaybeSend, MaybeSync};
 
 /// A request to the engine.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Request {
     /// The HTTP method.
     pub method: &'static str,
@@ -49,6 +50,7 @@ impl fmt::Debug for Request {
 
 /// The answer of the engine.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Response {
     /// The HTTP status.
     pub status: u16,
@@ -56,6 +58,17 @@ pub struct Response {
     pub retry_after: Option<u64>,
     /// The body.
     pub body: Vec<u8>,
+}
+
+impl Response {
+    /// An answer without a `Retry-After`.
+    pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            retry_after: None,
+            body: body.into(),
+        }
+    }
 }
 
 /// The engine could not be reached, or the connection broke before the answer arrived.

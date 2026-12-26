@@ -25,14 +25,14 @@ const SERVICE_CALLS: u32 = 28;
 const ADDRESS_ATTEMPTS: usize = 4;
 
 /// How to reach the engine.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Target {
     Service(Fetcher),
     Address(String),
 }
 
 /// Sends requests to the engine from a Worker.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Binding(Target);
 
 impl Binding {
