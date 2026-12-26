@@ -105,6 +105,7 @@ pools/<first two digits>/<SHA-256 of "namespace|pool">.db
 - Transactions run on blocking threads, at most 64 at the same time. A database is closed after 60 seconds without an event. At most 512 databases are open at a time. If more are needed, the server closes the one that has been idle the longest.
 - Changes to the catalog are collected and written by one thread. A submission is confirmed only after the graph is in the catalog.
 - Timers are kept in memory, ordered by time. At startup, the server reads the timers of every unit in the catalog, 50 units at a time. The sweep is the same as on Cloudflare.
+- Time never goes backwards. If the system clock is set back, the time of the server continues at half the speed until the system clock has caught up. Leases and timers last up to twice as long during that time, which is safe.
 - Attempts waiting for an executor are kept in memory for each route, ordered by class and age. They are lost when the server stops. At startup, the server therefore offers all granted attempts again and repeats pushes that were interrupted, before it accepts requests.
 
 ### With a shared database
