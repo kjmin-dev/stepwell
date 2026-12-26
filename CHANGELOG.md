@@ -1,10 +1,10 @@
 # Changelog
 
-This project follows [semantic versioning](https://semver.org). [ROADMAP.md](ROADMAP.md#what-10-promises) lists what the version number covers.
+This project follows [semantic versioning](https://semver.org). [ROADMAP.md](ROADMAP.md#versions-before-10) describes what can change before 1.0.
 
-## Unreleased: 1.0.0
+## 0.1.0
 
-The first version.
+The first release. It is tested, but has not been used in production yet. [ROADMAP.md](ROADMAP.md#before-10) lists what is left before 1.0.
 
 - Graphs with dependencies, retries, leases, cancellation, amendments that run only affected tasks again, and a numbered event feed
 - Pools with a shared limit, priority classes, reservations, fair sharing between owners, an optional limit per owner, throttling, and a circuit breaker

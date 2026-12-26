@@ -135,7 +135,7 @@ A finished task takes three transactions in its graph and one in its pool. The l
 
 ## Upgrades
 
-1. Read the changelog to check whether the release includes a migration.
+1. Read the changelog to check whether the release includes a migration. [Before 1.0](../ROADMAP.md#versions-before-10), a minor release can also require new databases.
 2. On a shared database, run `stepwell-server migrate`. Running instances keep working during the migration.
 3. Deploy the engine. Old and new instances may run at the same time.
 4. Upgrade applications and executors when convenient.

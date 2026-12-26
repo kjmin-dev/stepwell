@@ -23,4 +23,10 @@ mise run check:databases
 
 If the simulator finds a failure, it prints a seed. Mention the seed and the commit in the issue.
 
+## Releases
+
+1. Set the version in `Cargo.toml`, in the example of `GET /v1/info`, and in the image names of [docs/server.md](docs/server.md#containers), and describe the changes in the [changelog](CHANGELOG.md).
+2. After the merge, push the tag `v<version>`. [release.yml](.github/workflows/release.yml) builds the executables, the container image, and the Cloudflare archive, and creates a draft of the release.
+3. Publish the crates with `cargo publish --workspace --locked`, and then the draft.
+
 Contributions are published under the [MIT license](LICENSE).

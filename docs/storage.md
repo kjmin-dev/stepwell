@@ -171,6 +171,8 @@ Together, `schema_version` and `compatible_from` support rolling back one releas
 
 ### Rules for migrations
 
+Rules 1 to 3 apply from 1.0 on. [Until then](../ROADMAP.md#versions-before-10), a minor release can require new databases.
+
 1. **Expand first, contract later.** A release may add tables, nullable columns, and indexes without changing `compatible_from`. Dropping or reinterpreting existing columns or tables happens in a subsequent release that increments `compatible_from`.
 2. **One release of rollback.** Every release must run on a database migrated by the immediately following release. On a shared database, this also lets old and new instances run concurrently during a rolling upgrade.
 3. **Every released schema stays migratable** forward until the next major version.
@@ -178,6 +180,8 @@ Together, `schema_version` and `compatible_from` support rolling back one releas
 5. **Released migrations are never edited.** Defects are fixed by adding a follow-up migration.
 
 ### Tests that enforce this
+
+These tests start with the first release after 1.0.
 
 CI checks schema compatibility against `fixtures/schema/<database>/<version>/`, which holds dumps of every released schema with graphs paused across every state. Each CI run loads every dump, migrates it to the current schema, drives all graphs to completion in the simulator, and runs the previous engine release against a database written by the current build.
 
