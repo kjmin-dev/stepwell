@@ -17,7 +17,7 @@ use stepwell_core::{Name, UnitId};
 use stepwell_host::response::{self, EventKind, Response};
 use stepwell_host::{ApiError, Call, Endpoint, MAX_BODY, PoolCall};
 use stepwell_protocol::{Claimed, ErrorCode, REQUEST_ID_HEADER, RUN_TOKEN_HEADER};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 use crate::engine::Engine;
 use crate::listener::Connection;
@@ -159,11 +159,11 @@ fn overloaded() -> ApiError {
 
 /// Reads a body. The permit belongs to its memory. A large body takes all of it at once. Otherwise,
 /// many of them could each hold a part of the memory, and none of them would end.
-async fn read_body<'a>(
+async fn read_body(
     headers: &HeaderMap,
     body: Body,
-    memory: &'a Semaphore,
-) -> Result<(Bytes, SemaphorePermit<'a>), ApiError> {
+    memory: &Arc<Semaphore>,
+) -> Result<(Bytes, OwnedSemaphorePermit), ApiError> {
     let is_json = text(headers, "content-type").is_some_and(|value| {
         value
             .split(';')
@@ -187,7 +187,8 @@ async fn read_body<'a>(
     }
     let large = length.unwrap_or(MAX_BODY).saturating_sub(SMALL);
     let large = u32::try_from(large.div_ceil(1_024)).unwrap_or(u32::MAX);
-    let mut held = memory.try_acquire_many(0).map_err(|_| overloaded())?;
+    let none = memory.clone().try_acquire_many_owned(0);
+    let mut held = none.map_err(|_| overloaded())?;
     let mut bytes = Vec::with_capacity(length.unwrap_or(0));
     let mut parts = body.into_data_stream();
     let started = tokio::time::Instant::now();
@@ -208,7 +209,8 @@ async fn read_body<'a>(
             return Err(too_large());
         }
         if held.num_permits() == 0 && bytes.len() + part.len() > SMALL {
-            let all = tokio::time::timeout(MEMORY_WAIT, memory.acquire_many(large)).await;
+            let all = memory.clone().acquire_many_owned(large);
+            let all = tokio::time::timeout(MEMORY_WAIT, all).await;
             held.merge(all.ok().and_then(Result::ok).ok_or_else(overloaded)?);
         }
         bytes.extend_from_slice(&part);
@@ -264,8 +266,6 @@ async fn answer(
         &access.keys,
     )?;
     drop(body);
-    // The payloads of a graph stay in memory until they are stored.
-    let _memory = memory.filter(|_| matches!(call, Call::Graph { .. }));
     match call {
         Call::Graph {
             graph,
@@ -291,7 +291,20 @@ async fn answer(
                 let message = format!("the sink {sink:?} is not configured");
                 return Err(ApiError::new(ErrorCode::UnknownSink, message));
             }
-            run_graph_event(engine, UnitId::graph(namespace.clone(), graph), event).await
+            let id = UnitId::graph(namespace.clone(), graph);
+            let Some(memory) = memory.filter(|memory| memory.num_permits() > 0) else {
+                return run_graph_event(engine, id, event).await;
+            };
+            // The payloads stay in memory until they are stored, even if the client is gone.
+            let engine = engine.clone();
+            let stored = tokio::spawn(async move {
+                let _memory = memory;
+                run_graph_event(&engine, id, event).await
+            });
+            stored.await.unwrap_or_else(|_| {
+                let message = "the request was not finished";
+                Err(ApiError::new(ErrorCode::Internal, message))
+            })
         }
         Call::Read {
             graph,
@@ -504,7 +517,7 @@ mod tests {
     async fn read_slowly(body: Body) -> Result<usize, ErrorCode> {
         let headers = [(header::CONTENT_TYPE, "application/json")];
         let headers = headers.map(|(name, value)| (name, HeaderValue::from_static(value)));
-        let memory = Semaphore::new(BODIES);
+        let memory = Arc::new(Semaphore::new(BODIES));
         let result = read_body(&HeaderMap::from_iter(headers), body, &memory).await;
         result
             .map(|(bytes, _)| bytes.len())
@@ -512,7 +525,10 @@ mod tests {
     }
 
     /// Reads a body of this many KiB, with a header that says so. It takes a second.
-    async fn read_large(kibibytes: usize, memory: &Semaphore) -> Result<(usize, usize), ErrorCode> {
+    async fn read_large(
+        kibibytes: usize,
+        memory: &Arc<Semaphore>,
+    ) -> Result<(usize, usize), ErrorCode> {
         let json = HeaderValue::from_static("application/json");
         let length = HeaderValue::from(kibibytes * 1_024);
         let headers = [
@@ -527,7 +543,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn large_bodies_wait_for_each_other_and_small_ones_do_not() {
-        let memory = Semaphore::new(2_048);
+        let memory = Arc::new(Semaphore::new(2_048));
         let started = tokio::time::Instant::now();
         // Two of them fit at the same time, and each group takes a second.
         let all = [(); 8].map(|()| read_large(1_024, &memory));
