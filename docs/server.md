@@ -90,6 +90,8 @@ The server uses [Tokio](https://tokio.rs) and [axum](https://github.com/tokio-rs
 
 Storage uses `rusqlite` (with bundled SQLite), `tokio-postgres` (which can send multiple statements without waiting for each response), and `mysql_async`.
 
+If a bug interrupts a transaction, the callers that wait for it get the error `internal`, and the graph or pool is woken again one second later.
+
 ### With SQLite
 
 The data directory has this layout:
