@@ -3,13 +3,14 @@ resolver = "3"
 members = ["crates/*", "examples/*"]
 
 [workspace.package]
-version = "0.0.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT"
 repository = "https://github.com/kjmin-dev/stepwell"
-# Nothing is published before the release in ROADMAP.md.
-publish = false
+readme = "README.md"
+keywords = ["workflow", "task-graph", "durable", "queue", "orchestration"]
+categories = ["asynchronous", "concurrency"]
 
 [workspace.dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio"] }
@@ -31,13 +32,13 @@ rustls-native-certs = "0.8"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.145", features = ["raw_value"] }
 sha2 = "0.11"
-stepwell = { path = "crates/stepwell", version = "0.0.0", default-features = false }
-stepwell-core = { path = "crates/stepwell-core", version = "0.0.0" }
-stepwell-host = { path = "crates/stepwell-host", version = "0.0.0" }
-stepwell-protocol = { path = "crates/stepwell-protocol", version = "0.0.0" }
-stepwell-shared = { path = "crates/stepwell-shared", version = "0.0.0" }
+stepwell = { path = "crates/stepwell", version = "1.0.0", default-features = false }
+stepwell-core = { path = "crates/stepwell-core", version = "1.0.0" }
+stepwell-host = { path = "crates/stepwell-host", version = "1.0.0" }
+stepwell-protocol = { path = "crates/stepwell-protocol", version = "1.0.0" }
+stepwell-shared = { path = "crates/stepwell-shared", version = "1.0.0" }
 stepwell-sim = { path = "crates/stepwell-sim" }
-stepwell-sqlite = { path = "crates/stepwell-sqlite", version = "0.0.0" }
+stepwell-sqlite = { path = "crates/stepwell-sqlite", version = "1.0.0" }
 tokio = "1.55"
 tokio-postgres = "0.7.19"
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }

@@ -112,7 +112,7 @@ Other tests cover restoring a backup with `recover`, changing the configuration 
 
 `scripts/cloudflare.mjs` runs the engine and the example application on the local Workers runtime. It submits, amends, and deletes a graph, lets a task fail once, runs the sweep, and checks that the application has stored every outcome once.
 
-This does not replace a test in a Cloudflare account, which also covers deployments during a run, real queues, and limits. That test is part of the [work before the release](../ROADMAP.md).
+This does not replace a test in a Cloudflare account, which also covers deployments during a run, real queues, and limits. That test is part of the [work before the release](../ROADMAP.md#before-the-release).
 
 ## Performance
 

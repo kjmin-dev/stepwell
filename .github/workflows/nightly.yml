@@ -1,0 +1,26 @@
+name: Nightly simulation
+
+on:
+  schedule:
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  simulation:
+    name: One million new seeds
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Every night continues where the last one has stopped.
+      - run: >
+          cargo run --release --locked -p stepwell-sim --
+          --runs 1000000 --from "${GITHUB_RUN_NUMBER}000000"
