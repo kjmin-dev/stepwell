@@ -764,7 +764,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock, reason = "this stands for a long transaction")]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "this stands for a long transaction"
+    )]
     async fn requests_for_a_busy_graph_do_not_block_others() {
         let directory = std::env::temp_dir().join(format!("stepwell-turn-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);

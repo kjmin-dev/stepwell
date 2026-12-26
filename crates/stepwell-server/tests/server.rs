@@ -332,11 +332,7 @@ async fn waiting_requests_are_answered_at_once() {
     let started = std::time::Instant::now();
     client.submit("g", &wide(1, "work")).await.unwrap();
     let message = claim.await.unwrap().attempts.remove(0);
-    assert!(
-        started.elapsed() < AT_ONCE,
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < AT_ONCE, "{:?}", started.elapsed());
 
     let reader = client.clone();
     let events = tokio::spawn(async move {
@@ -349,11 +345,7 @@ async fn waiting_requests_are_answered_at_once() {
     let started = std::time::Instant::now();
     adder(&server, "work", 1).process(message).await;
     let events = events.await.unwrap();
-    assert!(
-        started.elapsed() < AT_ONCE,
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < AT_ONCE, "{:?}", started.elapsed());
     client
         .ack("g", events.incarnation, events.events[0].seq)
         .await
