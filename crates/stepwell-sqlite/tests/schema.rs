@@ -300,6 +300,15 @@ fn the_catalog_finds_units_that_are_overdue() {
         2,
         "a later graph stays"
     );
+    catalog::hide_graph(&db, "n", "b", 0).unwrap();
+    assert_eq!(catalog::graphs(&db, "n", "", 10).unwrap().len(), 2);
+    catalog::hide_graph(&db, "n", "b", 1).unwrap();
+    assert_eq!(catalog::graphs(&db, "n", "", 10).unwrap(), [entry("a", 1)]);
+    assert_eq!(
+        catalog::all(&db).unwrap().len(),
+        3,
+        "the sweep still finds a graph that is being deleted"
+    );
     catalog::remove_graph(&db, "n", "b", 1, 1_000_000).unwrap();
     assert_eq!(catalog::graphs(&db, "n", "", 10).unwrap(), [entry("a", 1)]);
     assert_eq!(catalog::pools(&db, "n", "", 10).unwrap(), [name("p")]);

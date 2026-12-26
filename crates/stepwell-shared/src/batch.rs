@@ -212,6 +212,11 @@ impl<'a> Writes<'a> {
         self.add(table, Kind::Insert, Cow::Borrowed(table.all), row);
     }
 
+    /// Inserts a row unless one with the same key exists.
+    pub fn insert_new(&mut self, table: &'static Table, row: Vec<Value<'a>>) {
+        self.add(table, Kind::InsertNew, Cow::Borrowed(table.all), row);
+    }
+
     pub fn upsert(&mut self, table: &'static Table, row: Vec<Value<'a>>) {
         self.add(table, Kind::Upsert, Cow::Borrowed(table.all), row);
     }

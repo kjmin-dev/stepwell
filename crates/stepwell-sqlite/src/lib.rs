@@ -18,7 +18,7 @@ mod view;
 
 pub use connection::{Connection, Error, Row, Value};
 pub use dump::{dump_graph, dump_pool};
-pub use graph::{granted, incarnation, interrupted_push};
+pub use graph::{deleting, granted, incarnation, interrupted_push};
 pub use view::view;
 
 use stepwell_core::graph::Graph;

@@ -206,7 +206,7 @@ If the pool allowed only five minutes, an attempt of almost five minutes would n
 - The tables use the prices for [Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/), [Queues](https://developers.cloudflare.com/queues/platform/pricing/), and [Workers](https://developers.cloudflare.com/workers/platform/pricing/) after the included amounts, checked on 2026-12-26. CPU time, the duration of active objects, and stored data are extra. The pricing page does not say whether an invocation of a queue consumer is billed as a request, so the table assumes that it is.
 - Rows written dominate, which is why the schemas have few indexes. Each index entry that a statement writes counts as a row, a deleted row counts as a written one, and so does each new alarm.
 - Requests through a service binding are not billed. An executor that uses the public address of the engine adds one request to the Worker for each start, heartbeat, page of inputs, and report.
-- Each graph adds about four requests and ten rows for its entry in the catalog. The sweep alone makes about 700,000 requests to the catalog objects in a month, whether there are graphs or not.
+- Each graph adds about five requests and eleven rows for its entry in the catalog. The sweep alone makes about 700,000 requests to the catalog objects in a month, whether there are graphs or not.
 - Events cost one written row each when they are deleted, and about two for each push. A sink that is a Worker adds nothing for requests.
 
 The rows were counted on the local Workers runtime, which reports `rowsRead` and `rowsWritten` like the real one, with a graph of 101 tasks and a sink. The number of requests follows from the code.

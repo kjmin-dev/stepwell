@@ -12,6 +12,8 @@ pub(crate) enum Type {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Insert,
+    /// Does nothing if a row with the same key exists.
+    InsertNew,
     /// Replaces all columns of a row with the same key.
     Upsert,
     Update,
