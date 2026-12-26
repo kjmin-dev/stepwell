@@ -48,7 +48,7 @@ Every load includes the graph or pool row itself. For a graph, it also includes 
 | `Delete` | All pool links |
 | `Start`, `Heartbeat` | The task, the attempt, the current attempt if different, and their slots. For `Start`, also the payload and the number of dependencies |
 | `Complete` | The same, and the direct dependents with their `deps_left` |
-| Resolve | The task with its stored result, and the key, condition, state, and result digest of each dependency |
+| Resolve | The task, and the key, condition, state, and result digest of each dependency. Then the stored results of the tasks that can reuse them, up to [4 MiB](core.md#resolve) in one transaction |
 | `Grant` | The pool link, the released slots of this pool, and the first ready tasks in each offered class, one per offer |
 | Report | The pool link, the slots of this pool, and the number of ready tasks in each class |
 | Settle | The number of tasks in each state if the graph has just settled. While deleting, the pool links and the slots in use |

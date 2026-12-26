@@ -26,6 +26,8 @@ pub const MAX_ATTEMPTS: u32 = 1_000;
 pub const WAITING_CAP: u32 = 1_000;
 /// Changed rows after which the remaining tasks are resolved in the next transaction.
 pub const FOLLOW_UP_ROWS: usize = 1_000;
+/// Bytes of reused results after which the remaining tasks are resolved in the next transaction.
+pub const FOLLOW_UP_BYTES: usize = 4 * 1024 * 1024;
 /// Rows that one timer event handles.
 pub const TIMER_ROWS: u32 = 1_000;
 /// Time after which events are pushed again if the host did not report an outcome.

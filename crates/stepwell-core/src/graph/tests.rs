@@ -1,11 +1,11 @@
 //! Tests of single transitions, named after the rows of the tables in `docs/core.md`.
 
 use super::*;
-use crate::constants::{LEASE, START_WINDOW};
+use crate::constants::{FOLLOW_UP_BYTES, LEASE, MAX_PAYLOAD, START_WINDOW};
 use crate::memory::{Committed, Data, GraphData, transact};
 use crate::message::{Grant, GraphRef, Offer};
 use crate::model::{AttemptState, Condition, GraphState, Outcome, TaskState};
-use crate::{Context, Millis, Name, UnitId};
+use crate::{Context, Millis, Name, Step, Unit, UnitId};
 
 const NOW: Millis = 1_000_000_000_000;
 
@@ -963,5 +963,112 @@ fn a_graph_settles_before_it_is_canceled_or_deleted() {
         assert_eq!(together.graph(), separate.graph());
         assert_eq!(together.state("b"), TaskState::Skipped);
         assert_eq!(together.last_event(), separate.last_event());
+    }
+}
+
+/// Tasks `t0`, `t1`, … have succeeded with results of 64 KiB, and `a`, which all of them read, runs
+/// again. Returns its attempt.
+fn large_results(count: usize) -> (Bench, u32) {
+    let mut tasks = vec![spec("a", &[])];
+    tasks.extend((0..count).map(|no| spec(&format!("t{no}"), &[("a", Condition::Settled)])));
+    let mut bench = Bench::new(tasks);
+    let attempt = bench.begin("a");
+    bench.accepted("a", attempt, success("1"));
+    for no in 0..count {
+        let key = format!("t{no}");
+        let attempt = bench.begin(&key);
+        bench.accepted(&key, attempt, success(&"1".repeat(MAX_PAYLOAD)));
+    }
+    let mut first = spec("a", &[]);
+    first.payload = (*b"2").into();
+    bench.amend(vec![first], &[], &[]);
+    let attempt = bench.begin("a");
+    (bench, attempt)
+}
+
+/// Handles an event, and returns the bytes of results that were read and of events that were
+/// written.
+fn measure(bench: &mut Bench, event: Event) -> (usize, usize) {
+    let id = UnitId::graph(name("n"), name("g"));
+    let mut unit = Graph::new(id, vec![event], Context::new(bench.now, 7, 1));
+    let mut rows = Rows::default();
+    let (mut read, mut written) = (0, 0);
+    loop {
+        let (changes, loads) = match unit.step(rows) {
+            Step::Load { changes, loads } => (changes, Some(loads)),
+            Step::Commit { changes, .. } => (changes, None),
+        };
+        for change in &changes {
+            if let Change::InsertEvent(event) = change {
+                written += event.body.len();
+            }
+        }
+        Data::<Graph>::write(&mut bench.data, changes);
+        let Some(loads) = loads else {
+            return (read, written);
+        };
+        rows = bench.data.load(&loads);
+        read += rows.results.iter().map(|(_, r)| r.len()).sum::<usize>();
+    }
+}
+
+#[test]
+fn many_reused_results_move_to_the_next_transactions() {
+    let count = 2 * FOLLOW_UP_BYTES / MAX_PAYLOAD + 10;
+    let (mut bench, attempt) = large_results(count);
+    let last = bench.data.events.last_key_value().map(|(seq, _)| *seq);
+    let mut event = Event::Complete(caller("a", attempt), success("1"));
+    let mut transactions = 0;
+    while bench.graph() == GraphState::Active {
+        let (read, written) = measure(&mut bench, event);
+        assert!(read <= FOLLOW_UP_BYTES + MAX_PAYLOAD, "{read} bytes read");
+        assert!(
+            written <= FOLLOW_UP_BYTES + 100 * 1024,
+            "{written} bytes written"
+        );
+        let waiting = bench.data.tasks.values();
+        let mut waiting = waiting.filter(|task| task.state == TaskState::Blocked);
+        assert!(waiting.all(|task| task.wake_at == Some(NOW)));
+        transactions += 1;
+        assert!(transactions <= 3, "{:?}", bench.data.counts());
+        event = Event::Timer;
+    }
+    assert_eq!(transactions, 3);
+    // Every task has finished once with its old result, and none ran again.
+    let events = bench.data.events.range(last.unwrap() + 1..);
+    let reused = events
+        .filter(|(_, event)| {
+            event
+                .body
+                .windows(13)
+                .any(|part| part == b"\"reused\":true")
+        })
+        .count();
+    assert_eq!(reused, count);
+}
+
+#[test]
+fn results_are_read_only_if_the_inputs_are_the_same() {
+    let (mut bench, attempt) = large_results(3);
+    let changed = Event::Complete(caller("a", attempt), success("2"));
+    let (read, _) = measure(&mut bench, changed);
+    assert_eq!(read, 0);
+    assert_eq!(bench.state("t2"), TaskState::Ready);
+}
+
+#[test]
+fn a_graph_reuses_results_before_it_is_canceled_or_deleted() {
+    for event in [Event::Cancel, Event::Delete] {
+        let (mut separate, attempt) = large_results(3);
+        let (mut together, _) = large_results(3);
+        let done = Event::Complete(caller("a", attempt), success("1"));
+        separate.run(done.clone());
+        assert_eq!(separate.graph(), GraphState::Settled);
+        let expected = separate.reply(event.clone());
+        let replies = together.run_together(vec![done, event]).replies;
+        assert_eq!(format!("{:?}", replies[1]), format!("{expected:?}"));
+        assert_eq!(together.graph(), separate.graph());
+        assert_eq!(together.state("t2"), TaskState::Succeeded);
+        assert_eq!(together.data.events, separate.data.events);
     }
 }

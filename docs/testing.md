@@ -36,7 +36,7 @@ Each run picks a random probability for each fault, so some runs have almost no 
 | Misbehaving service | Failures of every class |
 | Restart from a backup | All units roll back to an earlier state at once, followed by `Recover` |
 
-Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and resumes stopped pools. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached. For the same reason, a timer handles only one task in half of the runs. In some runs, the application cancels a graph at the moment when its last task finishes.
+Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and resumes stopped pools. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached. `FOLLOW_UP_BYTES` is lowered to 30 in half of them, independently. For the same reason, a timer handles only one task in half of the runs. In some runs, the application cancels a graph at the moment when its last task finishes.
 
 ### Checks
 
@@ -71,6 +71,7 @@ In half of the runs, executors compute their results from the payload and inputs
 | Accept a result of an older generation | Simulation |
 | Count generations from 1 for each task | Simulation |
 | Accept a grant of any age | Unit test |
+| Run a task again if its result is beyond `FOLLOW_UP_BYTES` | Unit test |
 | Ignore the incarnation in the pool | Unit test |
 
 ### Reproducing a failure

@@ -246,14 +246,18 @@ impl Data<Graph> for GraphData {
                         self.dependents(*parent, &mut rows);
                     }
                 }
-                Load::Resolve { tasks, results } => {
+                Load::Resolve(tasks) => {
                     for task in tasks {
                         rows.deps.extend(self.deps(*task));
                     }
-                    for no in results {
-                        let result = self.bodies.get(no).and_then(|body| body.result.clone());
-                        rows.results.extend(result.map(|result| (*no, result)));
-                    }
+                }
+                Load::Results { tasks, bytes } => {
+                    let results = tasks.iter().filter_map(|no| {
+                        let result = self.bodies.get(no)?.result.clone()?;
+                        Some((*no, result))
+                    });
+                    rows.results
+                        .extend(until(results, *bytes, |(_, result)| result.len()));
                 }
                 Load::Ready { pool, classes } => {
                     let released =

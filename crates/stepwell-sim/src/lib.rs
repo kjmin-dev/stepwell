@@ -53,6 +53,8 @@ pub const COVERAGE: &[&str] = &[
     "late success",
     "over: heartbeat",
     "over: start",
+    "postponed: bytes",
+    "postponed: rows",
     "pool: open",
     "pool: probing",
     "pool: stopped",

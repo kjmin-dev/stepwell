@@ -6,10 +6,11 @@ use std::fmt;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use stepwell_core::constants::FOLLOW_UP_ROWS;
 use stepwell_core::graph::{self, Command, Dispatch, Reply};
 use stepwell_core::memory::{Data, Memory};
 use stepwell_core::message::GraphRef;
-use stepwell_core::model::EventRow;
+use stepwell_core::model::{EventRow, TaskState};
 use stepwell_core::pool::{self, Pool, Settings};
 use stepwell_core::{Context, Name, UnitId, UnitKind};
 
@@ -497,6 +498,7 @@ impl<'a> World<'a> {
         let mut context = Context::new(self.now, self.rng.next(), token_key);
         context.follow_up_rows = self.config.follow_up_rows;
         context.timer_rows = self.config.timer_rows;
+        context.follow_up_bytes = self.config.follow_up_bytes;
         context
     }
 
@@ -528,6 +530,7 @@ impl<'a> World<'a> {
                     self.fail(format!("{unit}: {message}"));
                     return;
                 }
+                self.note_postponed(unit);
                 if !self.crashes() {
                     for command in committed.commands {
                         self.carry_out(command);
@@ -558,6 +561,23 @@ impl<'a> World<'a> {
             }
         }
         self.arm(unit);
+    }
+
+    /// Counts transactions that have left tasks for the timer.
+    fn note_postponed(&mut self, unit: &UnitId) {
+        let is_left = self.store.memory().graphs.get(unit).is_some_and(|data| {
+            let mut tasks = data.tasks.values();
+            tasks.any(|task| task.state == TaskState::Blocked && task.deps_left == 0)
+        });
+        if is_left {
+            // The other limit is too high to be reached in a run.
+            let reason = if self.config.follow_up_rows < FOLLOW_UP_ROWS {
+                "rows"
+            } else {
+                "bytes"
+            };
+            self.count(&format!("postponed: {reason}"));
+        }
     }
 
     fn crashes(&mut self) -> bool {

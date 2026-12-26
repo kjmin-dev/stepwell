@@ -126,9 +126,10 @@ fn frequent_queries_search_an_index() {
             dependents: true,
         },
         Load::Dependents(vec![1, 2]),
-        Load::Resolve {
+        Load::Resolve(vec![1]),
+        Load::Results {
             tasks: vec![1],
-            results: vec![1],
+            bytes: 10,
         },
         Load::Ready {
             pool: name("p"),

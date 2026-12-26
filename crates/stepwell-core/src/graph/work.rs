@@ -52,7 +52,6 @@ pub(super) struct Work {
     pub edges: BTreeMap<u32, BTreeMap<u32, Condition>>,
     pub dependents: BTreeMap<u32, BTreeSet<u32>>,
     pub payloads: HashMap<u32, Bytes>,
-    pub results: HashMap<u32, Bytes>,
     new_payloads: BTreeMap<u32, Bytes>,
     first: Vec<Change>,
     after_tasks: Vec<Change>,
@@ -99,7 +98,6 @@ impl Work {
                 .or_insert_with(|| Cell::clean(row));
         }
         self.payloads.extend(rows.payloads.drain(..));
-        self.results.extend(rows.results.drain(..));
     }
 
     pub fn graph(&self) -> Option<&GraphRow> {
@@ -275,7 +273,6 @@ impl Work {
     }
 
     pub fn set_result(&mut self, no: u32, result: Bytes) {
-        self.results.insert(no, result.clone());
         self.after_tasks.push(Change::SetResult(no, result));
     }
 

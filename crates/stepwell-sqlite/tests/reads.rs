@@ -167,10 +167,18 @@ fn a_page_reads_only_what_it_returns() {
 }
 
 #[test]
-fn a_transaction_loads_only_the_events_that_it_pushes() {
+fn a_transaction_loads_only_the_results_and_events_that_it_uses() {
     let db = collecting();
     let load = |load: Load| -> Rows { Graph::load(&db, &[load]).unwrap() };
     let events = load(Load::Events { limit: 100 }).events;
     assert_eq!(events.len(), PAGE_BYTES / RESULT);
     assert!(db.bytes.take() <= PAGE_BYTES + MAX_PAYLOAD);
+    let tasks = (1..=500).collect();
+    let bytes = 10 * RESULT - 1;
+    let results = load(Load::Results { tasks, bytes }).results;
+    assert_eq!(
+        results.iter().map(|(no, _)| *no).collect::<Vec<_>>(),
+        (1..=10).collect::<Vec<_>>()
+    );
+    assert!(db.bytes.take() <= 11 * RESULT);
 }

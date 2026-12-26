@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use stepwell_core::constants::{MAX_PAYLOAD, PAGE_BYTES, PUSH_TIMEOUT};
+use stepwell_core::constants::{FOLLOW_UP_BYTES, MAX_PAYLOAD, PAGE_BYTES, PUSH_TIMEOUT};
 use stepwell_core::graph::{
-    Caller, Command, Dependency, Event, Graph, Reply, Report, Submission, TaskSpec,
+    Amendment, Caller, Command, Dependency, Event, Graph, Reply, Report, Submission, TaskSpec,
 };
 use stepwell_core::memory::Committed;
 use stepwell_core::message::{Grant, GraphRef, Offer};
@@ -200,8 +200,8 @@ impl<D: Database> Pages<D> {
     }
 }
 
-/// Runs a graph with several megabytes of results, reads every list page by page, and pushes
-/// the events. Every answer is compared with the storage in
+/// Runs a graph with several megabytes of results, reads every list page by page, pushes the
+/// events, and lets an amendment reuse the results. Every answer is compared with the storage in
 /// memory.
 ///
 /// # Panics
@@ -252,6 +252,35 @@ pub fn compare_pages<D: Database>(database: D) -> D {
     pages.now += PUSH_TIMEOUT;
     pages.push();
 
+    // The first task runs again with the same result, so all results are still valid.
+    pages.run(vec![Event::Amend(Amendment {
+        base_revision: 1,
+        put: vec![spec(name("root"), vec![], b"2")],
+        remove: Vec::new(),
+        rerun: Vec::new(),
+    })]);
+    let mut wake_at = pages.finish_root().wake_at;
+    let mut transactions = 1;
+    while wake_at.is_some_and(|at| at <= pages.now) {
+        wake_at = pages.run(vec![Event::Timer]).wake_at;
+        transactions += 1;
+    }
+    let is_result = |no: &usize| matches!(report(*no), Report::Succeeded { .. });
+    let bytes: usize = (0..PARTS)
+        .filter(is_result)
+        .map(|no| len(&report(no)))
+        .sum();
+    assert!(
+        bytes > FOLLOW_UP_BYTES && transactions > 1,
+        "{bytes} {transactions}"
+    );
     pages.store.finish();
     pages.store.into_database()
+}
+
+fn len(report: &Report) -> usize {
+    match report {
+        Report::Succeeded { result, .. } => result.len(),
+        Report::Failed { .. } => 0,
+    }
 }

@@ -51,7 +51,7 @@ Events that arrive while a transaction of the same graph or pool is running can 
 An event often affects rows that were not loaded, such as the dependents of a finished task. The core then continues in the same transaction:
 
 1. **Resolve** runs for each task whose last dependency has finished.
-2. Once the transaction has changed 1,000 rows, the remaining tasks are resolved in the next transaction. Nothing is lost, because every task that waits for this step is stored with `wake_at = now`.
+2. Once the transaction has changed 1,000 rows or reused 4 MiB of results, the remaining tasks are resolved in the next transaction. Nothing is lost, because every task that waits for this step is stored with `wake_at = now`.
 3. **Settle** runs once.
 4. **Report** runs once for each pool that needs a report now, so the report matches the rows that are about to be committed.
 5. **Push** adds the next events for the sink if the feed is due.
@@ -86,6 +86,7 @@ These values are part of the engine and cannot be configured.
 | `MAX_ATTEMPTS` | 1,000 | Started attempts in one generation |
 | `WAITING_CAP` | 1,000 | Maximum waiting tasks reported for a class |
 | `FOLLOW_UP_ROWS` | 1,000 | Changed rows after which follow-ups move to the next transaction |
+| `FOLLOW_UP_BYTES` | 4 MiB | Reused results after which follow-ups move to the next transaction |
 | `PUSH_TIMEOUT` | 60 s | Repeating an unanswered push of events |
 
 The margins cover delayed messages and clock skew. A slot is safe as long as the clocks of two units differ by less than one minute.
@@ -168,6 +169,8 @@ This step runs when a task's last dependency has finished, loading the state and
 | A dependency with the condition `succeeded` did not succeed | finish(`skipped`). The event names the first such dependency in key order |
 | `inputs_hash` equals `result_hash` | finish(`succeeded`) with the stored result and `reused: true` |
 | Otherwise | Store `inputs_hash`; the task becomes ready |
+
+Many tasks can reuse a result at once, and each result is read from storage and written into an event. The core therefore compares the hashes first and then loads the results of the matching tasks only, in `task_no` order. A task whose turn comes after `FOLLOW_UP_BYTES` of results were reused in this transaction does not change and is resolved again in the next one. The last result may exceed the limit, so every transaction finishes at least one task.
 
 A task is skipped only after all of its dependencies have finished, so the outcome does not depend on the order in which they finish.
 

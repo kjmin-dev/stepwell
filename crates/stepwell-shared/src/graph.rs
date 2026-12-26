@@ -8,7 +8,7 @@ use stepwell_core::columns::{
 use stepwell_core::graph::{Change, Command, Graph, Load, Rows};
 use stepwell_core::model::{Outcome, TaskRow, TaskState};
 
-use crate::batch::{Param, Query, Writes, events_until};
+use crate::batch::{Param, Query, Writes, events_until, until};
 use crate::database::Machine;
 use crate::driver::Row;
 use crate::tables::{
@@ -165,8 +165,8 @@ fn dependents(no: i64, parents: &[u32], queries: &mut Queries<'_>) {
     ));
 }
 
-fn resolve(no: i64, tasks: &[u32], results: &[u32], queries: &mut Queries<'_>) {
-    queries.push(Query::new(
+fn resolve<'a>(no: i64, tasks: &[u32]) -> Query<'a, Rows> {
+    Query::new(
         format!(
             "SELECT {DEP} FROM edge e LEFT JOIN task p ON p.graph_no = e.graph_no \
              AND p.task_no = e.parent WHERE e.graph_no = $1 AND e.child = ANY($2)"
@@ -176,20 +176,34 @@ fn resolve(no: i64, tasks: &[u32], results: &[u32], queries: &mut Queries<'_>) {
             rows.deps.push(dep(row)?);
             Ok(())
         },
-    ));
-    if !results.is_empty() {
-        queries.push(Query::new(
-            "SELECT task_no, result FROM task_body \
-             WHERE graph_no = $1 AND task_no = ANY($2) AND result IS NOT NULL",
-            vec![no.into(), ints(results)],
-            |row, rows| {
-                let result = bytes(row, 1, "task_body.result")?;
+    )
+}
+
+fn results<'a>(no: i64, tasks: &[u32], limit: usize) -> Query<'a, Rows> {
+    let sql = until(
+        "SELECT task_no AS no, task_no AS place FROM task_body \
+         WHERE graph_no = $1 AND task_no = ANY($2)",
+        (
+            "task_body",
+            "task_no",
+            "coalesce(octet_length(b.result), 0)",
+        ),
+        "$3",
+        "b.task_no, b.result",
+        "LEFT JOIN task_body b ON b.graph_no = $1 AND b.task_no = c.no",
+    );
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    Query::new(
+        sql,
+        vec![no.into(), ints(tasks), limit.into()],
+        |row, rows| {
+            if let Some(result) = row.blob(1) {
                 rows.results
                     .push((number(row, 0, "task_body.task_no")?, result));
-                Ok(())
-            },
-        ));
-    }
+            }
+            Ok(())
+        },
+    )
 }
 
 fn due(no: i64, now: i64, limit: u32, queries: &mut Queries<'_>) {
@@ -389,7 +403,8 @@ impl Machine for Graph {
                     }
                 }
                 Load::Dependents(parents) => dependents(no, parents, &mut queries),
-                Load::Resolve { tasks, results } => resolve(no, tasks, results, &mut queries),
+                Load::Resolve(tasks) => queries.push(resolve(no, tasks)),
+                Load::Results { tasks, bytes } => queries.push(results(no, tasks, *bytes)),
                 Load::Ready { pool, classes } => {
                     queries.push(Query::new(
                         format!(
