@@ -218,6 +218,7 @@ pub fn compare_pages<D: Database>(database: D) -> D {
         max_attempts: 50,
         after,
         payload: payload.into(),
+        known: None,
     };
     let mut tasks = vec![spec(name("root"), vec![], b"1")];
     let of_root = || vec![after(name("root"), Condition::Succeeded)];

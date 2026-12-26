@@ -17,6 +17,7 @@ const errors = [
   ["run a task again if its result is beyond the limit of bytes", `${graph}/machine.rs`, "if self.reused_bytes >= self.context.follow_up_bytes {", "if false {"],
   ["forget a task whose result is beyond the limit of bytes", `${graph}/machine.rs`, "// The timer continues here as well.\n                break;", "self.work.task_mut(*no).wake_at = None;\n                continue;"],
   ["keep result_hash after a rerun", `${graph}/amend.rs`, "if forget {", "if false && forget {"],
+  ["keep the old digest with a result from before", `${graph}/amend.rs`, "(task.result_hash, task.result_digest) = (result_hash, result_digest);", "task.result_hash = result_hash;"],
   ["accept a result of an older generation", `${graph}/attempt.rs`, "let same_generation = attempt.generation == task.generation;", "let same_generation = true;"],
   ["extend a lease beyond the deadline", `${graph}/attempt.rs`, "row.lease_until = end.min(now + lease(row.limit()));", "row.lease_until = end.max(now + lease(row.limit()));"],
   ["let the timer of a running task come after its lease", `${graph}/attempt.rs`, "self.work.task_mut(no).wake_at = Some(lease);", "self.work.task_mut(no).wake_at = Some(lease + 60_000);"],

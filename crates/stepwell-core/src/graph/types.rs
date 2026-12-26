@@ -20,6 +20,17 @@ pub struct Dependency {
     pub on: Condition,
 }
 
+/// A result that the application has kept, for example from a graph that was deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Known {
+    /// The exact JSON bytes.
+    pub result: Bytes,
+    /// Digest of the content.
+    pub digest: Hash,
+    /// Hash of the inputs that produced it.
+    pub inputs: Hash,
+}
+
 /// The definition of a task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskSpec {
@@ -39,6 +50,8 @@ pub struct TaskSpec {
     pub after: Vec<Dependency>,
     /// The exact JSON bytes.
     pub payload: Bytes,
+    /// The stored result of a new or changed task. It is used if its inputs are still the same.
+    pub known: Option<Known>,
 }
 
 /// A new graph.

@@ -39,6 +39,7 @@ fn submission() -> Event {
         max_attempts: 50,
         after,
         payload: (*b"1").into(),
+        known: None,
     };
     let after = Dependency {
         key: name("a"),

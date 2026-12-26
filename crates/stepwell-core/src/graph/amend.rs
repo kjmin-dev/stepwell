@@ -341,6 +341,8 @@ impl Graph {
                 on: *on,
             })
             .collect();
+        let known = spec.known.as_ref();
+        let (result_hash, result_digest) = known.map(|k| (k.inputs, k.digest)).unzip();
         if is_new {
             self.work.insert_task(
                 TaskRow {
@@ -361,12 +363,15 @@ impl Graph {
                     ready_at: None,
                     wake_at: None,
                     inputs_hash: None,
-                    result_hash: None,
-                    result_digest: None,
+                    result_hash,
+                    result_digest,
                 },
                 spec.payload,
             );
             self.work.set_edges(no, false, &edges);
+            if let Some(known) = spec.known {
+                self.work.set_result(no, known.result);
+            }
             return true;
         }
         let task = self.work.task(no).expect("the task was loaded");
@@ -388,6 +393,10 @@ impl Graph {
         (task.max_tries, task.max_attempts) = limits;
         task.spec_hash = hash;
         if changed {
+            if let Some(known) = spec.known {
+                (task.result_hash, task.result_digest) = (result_hash, result_digest);
+                self.work.set_result(no, known.result);
+            }
             self.work.set_payload(no, spec.payload);
             self.work.set_edges(no, true, &edges);
         }
@@ -548,6 +557,15 @@ fn add_task(hasher: &mut Hasher, spec: &TaskSpec, hash: &Hash) {
         .int(i64::from(spec.max_tries))
         .int(i64::from(spec.max_attempts))
         .bytes(hash.as_bytes());
+    if let Some(known) = &spec.known {
+        // The next field after this list is never a hash, so the lists cannot be confused.
+        hasher
+            .fields()
+            .text("known")
+            .bytes(Hash::of_bytes(&known.result).as_bytes())
+            .bytes(known.digest.as_bytes())
+            .bytes(known.inputs.as_bytes());
+    }
 }
 
 fn submission_hash(submission: &Submission, hashes: &[Hash]) -> Hash {
@@ -663,6 +681,7 @@ mod tests {
             max_attempts: 50,
             after: Vec::new(),
             payload: (*br#"{"page":1}"#).into(),
+            known: None,
         }
     }
 
@@ -684,6 +703,7 @@ mod tests {
                 on: Condition::Settled,
             }],
             payload: (*br#"{"format":"pdf"}"#).into(),
+            known: None,
         };
         let submission = Submission {
             owner: name("user-42"),

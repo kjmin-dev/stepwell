@@ -7,7 +7,7 @@ use std::time::Duration;
 use stepwell::testing::{Engine, Local, with_time};
 use stepwell::{
     Attempt, ErrorCode, EventKey, EventKind, Executor, Failure, Graph, GraphStatus, Handler, Json,
-    Pool, PoolState, Processed, Success, Task, TaskFilter, TaskState,
+    KnownResult, Pool, PoolState, Processed, Success, Task, TaskFilter, TaskState,
 };
 
 fn two_pages() -> Graph {
@@ -124,6 +124,63 @@ async fn an_amendment_runs_only_what_has_changed() {
         .await
         .unwrap_err();
     assert!(conflict.is(&ErrorCode::RevisionConflict), "{conflict}");
+}
+
+#[tokio::test]
+async fn a_new_graph_continues_with_the_results_of_a_deleted_one() {
+    let first = engine();
+    first.client().submit("g", &two_pages()).await.unwrap();
+    first.run_until_settled(&binder(&first)).await;
+    // An application stores the results as JSON next to the keys of their tasks.
+    let results: Vec<(String, String)> = first
+        .delivered()
+        .iter()
+        .flat_map(|batch| &batch.events)
+        .filter_map(|event| {
+            let result = serde_json::to_string(&KnownResult::of(event)?).unwrap();
+            Some((event.task.clone()?, result))
+        })
+        .collect();
+    assert_eq!(results.len(), 3);
+    let known = |key: &str| -> KnownResult {
+        let (_, result) = results.iter().find(|(task, _)| task == key).unwrap();
+        serde_json::from_str(result).unwrap()
+    };
+    let graph = |second: u32| {
+        let page = |key, number: u32| Task::new(key, "render", "work").payload(&number).unwrap();
+        let book = Task::new("book", "bind", "work")
+            .after("page-1")
+            .after("page-2");
+        Graph::new("user-42")
+            .sink("app")
+            .retain_until_deleted()
+            .task(page("page-1", 1).known(known("page-1")))
+            .task(page("page-2", second).known(known("page-2")))
+            .task(book.known(known("book")))
+    };
+
+    // Another engine that knows nothing of the first graph. Nothing runs, so it needs no executor.
+    let second = engine();
+    let client = second.client();
+    client.submit("same", &graph(2)).await.unwrap();
+    let nobody: [Executor<Local>; 0] = [];
+    assert!(second.run_until_settled(nobody).await);
+    assert!(client.submit("same", &graph(2)).await.unwrap().replayed);
+    let book = client.task("same", "book").await.unwrap();
+    assert_eq!((book.state, book.attempts), (TaskState::Succeeded, 0));
+    assert_eq!(
+        book.result.unwrap().parse::<String>().unwrap(),
+        "page 1 of 2"
+    );
+    assert_eq!(book.inputs_hash, Some(known("book").inputs_hash));
+
+    // One page has changed, so this page and the book run.
+    client.submit("changed", &graph(7)).await.unwrap();
+    assert!(second.run_until_settled(&binder(&second)).await);
+    let attempts = async |key| client.task("changed", key).await.unwrap().attempts;
+    assert_eq!(attempts("page-1").await, 0);
+    assert_eq!(attempts("page-2").await, 1);
+    assert_eq!(attempts("book").await, 1);
 }
 
 #[tokio::test]

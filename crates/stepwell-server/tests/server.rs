@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use stepwell::{Attempt, ErrorCode, Executor, Failure, Graph, GraphStatus, Pool, Success, Task};
+use stepwell::{
+    Attempt, ErrorCode, Executor, Failure, Graph, GraphStatus, KnownResult, Pool, Success, Task,
+};
 use support::{Server, Sink};
 
 fn chain(tasks: u32, pool: &str) -> Graph {
@@ -88,6 +90,60 @@ async fn graphs_run_to_their_end_and_events_reach_the_sink() {
         "{graphs:?}"
     );
     worker.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_graph_continues_with_the_results_of_a_deleted_one() {
+    let server = Server::start(&[]).await;
+    let settings = Pool::new("work", 8);
+    server
+        .admin()
+        .configure_pool("work", &settings)
+        .await
+        .unwrap();
+    let worker = tokio::spawn(adder(&server, "work", 8).run());
+    let client = server.client();
+    client.submit("first", &chain(20, "work")).await.unwrap();
+    assert_eq!(client.wait("first").await.unwrap().tasks.succeeded, 20);
+    worker.abort();
+    let known: Vec<KnownResult> = client
+        .events("first", 0, Duration::ZERO)
+        .await
+        .unwrap()
+        .events
+        .iter()
+        .filter_map(KnownResult::of)
+        .collect();
+    assert_eq!(known.len(), 20);
+    client.delete("first").await.unwrap();
+    // Nobody works any more, so only the changed task and those after it stay open.
+    let tasks = (0..20u32).map(|number| {
+        let payload = if number == 15 { 100 } else { number };
+        let task = Task::new(format!("t-{number}"), "work", "work")
+            .payload(&payload)
+            .unwrap();
+        let task = task.known(known[number as usize].clone());
+        if number == 0 {
+            task
+        } else {
+            task.after(format!("t-{}", number - 1))
+        }
+    });
+    let graph = Graph::new("owner").retain_until_deleted().tasks(tasks);
+    client.submit("second", &graph).await.unwrap();
+    for _ in 0..100 {
+        if client.graph("second").await.unwrap().tasks.succeeded == 15 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let view = client.graph("second").await.unwrap();
+    assert_eq!((view.tasks.succeeded, view.tasks.open()), (15, 5));
+    let last = client.task("second", "t-14").await.unwrap();
+    assert_eq!(
+        (last.attempts, last.result.unwrap().parse::<u32>().unwrap()),
+        (0, 15)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

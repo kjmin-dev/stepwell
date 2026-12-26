@@ -932,7 +932,7 @@ impl Graph {
             let digest = self.work.task(*no).and_then(|task| task.result_digest);
             let body = digest.zip(results.get(no)).map(|(digest, result)| {
                 self.reused_bytes += result.len();
-                event::succeeded(result, &digest, true, None)
+                event::succeeded(result, &digest, inputs, true, None)
             });
             self.work.task_mut(*no).inputs_hash = Some(*inputs);
             match body {

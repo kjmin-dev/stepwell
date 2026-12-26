@@ -30,6 +30,30 @@ pub struct Dependency {
     pub on: Condition,
 }
 
+/// A result that the application has kept from an earlier event or graph.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnownResult {
+    /// The result.
+    #[serde(default)]
+    pub result: Json,
+    /// Digest of the result.
+    pub digest: String,
+    /// Identifies the inputs that produced the result.
+    pub inputs_hash: String,
+}
+
+impl KnownResult {
+    /// The result of a `task.succeeded` event.
+    pub fn of(event: &Event) -> Option<Self> {
+        Some(Self {
+            result: event.result.clone()?,
+            digest: event.digest.clone()?,
+            inputs_hash: event.inputs_hash.clone()?,
+        })
+    }
+}
+
 /// The complete definition of a task.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +78,9 @@ pub struct TaskDefinition {
     /// Data for the executor.
     #[serde(default)]
     pub payload: Json,
+    /// A result from before. The task takes it over instead of running if its inputs are the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<KnownResult>,
 }
 
 /// Body of `PUT /v1/graphs/{graph}`.
@@ -297,6 +324,8 @@ pub struct TaskView {
     pub result: Option<Json>,
     /// Digest of the result.
     pub digest: Option<String>,
+    /// Identifies the inputs that produced the result.
+    pub inputs_hash: Option<String>,
     /// The error of a task that failed.
     pub error: Option<TaskError>,
 }
@@ -372,6 +401,7 @@ pub struct TaskDetail {
     pub attempts: u32,
     pub result: Option<Json>,
     pub digest: Option<String>,
+    pub inputs_hash: Option<String>,
     pub error: Option<TaskError>,
     /// Data for the executor.
     pub payload: Json,

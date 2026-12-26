@@ -43,6 +43,7 @@ fn spec(key: &str, after: &[(&str, Condition)]) -> TaskSpec {
             })
             .collect(),
         payload: (*b"1").into(),
+        known: None,
     }
 }
 
@@ -402,6 +403,56 @@ fn only_affected_tasks_run_again_and_equal_results_stop_the_change() {
     assert_eq!(bench.graph(), GraphState::Settled);
     let reused = bench.data.events.values().rev().nth(1).unwrap();
     assert!(String::from_utf8_lossy(&reused.body).contains("\"reused\":true,\"timing\":null"));
+}
+
+#[test]
+fn a_result_from_before_is_used_only_for_the_same_inputs() {
+    let on = Condition::Succeeded;
+    let mut first = Bench::new(vec![spec("a", &[]), spec("b", &[("a", on)])]);
+    let attempt = first.begin("a");
+    first.accepted("a", attempt, success("1"));
+    let attempt = first.begin("b");
+    first.accepted("b", attempt, success("2"));
+    let known = |key: &str, after: &[(&str, Condition)], payload: &[u8]| {
+        let row = first.data.task(key).unwrap();
+        TaskSpec {
+            payload: payload.into(),
+            known: Some(Known {
+                result: first.data.bodies[&row.task_no].result.clone().unwrap(),
+                digest: row.result_digest.unwrap(),
+                inputs: row.result_hash.unwrap(),
+            }),
+            ..spec(key, after)
+        }
+    };
+    let same = vec![known("a", &[], b"1"), known("b", &[("a", on)], b"1")];
+    let mut bench = Bench::new(same.clone());
+    assert_eq!(bench.graph(), GraphState::Settled);
+    assert_eq!(bench.data.task("b").unwrap().attempts, 0);
+    // The results belong to the request.
+    assert!(matches!(
+        bench.reply(Event::Submit(submission(same.clone()))),
+        Reply::Applied { replayed: true, .. }
+    ));
+    let plain = vec![spec("a", &[]), spec("b", &[("a", on)])];
+    assert_eq!(
+        bench.code(Event::Submit(submission(plain))),
+        Code::GraphExists
+    );
+
+    // Another payload does not fit the result.
+    let mut bench = Bench::new(vec![known("a", &[], b"9"), known("b", &[("a", on)], b"1")]);
+    assert_eq!(bench.state("a"), TaskState::Ready);
+    let attempt = bench.begin("a");
+    bench.accepted("a", attempt, success("1"));
+    assert_eq!(bench.state("b"), TaskState::Succeeded);
+
+    // An amendment that goes back to an earlier definition can bring its result.
+    bench.amend(vec![known("a", &[], b"1")], &[], &[]);
+    assert_eq!(bench.graph(), GraphState::Settled);
+    // `rerun` is stronger, and an unchanged definition keeps what it has.
+    bench.amend(vec![known("a", &[], b"9")], &[], &["a"]);
+    assert_eq!(bench.state("a"), TaskState::Ready);
 }
 
 #[test]

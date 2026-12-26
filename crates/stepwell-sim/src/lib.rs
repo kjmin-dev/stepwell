@@ -77,6 +77,7 @@ pub const COVERAGE: &[&str] = &[
     "replayed",
     "restored",
     "reused",
+    "reused from another graph",
     "saved",
     "settled",
     "submitted",

@@ -59,7 +59,7 @@ pub const MAX_DEPENDENCIES: usize = 100_000;
 /// Different pools in a graph.
 pub const MAX_POOLS: usize = 32;
 /// Amendments of a graph.
-pub const MAX_AMENDMENTS: u32 = 10_000;
+pub const MAX_AMENDMENTS: u32 = 100_000;
 /// Bytes of a payload or a result.
 pub const MAX_PAYLOAD: usize = 64 * 1024;
 /// Bytes of a checkpoint.
@@ -72,8 +72,8 @@ pub const MAX_CAPACITY: u32 = 1_000;
 pub const CLASSES: u8 = 10;
 /// Shortest and longest value of `max_attempt_ms`.
 pub const ATTEMPT_RANGE: (Millis, Millis) = (1_000, 24 * 3_600_000);
-/// Longest value of `retain_ms`.
-pub const MAX_RETAIN: Millis = 90 * 86_400_000;
+/// Longest value of `retain_ms`, 100 years. Such a graph is kept until it is deleted.
+pub const MAX_RETAIN: Millis = 36_525 * 86_400_000;
 /// Default of `retain_ms`.
 pub const DEFAULT_RETAIN: Millis = 7 * 86_400_000;
 /// Default of `max_tries`.

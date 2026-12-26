@@ -186,6 +186,8 @@ Checking `inputs_hash` when a task becomes ready keeps changes from propagating 
 
 An amendment can also force a task to run again even when nothing about it changed. The engine then discards the hash of the stored result, so the result cannot be reused.
 
+The same comparison works across graphs. An application that keeps the results of a graph can submit them [with the tasks of a new one](protocol.md#results-from-before), and only tasks whose inputs differ run. A graph can therefore be deleted and continued later.
+
 ## Pools
 
 ### Demand and grants

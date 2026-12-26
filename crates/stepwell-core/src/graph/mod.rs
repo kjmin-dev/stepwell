@@ -12,6 +12,6 @@ mod tests;
 pub use machine::Graph;
 pub use types::{
     Amendment, Caller, Change, Code, Command, Completed, DepRow, Dependency, Detail, Dispatch,
-    Event, Lease, Load, Note, Reason, Reject, Reply, Report, Rows, Save, Started, Submission,
-    TaskSpec, admit_inputs,
+    Event, Known, Lease, Load, Note, Reason, Reject, Reply, Report, Rows, Save, Started,
+    Submission, TaskSpec, admit_inputs,
 };

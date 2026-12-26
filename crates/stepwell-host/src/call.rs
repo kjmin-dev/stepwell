@@ -8,7 +8,7 @@ use stepwell_core::constants::{
     DEFAULT_ATTEMPTS, DEFAULT_RETAIN, DEFAULT_TRIES, MAX_CHECKPOINT, MAX_PAYLOAD, MAX_RETRY_AFTER,
 };
 use stepwell_core::graph::{
-    Amendment, Caller, Dependency, Event, Report, Save, Submission, TaskSpec,
+    Amendment, Caller, Dependency, Event, Known, Report, Save, Submission, TaskSpec,
 };
 use stepwell_core::hash::Hash;
 use stepwell_core::model::{Bytes, Condition, Millis, Outcome, TaskState};
@@ -144,6 +144,7 @@ fn tasks(field: &str, list: Vec<wire::TaskDefinition>) -> Result<Vec<TaskSpec>, 
                 after.push(Dependency { key, on });
             }
             let max_tries = task.max_tries.unwrap_or(DEFAULT_TRIES);
+            let known = task.known.map(|known| self::known(&at("known"), &known));
             Ok(TaskSpec {
                 key: name(at("key"), &task.key)?,
                 kind: name(at("kind"), &task.kind)?,
@@ -153,9 +154,29 @@ fn tasks(field: &str, list: Vec<wire::TaskDefinition>) -> Result<Vec<TaskSpec>, 
                 max_attempts: task.max_attempts.unwrap_or(DEFAULT_ATTEMPTS.max(max_tries)),
                 after,
                 payload: Bytes::from(payload.as_bytes()),
+                known: known.transpose()?,
             })
         })
         .collect()
+}
+
+fn hash(field: impl std::fmt::Display, text: &str) -> Result<Hash, ApiError> {
+    Hash::from_text(text).ok_or_else(|| {
+        let form = "sha256: and 64 lowercase hexadecimal digits";
+        ApiError::invalid(format!("{field} has to be {form}"))
+    })
+}
+
+fn known(field: &str, known: &wire::KnownResult) -> Result<Known, ApiError> {
+    let result = known.result.get().as_bytes();
+    if result.len() > MAX_PAYLOAD {
+        return Err(too_large(format_args!("{field}.result"), result.len()));
+    }
+    Ok(Known {
+        result: Bytes::from(result),
+        digest: hash(format_args!("{field}.digest"), &known.digest)?,
+        inputs: hash(format_args!("{field}.inputs_hash"), &known.inputs_hash)?,
+    })
 }
 
 fn pools_of(tasks: &[TaskSpec]) -> BTreeSet<Name> {
@@ -259,13 +280,7 @@ fn report(outcome: wire::Outcome) -> Result<Report, ApiError> {
             if result.len() > MAX_PAYLOAD {
                 return Err(too_large("the result", result.len()));
             }
-            let digest = succeeded.digest.map(|text| {
-                Hash::from_text(&text).ok_or_else(|| {
-                    ApiError::invalid(
-                        "digest has to be sha256: and 64 lowercase hexadecimal digits",
-                    )
-                })
-            });
+            let digest = succeeded.digest.map(|text| hash("digest", &text));
             Ok(Report::Succeeded {
                 result: Bytes::from(result.as_bytes()),
                 digest: digest.transpose()?,

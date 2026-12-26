@@ -53,14 +53,14 @@ List endpoints accept `limit` and `cursor`. The response contains `next`, the `c
 | Tasks in a graph | 20,000 |
 | Dependencies in a graph | 100,000 |
 | Distinct pools in a graph | 32 |
-| Amendments of a graph | 10,000 |
+| Amendments of a graph | 100,000 |
 | Payload or result | 64 KiB |
 | Checkpoint | 16 KiB |
 | Error message | 4 KiB; longer messages are truncated |
 | Request body | 8 MiB; build larger graphs across several amendments |
 | `max_tries` | 1 to 100, default 5 |
 | `max_attempts` | 1 to 1,000, default 50, or `max_tries` if that is higher |
-| `retain_ms` | 0 to 90 days, default 7 days |
+| `retain_ms` | 0 to 100 years, default 7 days |
 | `retry_after_ms` | 0 to 1 hour; larger values are clamped |
 | `wait_ms` | 0 to 30 seconds |
 | `limit` | 1 to 500, default 100. For `claim`, 1 to 100, default 1 |
@@ -117,7 +117,7 @@ Requests that exceed a limit return `too_large` if a body, payload, result, or c
 |---|---|
 | `owner` | Required. The account used for fair sharing |
 | `sink` | Optional. Name of an operator-configured destination for [pushed events](#pushed-events) |
-| `retain_ms` | Optional. How long the graph is kept after it settles and its events are acknowledged |
+| `retain_ms` | Optional. How long the graph is kept after it settles and its events are acknowledged. With the highest value, 3,155,760,000,000, it is kept until it is deleted |
 | `tasks` | Required, may be empty |
 | `tasks[].key` | Required. Identifies the task for the lifetime of the graph |
 | `tasks[].kind` | Required. Tells the executor what to do |
@@ -127,6 +127,7 @@ Requests that exceed a limit return `too_large` if a body, payload, result, or c
 | `tasks[].max_attempts` | Optional. Started attempts of any class before the task fails |
 | `tasks[].after` | Optional. Dependencies, each with a `key` and a condition `on` (`succeeded` by default, or `settled`) |
 | `tasks[].payload` | Optional JSON value, `null` by default. The engine keeps its exact bytes |
+| `tasks[].known` | Optional. A [result from before](#results-from-before) |
 
 Within a graph, tasks of the same class are served in the order of this list. Tasks added later follow.
 
@@ -164,6 +165,30 @@ An amendment applies in full or not at all. It increments the revision by one, a
 `base_revision` is the revision the caller last saw. If another amendment was applied in the meantime, the request fails with `revision_conflict`. If this exact amendment was already applied on top of `base_revision`, the request succeeds with `replayed: true` and the current revision.
 
 Tasks cannot create other tasks. If a task's result determines further work, the application reads its event and amends the graph.
+
+### Results from before
+
+Every result comes with an `inputs_hash`, which identifies the inputs that produced it: the kind and the payload of the task, its dependencies, and their outcomes. An application that keeps results can add them to the tasks of a new graph:
+
+```json
+{
+  "key": "page-1/render",
+  "kind": "render",
+  "pool": "render-api",
+  "class": 2,
+  "payload": { "page": 1 },
+  "known": { "result": { "ref": "pages/1.png" }, "digest": "sha256:9f86…", "inputs_hash": "sha256:3b0c…" }
+}
+```
+
+When the dependencies of the task have finished, the engine compares `inputs_hash` with the current inputs. If they are the same, the task succeeds with this result, and its event says `reused`. Otherwise, the task runs. The application can therefore add every result that it still has and change the definitions at the same time. Only what a change affects runs again, as in an amendment.
+
+This continues work after its graph was deleted, or in another engine:
+
+- Copy the three fields from the event `task.succeeded` or from `GET …/tasks`. The `inputs_hash` has no other meaning, and its form can change.
+- Give the new graph a new ID. Generations start again, so with the old ID, the [key of an event](#processing-events-exactly-once) could be one that the application has already processed.
+- An amendment can contain `known` as well. It has an effect only on tasks that are new or whose definition changes, and not on tasks in `rerun`.
+- Tasks that failed have no result, so they run again.
 
 ### Cancel and delete
 
@@ -217,6 +242,7 @@ Points in time are milliseconds since the Unix epoch.
       "attempts": 2,
       "result": { "ref": "pages/1.png" },
       "digest": "sha256:9f86…",
+      "inputs_hash": "sha256:3b0c…",
       "error": null
     }
   ],
@@ -224,7 +250,7 @@ Points in time are milliseconds since the Unix epoch.
 }
 ```
 
-`result` and `digest` are `null` unless the state is `succeeded`, and `error` is `null` unless it is `failed`. The result of a task that succeeded can also be `null`, if its executor reported that.
+`result`, `digest`, and `inputs_hash` are `null` unless the state is `succeeded`, and `error` is `null` unless it is `failed`. The result of a task that succeeded can also be `null`, if its executor reported that.
 
 `GET …/tasks/{task}` returns the same object with three more fields: `payload`, `after`, and `history`, which lists the last 100 attempts, newest first:
 
@@ -248,7 +274,7 @@ Each graph has its own sequence of events, numbered from 1 without gaps.
 
 | `type` | Further fields |
 |---|---|
-| `task.succeeded` | `task`, `generation`, `result`, `digest`, `reused`, `timing` |
+| `task.succeeded` | `task`, `generation`, `result`, `digest`, `inputs_hash`, `reused`, `timing` |
 | `task.failed` | `task`, `generation`, `error`, `timing` |
 | `task.skipped` | `task`, `generation`, `dependency` |
 | `graph.settled` | `revision`, `tasks` with the number of tasks in each state |
@@ -263,13 +289,14 @@ Each graph has its own sequence of events, numbered from 1 without gaps.
   "generation": 8,
   "result": { "ref": "pages/1.png" },
   "digest": "sha256:9f86…",
+  "inputs_hash": "sha256:3b0c…",
   "reused": false,
   "timing": { "attempts": 2, "tries": 1, "wait_ms": 4200, "run_ms": 1850 }
 }
 ```
 
 - A task produces exactly one event for each generation in which it succeeds, fails, or is skipped. If an amendment starts a new generation before the task finishes, the old generation produces no event.
-- `reused` is true when the result comes from an earlier generation. No attempt ran, and `timing` is `null`.
+- `reused` is true when the result comes from an earlier generation or from [`known`](#results-from-before). No attempt ran, and `timing` is `null`.
 - `error` is `{ "class": "permanent", "message": "…" }`. Its class is one of the [error classes](design.md#errors-and-retries). If `max_attempts` was reached, the message says so.
 - `dependency` is the key of the dependency that caused the task to be skipped.
 - Every amendment is followed by a `graph.settled` event for that revision or a later one, unless the graph is canceled.

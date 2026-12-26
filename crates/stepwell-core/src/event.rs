@@ -46,14 +46,17 @@ fn timing(out: &mut Vec<u8>, timing: Option<Timing>) {
 pub(crate) fn succeeded(
     result: &[u8],
     digest: &Hash,
+    inputs: &Hash,
     reused: bool,
     time: Option<Timing>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(result.len() + 200);
+    let mut out = Vec::with_capacity(result.len() + 300);
     out.extend_from_slice(b"{\"result\":");
     out.extend_from_slice(result);
     json::key(&mut out, "digest");
     json::string(&mut out, &digest.to_text());
+    json::key(&mut out, "inputs_hash");
+    json::string(&mut out, &inputs.to_text());
     json::key(&mut out, "reused");
     out.extend_from_slice(if reused { b"true" } else { b"false" });
     timing(&mut out, time);
@@ -178,7 +181,7 @@ mod tests {
             kind: "task.succeeded".into(),
             task_key: Some(Name::new("page-1/render").unwrap()),
             generation: Some(8),
-            body: succeeded(b"{\"ref\":1}", &digest, false, Some(time)).into(),
+            body: succeeded(b"{\"ref\":1}", &digest, &digest, false, Some(time)).into(),
         };
         let mut out = Vec::new();
         row.write_json(&mut out);
@@ -186,7 +189,7 @@ mod tests {
             String::from_utf8(out).unwrap(),
             format!(
                 "{{\"seq\":12,\"at\":5,\"type\":\"task.succeeded\",\"task\":\"page-1/render\",\"generation\":8,\
-                 \"result\":{{\"ref\":1}},\"digest\":\"{}\",\"reused\":false,\
+                 \"result\":{{\"ref\":1}},\"digest\":\"{0}\",\"inputs_hash\":\"{0}\",\"reused\":false,\
                  \"timing\":{{\"attempts\":2,\"tries\":1,\"wait_ms\":4200,\"run_ms\":1850}}}}",
                 digest.to_text()
             )

@@ -67,6 +67,7 @@ pub use http::Http;
 pub use stepwell_protocol as protocol;
 pub use stepwell_protocol::webhook::Secret;
 pub use stepwell_protocol::{
-    AttemptState, ErrorCode, Event, EventBatch, EventKind, GraphStatus, Json, PoolState, TaskState,
+    AttemptState, ErrorCode, Event, EventBatch, EventKind, GraphStatus, Json, KnownResult,
+    PoolState, TaskState,
 };
 pub use transport::{MaybeSend, MaybeSync, Request, Response, Transport, TransportError};

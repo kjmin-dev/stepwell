@@ -51,6 +51,7 @@ let amended = client
 - A 413 without a body from the engine comes from a proxy with a lower limit. It is reported as `too_large`.
 - `Error` has the variants `Api` (with the code and details), `Transport`, `Decode`, and `Configuration`. `error.is(&ErrorCode::NotFound)` checks for a code. Unknown codes are kept as text.
 - A payload is serialized once when the task is created. Retries send the same bytes because the engine compares bytes.
+- `Graph::retain_until_deleted` keeps a graph for later amendments. After it was deleted, `Task::known` starts a new graph with the [results of the old one](protocol.md#results-from-before). `KnownResult::of(&event)` takes them from an event, and they can be stored as JSON.
 - `Pool` holds the settings of a pool: `max_attempt`, `reserve`, and `max_per_owner`, which keeps long tasks of one owner from occupying the whole pool.
 
 ### Events

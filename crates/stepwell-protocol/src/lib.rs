@@ -28,8 +28,8 @@ pub use error::{ErrorBody, ErrorCode, ErrorInfo};
 pub use event::{Event, EventBatch, EventKind, TaskError, Timing};
 pub use graph::{
     Acknowledgment, Amendment, Applied, AttemptState, AttemptView, CanceledGraph, Condition,
-    Dependency, EventCounts, EventList, GraphEntry, GraphList, GraphStatus, GraphView, Submission,
-    TaskCounts, TaskDefinition, TaskDetail, TaskList, TaskState, TaskView,
+    Dependency, EventCounts, EventList, GraphEntry, GraphList, GraphStatus, GraphView, KnownResult,
+    Submission, TaskCounts, TaskDefinition, TaskDetail, TaskList, TaskState, TaskView,
 };
 pub use json::Json;
 pub use pool::{Info, PoolList, PoolSettings, PoolState, PoolView, Reserved};
