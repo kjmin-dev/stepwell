@@ -1,0 +1,445 @@
+//! Grants, attempts, leases, reports of executors, and retries.
+
+use super::machine::Graph;
+use super::types::{
+    Caller, Code, Command, Dispatch, Lease, Note, Reason, Reject, Reply, Report, Rows, Started,
+};
+use crate::constants::{
+    ACCEPT_MARGIN, DISPATCH_REPEATS, LEASE, MAX_ATTEMPTS, MAX_RETRY_AFTER, START_WINDOW,
+};
+use crate::event::{self, Timing};
+use crate::hash::Hash;
+use crate::message::{Grant, Offer};
+use crate::model::{
+    AttemptRow, AttemptState, Bytes, GraphSlotRow, GraphState, Millis, Outcome, TaskState,
+};
+use crate::{Name, retry};
+
+impl Graph {
+    pub(super) fn accept_grant(&mut self, grant: Grant) {
+        let known = self
+            .work
+            .graph()
+            .filter(|g| g.incarnation == grant.graph.incarnation);
+        let Some(graph) = known else {
+            // A grant for a later incarnation than the current one cannot exist.
+            self.gone(grant.graph, grant.pool);
+            return;
+        };
+        let active = graph.state == GraphState::Active;
+        let pool = grant.pool;
+        let Some(link) = self.work.link(&pool) else {
+            return;
+        };
+        let mut last_slot = link.last_slot;
+        if grant.acked_seq > link.acked_seq {
+            let done = grant.acked_seq == link.seq;
+            let link = self.work.link_mut(&pool);
+            link.acked_seq = grant.acked_seq;
+            if done {
+                link.wake_at = None;
+            }
+            let confirmed: Vec<i64> = self
+                .work
+                .slots()
+                .filter(|slot| {
+                    slot.pool_id == pool
+                        && slot.released_seq.is_some_and(|seq| seq <= grant.acked_seq)
+                })
+                .map(|slot| slot.slot_no)
+                .collect();
+            for slot in confirmed {
+                self.work.delete_slot(&pool, slot);
+            }
+        }
+        let mut offers = grant.offers;
+        offers.sort_unstable_by_key(|offer| offer.slot);
+        for offer in offers {
+            if offer.slot <= last_slot {
+                continue;
+            }
+            last_slot = offer.slot;
+            self.work.link_mut(&pool).last_slot = offer.slot;
+            let in_time = self.now() + START_WINDOW + grant.max_attempt_ms + ACCEPT_MARGIN
+                <= offer.expires_at;
+            let task = if active && in_time {
+                self.next_ready(&pool, offer.class)
+            } else {
+                None
+            };
+            let slot = GraphSlotRow {
+                pool_id: pool.clone(),
+                slot_no: offer.slot,
+                task_no: task,
+                attempt: None,
+                route: grant.route.clone(),
+                max_attempt_ms: grant.max_attempt_ms,
+                wake_at: None,
+                outcome: None,
+                released_seq: None,
+            };
+            if let Some(task) = task {
+                self.use_slot(task, slot, offer);
+            } else {
+                self.work.insert_slot(slot);
+                self.release(&pool, offer.slot, Outcome::Unused);
+            }
+        }
+    }
+
+    fn next_ready(&self, pool: &Name, class: u8) -> Option<u32> {
+        self.work
+            .tasks()
+            .find(|task| {
+                task.state == TaskState::Ready && task.class == class && task.pool_id == *pool
+            })
+            .map(|task| task.task_no)
+    }
+
+    fn use_slot(&mut self, task: u32, mut slot: GraphSlotRow, offer: Offer) {
+        let now = self.now();
+        let graph = self.work.graph_mut();
+        let attempt = graph.next_attempt;
+        graph.next_attempt += 1;
+        slot.attempt = Some(attempt);
+        let route = slot.route.clone();
+        let pool = slot.pool_id.clone();
+        self.work.insert_slot(slot);
+        let row = self.work.task_mut(task);
+        row.state = TaskState::Granted;
+        row.last_attempt = Some(attempt);
+        row.wake_at = Some(now + DISPATCH_REPEATS[0]);
+        let generation = row.generation;
+        self.work.insert_attempt(AttemptRow {
+            task_no: task,
+            attempt,
+            generation,
+            state: AttemptState::Granted,
+            token_key: self.context.token_key,
+            pool_id: pool.clone(),
+            slot_no: offer.slot,
+            executor: None,
+            granted_at: now,
+            started_at: None,
+            lease_until: now + START_WINDOW,
+            deadline: None,
+            ended_at: None,
+            error_class: None,
+        });
+        self.touch_later(&pool);
+        self.dispatch(task, attempt, route);
+    }
+
+    fn dispatch(&mut self, task: u32, attempt: u32, route: Name) {
+        let graph = self.reference(self.work.graph().expect("an attempt has a graph"));
+        let row = self.work.task(task).expect("the task was loaded");
+        let token_key = self.work.attempt(task, attempt).map_or(0, |a| a.token_key);
+        let command = Command::Dispatch(Dispatch {
+            graph,
+            route,
+            class: row.class,
+            task: row.task_key.clone(),
+            kind: row.kind.clone(),
+            attempt,
+            token_key,
+        });
+        self.commands.push(command);
+    }
+
+    /// The attempt that an executor refers to, as `(task_no, attempt)`.
+    fn find(&self, caller: &Caller) -> Option<(u32, &AttemptRow)> {
+        self.work
+            .graph()
+            .filter(|graph| graph.incarnation == caller.incarnation)?;
+        let task = self.work.task_no(&caller.task)?;
+        Some((task, self.work.attempt(task, caller.attempt)?))
+    }
+
+    pub(super) fn start(&mut self, caller: &Caller, rows: &Rows) -> Result<Reply, Reject> {
+        let now = self.now();
+        let (no, attempt) = self.find(caller).ok_or_else(over)?;
+        match attempt.state {
+            AttemptState::Granted if now < attempt.lease_until => {}
+            AttemptState::Running if now < attempt.lease_until => {
+                if attempt.executor.as_ref() != Some(&caller.executor) {
+                    return Err(Reject::new(
+                        Code::AlreadyStarted,
+                        "another executor started the attempt",
+                    ));
+                }
+                return Ok(self.started(no, caller.attempt, rows));
+            }
+            _ => return Err(over()),
+        }
+        let (pool, slot) = (attempt.pool_id.clone(), attempt.slot_no);
+        let limit = self
+            .work
+            .slot(&pool, slot)
+            .map_or(0, |slot| slot.max_attempt_ms);
+        let row = self.work.attempt_mut(no, caller.attempt);
+        row.state = AttemptState::Running;
+        row.executor = Some(caller.executor.clone());
+        row.started_at = Some(now);
+        row.deadline = Some(now + limit);
+        row.lease_until = now + limit.min(LEASE);
+        let lease = row.lease_until;
+        let task = self.work.task_mut(no);
+        task.state = TaskState::Running;
+        task.wake_at = Some(lease);
+        task.attempts += 1;
+        let note = Note::Started {
+            pool: task.pool_id.clone(),
+            class: task.class,
+            wait_ms: now - task.ready_at.unwrap_or(now),
+        };
+        self.notes.push(note);
+        self.undispatch(&pool, slot, caller.attempt);
+        Ok(self.started(no, caller.attempt, rows))
+    }
+
+    fn started(&self, no: u32, attempt: u32, rows: &Rows) -> Reply {
+        let task = self.work.task(no).expect("the task was loaded");
+        let payload = self.work.payloads.get(&no).cloned();
+        Reply::Started(Started {
+            generation: task.generation,
+            payload: payload.unwrap_or_else(|| Bytes::from(*b"null")),
+            inputs: rows
+                .dep_counts
+                .iter()
+                .find(|(id, _)| *id == no)
+                .map_or(0, |(_, count)| *count),
+            tries: task.tries,
+            max_tries: task.max_tries,
+            lease: self.lease(no, attempt),
+        })
+    }
+
+    fn lease(&self, no: u32, attempt: u32) -> Lease {
+        let row = self
+            .work
+            .attempt(no, attempt)
+            .expect("the attempt was loaded");
+        Lease {
+            lease_ms: row.lease_until - self.now(),
+            remaining_ms: row.deadline.unwrap_or(row.lease_until) - self.now(),
+        }
+    }
+
+    pub(super) fn heartbeat(&mut self, caller: &Caller) -> Result<Reply, Reject> {
+        let now = self.now();
+        let (no, attempt) = self.find(caller).ok_or_else(over)?;
+        if attempt.state != AttemptState::Running
+            || attempt.executor.as_ref() != Some(&caller.executor)
+            || now >= attempt.lease_until
+        {
+            return Err(over());
+        }
+        let row = self.work.attempt_mut(no, caller.attempt);
+        row.lease_until = row.deadline.unwrap_or(i64::MAX).min(now + LEASE);
+        let lease = row.lease_until;
+        self.work.task_mut(no).wake_at = Some(lease);
+        Ok(Reply::Extended(self.lease(no, caller.attempt)))
+    }
+
+    pub(super) fn complete(&mut self, caller: &Caller, report: Report) -> Reply {
+        let result = self.completed(caller, report);
+        // The dependents of this task were loaded together with the attempt.
+        self.unblock_finished();
+        match result {
+            Ok(completed) => Reply::Completed(completed),
+            Err(reject) => Reply::Rejected(reject),
+        }
+    }
+
+    fn completed(&mut self, caller: &Caller, report: Report) -> Result<Result<(), Reason>, Reject> {
+        let Some(graph) = self
+            .work
+            .graph()
+            .filter(|g| g.incarnation == caller.incarnation)
+        else {
+            return Ok(Err(Reason::AttemptOver));
+        };
+        let graph_state = graph.state;
+        let Some((no, attempt)) = self.find(caller) else {
+            return Ok(Err(match graph_state {
+                GraphState::Canceled => Reason::GraphCanceled,
+                GraphState::Deleting => Reason::AttemptOver,
+                _ => Reason::Superseded,
+            }));
+        };
+        if attempt.executor.as_ref() != Some(&caller.executor) {
+            return Err(Reject::new(
+                Code::NotStarted,
+                "this executor did not start the attempt",
+            ));
+        }
+        let task = self.work.task(no).expect("the task was loaded");
+        let current = task.last_attempt == Some(caller.attempt);
+        let same_generation = attempt.generation == task.generation;
+        let open = same_generation && !task.state.is_finished();
+        let (pool, slot, state) = (attempt.pool_id.clone(), attempt.slot_no, attempt.state);
+        match (state, report) {
+            (AttemptState::Succeeded, Report::Succeeded { .. })
+            | (AttemptState::Failed, Report::Failed { .. }) => Ok(Ok(())),
+            (AttemptState::Running | AttemptState::Lost, Report::Succeeded { result, digest })
+                if open =>
+            {
+                self.accept(no, caller.attempt, result, digest);
+                Ok(Ok(()))
+            }
+            (
+                AttemptState::Running,
+                Report::Failed {
+                    class,
+                    message,
+                    retry_after_ms,
+                },
+            ) if current && open => {
+                let now = self.now();
+                let row = self.work.attempt_mut(no, caller.attempt);
+                row.state = AttemptState::Failed;
+                row.ended_at = Some(now);
+                row.error_class = Some(class);
+                self.release(&pool, slot, class);
+                self.retry_or_fail(no, class, &message, retry_after_ms);
+                Ok(Ok(()))
+            }
+            (_, report) => {
+                let (outcome, failure) = match report {
+                    Report::Succeeded { .. } => (Outcome::Succeeded, false),
+                    Report::Failed { class, .. } => (class, true),
+                };
+                self.release(&pool, slot, outcome);
+                Ok(Err(match graph_state {
+                    GraphState::Canceled => Reason::GraphCanceled,
+                    GraphState::Deleting => Reason::AttemptOver,
+                    _ if !same_generation => Reason::Superseded,
+                    _ if failure => Reason::AttemptOver,
+                    _ => Reason::TaskFinished,
+                }))
+            }
+        }
+    }
+
+    fn accept(&mut self, no: u32, attempt: u32, result: Bytes, digest: Option<Hash>) {
+        let now = self.now();
+        if self.work.task(no).and_then(|task| task.last_attempt) != Some(attempt) {
+            self.supersede(no);
+        }
+        let row = self.work.attempt_mut(no, attempt);
+        row.state = AttemptState::Succeeded;
+        row.ended_at = Some(now);
+        let (pool, slot, started) = (row.pool_id.clone(), row.slot_no, row.started_at);
+        self.release(&pool, slot, Outcome::Succeeded);
+        let digest = digest.unwrap_or_else(|| Hash::of_bytes(&result));
+        let time = self.timing(no, started);
+        let task = self.work.task_mut(no);
+        task.result_hash = task.inputs_hash;
+        task.result_digest = Some(digest);
+        let body = event::succeeded(&result, &digest, false, Some(time));
+        self.work.set_result(no, result);
+        self.finish(no, TaskState::Succeeded, "task.succeeded", body);
+    }
+
+    fn timing(&self, no: u32, started: Option<Millis>) -> Timing {
+        let task = self.work.task(no).expect("the task was loaded");
+        let started = started.unwrap_or_else(|| self.now());
+        Timing {
+            attempts: task.attempts,
+            tries: task.tries,
+            wait_ms: (started - task.ready_at.unwrap_or(started)).max(0),
+            run_ms: self.now() - started,
+        }
+    }
+
+    /// The current started attempt ended without a result.
+    fn retry_or_fail(&mut self, no: u32, class: Outcome, message: &str, retry_after: Millis) {
+        let counted = matches!(
+            class,
+            Outcome::Transient | Outcome::Permanent | Outcome::Lost
+        );
+        let task = self.work.task_mut(no);
+        task.tries += u32::from(counted);
+        let (attempts, last) = (task.attempts, task.last_attempt);
+        if class == Outcome::Permanent
+            || (counted && task.tries >= task.max_tries)
+            || attempts >= MAX_ATTEMPTS
+        {
+            let error = event::error(class, message);
+            self.work.set_error(no, error.clone());
+            let started = last
+                .and_then(|a| self.work.attempt(no, a))
+                .and_then(|attempt| attempt.started_at);
+            let body = event::failed(&error, Some(self.timing(no, started)));
+            self.finish(no, TaskState::Failed, "task.failed", body);
+        } else if class == Outcome::Operator {
+            self.become_ready(no);
+        } else {
+            let after = retry_after.clamp(0, MAX_RETRY_AFTER);
+            let delay = retry::task_delay(attempts, after, self.context.draw());
+            let at = self.now() + delay;
+            let task = self.work.task_mut(no);
+            task.state = TaskState::RetryWait;
+            task.wake_at = Some(at);
+        }
+    }
+
+    /// The `wake_at` of a task has passed.
+    pub(super) fn task_due(&mut self, no: u32) {
+        let now = self.now();
+        let task = self.work.task(no).expect("the task was loaded");
+        let state = task.state;
+        match state {
+            TaskState::Blocked => return self.resolve_due(no),
+            TaskState::RetryWait => return self.become_ready(no),
+            TaskState::Granted | TaskState::Running => {}
+            _ => {
+                self.work.task_mut(no).wake_at = None;
+                return;
+            }
+        }
+        let number = task
+            .last_attempt
+            .expect("a granted or running task has an attempt");
+        let attempt = self
+            .work
+            .attempt(no, number)
+            .expect("the current attempt was loaded");
+        let (granted_at, lease) = (attempt.granted_at, attempt.lease_until);
+        let (pool, slot) = (attempt.pool_id.clone(), attempt.slot_no);
+        if now < lease {
+            if state == TaskState::Granted {
+                let next = DISPATCH_REPEATS.iter().map(|delay| granted_at + delay);
+                let next = next.chain([lease]).find(|at| *at > now).unwrap_or(lease);
+                self.work.task_mut(no).wake_at = Some(next);
+                if let Some(route) = self.work.slot(&pool, slot).map(|slot| slot.route.clone()) {
+                    self.dispatch(no, number, route);
+                }
+            } else {
+                self.work.task_mut(no).wake_at = Some(lease);
+            }
+            return;
+        }
+        let row = self.work.attempt_mut(no, number);
+        row.state = AttemptState::Lost;
+        row.ended_at = Some(now);
+        if state == TaskState::Granted {
+            self.undispatch(&pool, slot, number);
+            self.release(&pool, slot, Outcome::Unused);
+            self.become_ready(no);
+        } else {
+            self.work.attempt_mut(no, number).error_class = Some(Outcome::Lost);
+            self.release(&pool, slot, Outcome::Lost);
+            self.retry_or_fail(
+                no,
+                Outcome::Lost,
+                "the executor stopped sending heartbeats",
+                0,
+            );
+        }
+    }
+}
+
+fn over() -> Reject {
+    Reject::new(Code::AttemptOver, "the attempt has ended or was superseded")
+}

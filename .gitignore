@@ -2,3 +2,13 @@
 /.mise/
 /mise.local.toml
 .DS_Store
+# Built Workers, and what wrangler stores locally
+/crates/stepwell-cloudflare/build/
+/examples/*/build/
+node_modules/
+.wrangler/
+.dev.vars*
+# Written by `stepwell-server init`; contains keys
+/stepwell.toml
+/stepwell.env
+/data/
