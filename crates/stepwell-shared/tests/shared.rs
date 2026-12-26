@@ -1,8 +1,6 @@
 //! Tests on real databases. `STEPWELL_TEST_DATABASES` contains their addresses, separated by
 //! commas and without the name of a database. `scripts/databases.yaml` starts them in containers.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use stepwell_core::graph::{self, Graph, TaskSpec};
 use stepwell_core::memory::{Committed, GraphData, PoolData};
 use stepwell_core::pool::{self, Pool, Settings};
@@ -11,59 +9,11 @@ use stepwell_shared::{Error, Options, Shared, migrate};
 use stepwell_sim::{Config, Database, Shadow, run_on};
 use tokio::runtime::Runtime;
 
+mod common;
+use common::{create, drop_database, servers};
+
 /// Seeds for each database.
 const SEEDS: u64 = 40;
-
-fn servers() -> Vec<String> {
-    let list = std::env::var("STEPWELL_TEST_DATABASES").unwrap_or_default();
-    let servers: Vec<String> = list
-        .split(',')
-        .filter(|url| !url.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    if servers.is_empty() {
-        eprintln!("skipped because STEPWELL_TEST_DATABASES is not set");
-    }
-    servers
-}
-
-fn options(server: &str, database: &str) -> Options {
-    Options {
-        url: format!("{}/{database}", server.trim_end_matches('/')),
-        connections: 8,
-        tls: false,
-        ca_file: None,
-    }
-}
-
-/// Creates an empty database, which stays on the server.
-async fn create(server: &str) -> Options {
-    static NUMBER: AtomicU64 = AtomicU64::new(0);
-    let elapsed = std::time::UNIX_EPOCH.elapsed().unwrap().as_micros();
-    let name = format!(
-        "stepwell_{elapsed}_{}",
-        NUMBER.fetch_add(1, Ordering::Relaxed)
-    );
-    if server.starts_with("mysql") {
-        use mysql_async::prelude::Queryable;
-        let mut connection = mysql_async::Conn::from_url(server).await.unwrap();
-        connection
-            .query_drop(format!("CREATE DATABASE {name}"))
-            .await
-            .unwrap();
-    } else {
-        let url = format!("{server}/postgres");
-        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
-            .await
-            .unwrap();
-        tokio::spawn(connection);
-        client
-            .batch_execute(&format!("CREATE DATABASE {name}"))
-            .await
-            .unwrap();
-    }
-    options(server, &name)
-}
 
 struct Tested<'a> {
     shared: &'a Shared,
@@ -143,6 +93,7 @@ fn shared_databases_behave_like_the_storage_in_memory() {
                         if let Err(failure) = run_on(&config, &mut Shadow::new(tested)) {
                             panic!("{server}: {failure}");
                         }
+                        runtime.block_on(drop_database(&options));
                     }
                 });
             }
@@ -172,6 +123,7 @@ async fn a_migration_can_be_repeated_and_run_twice_at_once() {
         );
         assert_eq!(migrate(&options).await.unwrap(), 0);
         shared.check().await.unwrap();
+        drop_database(&options).await;
     }
 }
 
@@ -212,6 +164,7 @@ async fn instances_do_not_disturb_each_other() {
         assert_eq!(instances[1].due().await.unwrap(), []);
         let nothing = instances[0].claim(&name("n"), &name("r"), 5).await.unwrap();
         assert_eq!(nothing, []);
+        drop_database(&options).await;
     }
 }
 
@@ -226,6 +179,7 @@ async fn an_interrupted_migration_continues() {
             migrate(&options).await.unwrap();
             assert_eq!(migrate(&options).await.unwrap(), 0);
             Shared::new(&options).unwrap().check().await.unwrap();
+            drop_database(&options).await;
         }
     }
 }
@@ -278,6 +232,7 @@ async fn many_large_payloads_change_in_one_transaction() {
         }
         let data = shared.dump_graph(&id).await.unwrap();
         assert!(data.bodies.values().all(|body| body.payload[0] == b'2'));
+        drop_database(&options).await;
     }
 }
 
@@ -294,7 +249,11 @@ async fn a_replica_of_postgres_counts_as_unavailable() {
             "{}?options=-c%20default_transaction_read_only%3Don",
             options.url
         );
-        let shared = Shared::new(&Options { url, ..options }).unwrap();
+        let read_only = Options {
+            url,
+            ..options.clone()
+        };
+        let shared = Shared::new(&read_only).unwrap();
         let id = UnitId::pool(name("n"), name("p"));
         let settings = Settings {
             route: name("r"),
@@ -306,5 +265,6 @@ async fn a_replica_of_postgres_counts_as_unavailable() {
         let error = shared.transact::<Pool>(&id, &event, 1, 1).await;
         let error = error.map(drop).unwrap_err();
         assert!(matches!(error, Error::Unavailable(_)), "{error}");
+        drop_database(&options).await;
     }
 }
