@@ -10,7 +10,7 @@ use futures_util::future::{Either, Shared, select};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
-use stepwell_protocol::{AttemptMessage, Input, Json, Started, TaskState};
+use stepwell_protocol::{AttemptMessage, Checkpoint, ErrorCode, Input, Json, Started, TaskState};
 
 use crate::executor::Port;
 use crate::graph::millis;
@@ -46,6 +46,8 @@ struct Inner {
     started: Started,
     over: Signal,
     port: Box<dyn Port>,
+    /// The number and the text of the last checkpoint.
+    saved: futures_util::lock::Mutex<(u32, Json)>,
 }
 
 impl fmt::Debug for Attempt {
@@ -67,11 +69,14 @@ impl Attempt {
         over: Signal,
         port: Box<dyn Port>,
     ) -> Self {
+        let saved = started.checkpoint.clone();
+        let saved = saved.map_or((0, Json::null()), |last| (last.number, last.value));
         #[allow(
             clippy::arc_with_non_send_sync,
             reason = "on WebAssembly, nothing is sent"
         )]
         Self(Arc::new(Inner {
+            saved: saved.into(),
             message,
             started,
             over,
@@ -157,6 +162,58 @@ impl Attempt {
                 "the payload does not have the expected form: {error}"
             ))
         })
+    }
+
+    /// What an earlier attempt of this generation has saved with [`Attempt::save_checkpoint`].
+    ///
+    /// # Errors
+    ///
+    /// A checkpoint of another type is a `permanent` failure.
+    pub fn checkpoint<T: DeserializeOwned>(&self) -> Result<Option<T>, Failure> {
+        let Some(checkpoint) = &self.0.started.checkpoint else {
+            return Ok(None);
+        };
+        checkpoint.value.parse().map_err(|error| {
+            Failure::permanent(format!(
+                "the checkpoint does not have the expected form: {error}"
+            ))
+        })
+    }
+
+    /// Saves up to 16 KiB of JSON for the next attempt, in case this one does not finish. It
+    /// replaces the previous checkpoint. When this returns, the engine has stored it.
+    ///
+    /// A typical use is the number of a job at an external service: the next attempt waits for
+    /// the same job instead of paying for another one.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the attempt is over or the engine cannot be reached. A value that is too large is
+    /// a `permanent` failure.
+    pub async fn save_checkpoint<T: Serialize + ?Sized>(&self, value: &T) -> Result<(), Failure> {
+        let value = Json::new(value).map_err(Failure::permanent)?;
+        // One after the other, so that the last value also has the highest number.
+        let mut saved = self.0.saved.lock().await;
+        if saved.0 > 0 && saved.1 == value {
+            return Ok(());
+        }
+        let checkpoint = Checkpoint {
+            number: saved.0 + 1,
+            value: value.clone(),
+        };
+        // If the outcome is unknown, the number must not be used for another value.
+        saved.0 += 1;
+        saved.1 = Json::null();
+        match self.0.port.save(checkpoint).await {
+            Ok(()) => {
+                saved.1 = value;
+                Ok(())
+            }
+            Err(Error::Api(info)) if info.code == ErrorCode::TooLarge => {
+                Err(Failure::permanent(info))
+            }
+            Err(error) => Err(Failure::of_engine(error)),
+        }
     }
 
     /// The outcomes of all dependencies in the order of their keys.
@@ -394,7 +451,7 @@ impl Failure {
     }
 
     fn of_engine(error: Error) -> Self {
-        if error.is(&stepwell_protocol::ErrorCode::AttemptOver) {
+        if error.is(&ErrorCode::AttemptOver) {
             Self::canceled()
         } else {
             Self::transient(error)

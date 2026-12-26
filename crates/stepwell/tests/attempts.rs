@@ -132,3 +132,55 @@ async fn a_retry_has_the_same_idempotency_key_and_a_new_generation_another_one()
     }
     assert!(keys[0] != keys[3] && keys[3] != keys[6] && keys[0] != keys[6]);
 }
+
+#[tokio::test]
+async fn the_next_attempt_continues_where_the_last_one_stopped() {
+    let engine = engine();
+    let orders = Arc::new(AtomicU32::new(0));
+    let counted = orders.clone();
+    let executor = Executor::new(engine.client(), "work").handle_fn("render", move |attempt| {
+        let (attempt, orders): (Attempt, _) = (attempt, counted.clone());
+        async move {
+            // Orders an expensive job at another service only once.
+            let job = if let Some(job) = attempt.checkpoint::<String>()? {
+                job
+            } else {
+                let job = format!("job-{}", orders.fetch_add(1, Ordering::Relaxed));
+                attempt.save_checkpoint(&job).await?;
+                // Nothing has changed, so nothing is sent.
+                attempt.save_checkpoint(&job).await?;
+                job
+            };
+            if attempt.tries() < 2 {
+                return Err(Failure::transient("the connection broke while waiting"));
+            }
+            Success::json(&job)
+        }
+    });
+    let graph = Graph::new("user-42").task(Task::new("film", "render", "work"));
+    let client = engine.client();
+    client.submit("g", &graph).await.unwrap();
+    assert!(engine.run_until_settled(&executor).await);
+    let task = client.task("g", "film").await.unwrap();
+    assert_eq!((task.tries, orders.load(Ordering::Relaxed)), (2, 1));
+    assert_eq!(task.result.unwrap().parse::<String>().unwrap(), "job-0");
+    // Another generation starts from the beginning.
+    client.amend("g", 1).rerun("film").send().await.unwrap();
+    assert!(engine.run_until_settled(&executor).await);
+    assert_eq!(orders.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn a_checkpoint_has_a_limit() {
+    let engine = engine();
+    let executor =
+        Executor::new(engine.client(), "work").handle_fn("render", async |attempt: Attempt| {
+            attempt.save_checkpoint(&"x".repeat(16 * 1024)).await?;
+            Ok(Success::empty())
+        });
+    let graph = Graph::new("user-42").task(Task::new("film", "render", "work"));
+    engine.client().submit("g", &graph).await.unwrap();
+    assert!(engine.run_until_settled(&executor).await);
+    let task = engine.client().task("g", "film").await.unwrap();
+    assert_eq!(task.error.unwrap().class, "permanent");
+}

@@ -73,11 +73,14 @@ CREATE TABLE IF NOT EXISTS task (
 ) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
 
 CREATE TABLE IF NOT EXISTS task_body (
-  graph_no bigint     NOT NULL,
-  task_no  int        NOT NULL,
-  payload  mediumblob NOT NULL,
-  result   mediumblob,
-  error    text CHARACTER SET utf8mb4,
+  graph_no              bigint     NOT NULL,
+  task_no               int        NOT NULL,
+  payload               mediumblob NOT NULL,
+  result                mediumblob,
+  error                 text CHARACTER SET utf8mb4,
+  checkpoint            blob,
+  checkpoint_generation int,
+  checkpoint_no         int,
   PRIMARY KEY (graph_no, task_no)
 ) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
 

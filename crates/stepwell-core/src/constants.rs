@@ -43,6 +43,8 @@ pub const MAX_POOLS: usize = 32;
 pub const MAX_AMENDMENTS: u32 = 10_000;
 /// Bytes of a payload or a result.
 pub const MAX_PAYLOAD: usize = 64 * 1024;
+/// Bytes of a checkpoint.
+pub const MAX_CHECKPOINT: usize = 16 * 1024;
 /// Bytes of an error message. Longer messages are cut.
 pub const MAX_MESSAGE: usize = 4 * 1024;
 /// Capacity of a pool.

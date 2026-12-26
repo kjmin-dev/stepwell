@@ -55,6 +55,7 @@ List endpoints accept `limit` and `cursor`. The response contains `next`, the `c
 | Distinct pools in a graph | 32 |
 | Amendments of a graph | 10,000 |
 | Payload or result | 64 KiB |
+| Checkpoint | 16 KiB |
 | Error message | 4 KiB; longer messages are truncated |
 | Request body | 8 MiB; build larger graphs across several amendments |
 | `max_tries` | 1 to 100, default 5 |
@@ -66,7 +67,7 @@ List endpoints accept `limit` and `cursor`. The response contains `next`, the `c
 | Pool capacity | 0 to 1,000 |
 | `max_attempt_ms` | 1 second to 24 hours |
 
-Requests that exceed a limit return `too_large` if a body, payload, or result is too large, `invalid_graph` if a graph is too large, and `invalid_request` otherwise.
+Requests that exceed a limit return `too_large` if a body, payload, result, or checkpoint is too large, `invalid_graph` if a graph is too large, and `invalid_request` otherwise.
 
 ## Client API
 
@@ -362,13 +363,14 @@ The three `POST` requests identify the attempt in the body:
   "max_tries": 5,
   "attempts": 2,
   "max_attempts": 50,
+  "checkpoint": { "number": 3, "value": { "job": "r-81" } },
   "lease_ms": 60000,
   "heartbeat_ms": 20000,
   "remaining_ms": 600000
 }
 ```
 
-`inputs` is the number of dependencies, `tries` is the number of tries used before this attempt, and `attempts` is the number of started attempts in this generation, including this one.
+`inputs` is the number of dependencies, `tries` is the number of tries used before this attempt, and `attempts` is the number of started attempts in this generation, including this one. `checkpoint` is what an earlier attempt of this generation has saved, or `null`.
 
 **Inputs** takes `task`, `attempt`, `executor`, `limit`, and `cursor` as query parameters and reads the run token from the `Stepwell-Run-Token` header so the token stays out of access logs. It returns dependencies ordered by key:
 
@@ -381,7 +383,17 @@ The three `POST` requests identify the attempt in the body:
 }
 ```
 
-**Heartbeat** returns `{ "lease_ms": 60000, "remaining_ms": 580000 }`.
+**Heartbeat** returns `{ "lease_ms": 60000, "remaining_ms": 580000 }`. The body can also contain a checkpoint:
+
+```json
+{ "checkpoint": { "number": 4, "value": { "job": "r-81", "done": 12 } } }
+```
+
+A checkpoint is a small JSON value that tells the next attempt where to continue, for example the number of a job at an external service, which would cost money a second time. The response confirms that it is stored. An executor can send a heartbeat at any time to save one.
+
+- `number` puts the checkpoints of a generation in order. The first one that an attempt sends has the number from `start` plus one, or 1 if there was none. The engine ignores a number that is not higher than the stored one, so a request that arrives twice or late never brings back an older value.
+- A checkpoint belongs to one generation. It is deleted when the task finishes, and a new generation starts without one.
+- It does not replace the result, and applications do not see it.
 
 **Complete** adds an `outcome` field to the body, set to either:
 

@@ -2,14 +2,16 @@
 
 use super::machine::Graph;
 use super::types::{
-    Caller, Code, Command, Dispatch, Lease, Note, Reason, Reject, Reply, Report, Rows, Started,
+    Caller, Code, Command, Dispatch, Lease, Note, Reason, Reject, Reply, Report, Rows, Save,
+    Started,
 };
 use crate::constants::{ACCEPT_MARGIN, DISPATCH_REPEATS, LEASE, MAX_RETRY_AFTER, START_WINDOW};
 use crate::event::{self, Timing};
 use crate::hash::Hash;
 use crate::message::{Grant, Offer};
 use crate::model::{
-    AttemptRow, AttemptState, Bytes, GraphSlotRow, GraphState, Millis, Outcome, TaskState,
+    AttemptRow, AttemptState, Bytes, Checkpoint, GraphSlotRow, GraphState, Millis, Outcome,
+    TaskState,
 };
 use crate::{Name, retry};
 
@@ -210,6 +212,10 @@ impl Graph {
             max_tries: task.max_tries,
             attempts: task.attempts,
             max_attempts: task.max_attempts,
+            checkpoint: self.work.checkpoint(no).and_then(|(number, value)| {
+                let value = value?.clone();
+                Some(Save { number, value })
+            }),
             lease: self.lease(no, attempt),
         })
     }
@@ -225,7 +231,11 @@ impl Graph {
         }
     }
 
-    pub(super) fn heartbeat(&mut self, caller: &Caller) -> Result<Reply, Reject> {
+    pub(super) fn heartbeat(
+        &mut self,
+        caller: &Caller,
+        save: Option<Save>,
+    ) -> Result<Reply, Reject> {
         let now = self.now();
         let (no, attempt) = self.find(caller).ok_or_else(over)?;
         if attempt.state != AttemptState::Running
@@ -237,7 +247,19 @@ impl Graph {
         let row = self.work.attempt_mut(no, caller.attempt);
         row.lease_until = row.deadline.unwrap_or(i64::MAX).min(now + LEASE);
         let lease = row.lease_until;
-        self.work.task_mut(no).wake_at = Some(lease);
+        let task = self.work.task_mut(no);
+        task.wake_at = Some(lease);
+        let generation = task.generation;
+        let last = self.work.checkpoint(no).map_or(0, |(number, _)| number);
+        // A request that arrives twice or late must not bring back an older checkpoint.
+        if let Some(Save { number, value }) = save.filter(|save| save.number > last) {
+            let checkpoint = Checkpoint {
+                generation,
+                number,
+                value,
+            };
+            self.work.set_checkpoint(no, checkpoint);
+        }
         Ok(Reply::Extended(self.lease(no, caller.attempt)))
     }
 

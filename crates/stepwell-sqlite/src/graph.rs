@@ -126,6 +126,7 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
             task: key,
             attempt,
             body,
+            checkpoint,
             dependents: with_dependents,
         } => {
             let sql = format!("SELECT {TASK} FROM task t WHERE t.task_key = ?1");
@@ -146,6 +147,18 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
                     rows.payloads.push((no, payload));
                     rows.dep_counts.push((no, count));
                 }
+            }
+            if *body || *checkpoint {
+                let value = if *body { "checkpoint" } else { "NULL" };
+                let sql = format!(
+                    "SELECT checkpoint_generation, checkpoint_no, {value} FROM task_body \
+                     WHERE task_no = ?1 AND checkpoint_no IS NOT NULL"
+                );
+                rows.checkpoints.extend(read(db, &sql, &[no.into()], |row| {
+                    let generation = number(row, 0, "task_body.checkpoint_generation")?;
+                    let position = number(row, 1, "task_body.checkpoint_no")?;
+                    Ok((no, generation, position, row.blob(2)))
+                })?);
             }
             if *with_dependents {
                 dependents(db, &list([no]), rows)?;
@@ -405,11 +418,23 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
             &[row.child.into(), row.parent.into(), row.on.code().into()],
         ),
         Change::SetResult(no, result) => run(
-            "UPDATE task_body SET result = ?2 WHERE task_no = ?1",
+            "UPDATE task_body SET result = ?2, checkpoint = NULL, checkpoint_generation = NULL, \
+             checkpoint_no = NULL WHERE task_no = ?1",
             &[(*no).into(), (&**result).into()],
         ),
+        Change::SetCheckpoint(no, checkpoint) => run(
+            "UPDATE task_body SET checkpoint = ?2, checkpoint_generation = ?3, checkpoint_no = ?4 \
+             WHERE task_no = ?1",
+            &[
+                (*no).into(),
+                (&*checkpoint.value).into(),
+                checkpoint.generation.into(),
+                checkpoint.number.into(),
+            ],
+        ),
         Change::SetError(no, error) => run(
-            "UPDATE task_body SET error = ?2 WHERE task_no = ?1",
+            "UPDATE task_body SET error = ?2, checkpoint = NULL, checkpoint_generation = NULL, \
+             checkpoint_no = NULL WHERE task_no = ?1",
             &[(*no).into(), (&**error).into()],
         ),
         Change::InsertAttempt(row) => run(

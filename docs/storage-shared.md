@@ -193,11 +193,14 @@ CREATE INDEX task_ready ON task (graph_no, pool_id, class, task_no) WHERE state 
 CREATE INDEX task_wake ON task (graph_no, wake_at) WHERE wake_at IS NOT NULL;
 
 CREATE TABLE task_body (
-  graph_no bigint  NOT NULL,
-  task_no  integer NOT NULL,
-  payload  bytea   NOT NULL,
-  result   bytea,
-  error    text,
+  graph_no              bigint  NOT NULL,
+  task_no               integer NOT NULL,
+  payload               bytea   NOT NULL,
+  result                bytea,
+  error                 text,
+  checkpoint            bytea,
+  checkpoint_generation integer,
+  checkpoint_no         integer,
   PRIMARY KEY (graph_no, task_no)
 );
 
@@ -428,11 +431,14 @@ CREATE TABLE task (
 ) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
 
 CREATE TABLE task_body (
-  graph_no bigint     NOT NULL,
-  task_no  int        NOT NULL,
-  payload  mediumblob NOT NULL,
-  result   mediumblob,
-  error    text CHARACTER SET utf8mb4,
+  graph_no              bigint     NOT NULL,
+  task_no               int        NOT NULL,
+  payload               mediumblob NOT NULL,
+  result                mediumblob,
+  error                 text CHARACTER SET utf8mb4,
+  checkpoint            blob,
+  checkpoint_generation int,
+  checkpoint_no         int,
   PRIMARY KEY (graph_no, task_no)
 ) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
 

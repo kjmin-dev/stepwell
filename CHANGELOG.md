@@ -11,3 +11,4 @@ The first version.
 - `stepwell-server` for virtual machines and containers, on SQLite files, PostgreSQL 18 and 19, or MySQL 9.7 and 26.10
 - `stepwell-cloudflare`, the engine as a Worker with Durable Objects and Queues
 - `stepwell`, the Rust SDK for applications and executors, with an engine in memory for tests
+- Checkpoints, with which a retry continues where the last attempt stopped

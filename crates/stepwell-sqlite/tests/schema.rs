@@ -109,7 +109,7 @@ fn frequent_queries_search_an_index() {
         .execute_batch(&format!(
             "INSERT INTO graph VALUES (1, 'n', 'g', 1, 'o', NULL, 0, 1, 1, 2, 2, 1, 0, 0, NULL, 1, NULL, 1);
              INSERT INTO task VALUES (1, 'a', 'k', 'p', 0, 5, 50, x'01{zeros}', 1, 3, 0, 0, 1, 1, 1, 5, NULL, NULL, NULL);
-             INSERT INTO task_body VALUES (1, x'31', NULL, NULL);",
+             INSERT INTO task_body VALUES (1, x'31', NULL, NULL, x'31', 1, 1);",
             zeros = "00".repeat(32)
         ))
         .unwrap();
@@ -120,6 +120,7 @@ fn frequent_queries_search_an_index() {
             task: name("a"),
             attempt: 1,
             body: true,
+            checkpoint: true,
             dependents: true,
         },
         Load::Dependents(vec![1, 2]),
