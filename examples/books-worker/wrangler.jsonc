@@ -20,5 +20,6 @@
       }
     ]
   }
-  // Secrets: STEPWELL_CLIENT_TOKEN and STEPWELL_EXECUTOR_TOKEN
+  // Secrets: STEPWELL_CLIENT_TOKEN, STEPWELL_EXECUTOR_TOKEN, and STEPWELL_EVENTS_KEY, which is the
+  // signing key that the engine has for the sink (SINK_BOOKS_KEY)
 }

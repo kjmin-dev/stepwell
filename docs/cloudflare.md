@@ -55,7 +55,7 @@ The release archive contains the compiled Worker and this configuration, which t
   "triggers": { "crons": ["* * * * *"] },
   "vars": {
     "STEPWELL_ROUTES": { "press": { "render-workers": "ROUTE_RENDER" } },
-    "STEPWELL_SINKS": { "press": { "app": { "service": "SINK_APP", "path": "/stepwell/events" } } },
+    "STEPWELL_SINKS": { "press": { "app": { "service": "SINK_APP", "path": "/stepwell/events", "secret_name": "SINK_APP_KEY" } } },
     "STEPWELL_LOCATION": "apac"
   },
   "observability": { "enabled": true }
@@ -66,6 +66,7 @@ The release archive contains the compiled Worker and this configuration, which t
 |---|---|---|
 | `STEPWELL_TOKENS` | Secret | [API tokens](operations.md#api-tokens) |
 | `STEPWELL_KEYS` | Secret | [Signing keys](operations.md#secrets) |
+| The `secret_name` of a sink | Secret | The signing key of its [events](#sinks) |
 | `STEPWELL_ROUTES` | Variable | For each namespace, the queue binding of each route |
 | `STEPWELL_SINKS` | Variable | For each namespace, the destination of each sink |
 | `STEPWELL_LOCATION` | Variable, optional | A [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/) for new objects. Graphs and pools talk to each other often, so they should be close together |
@@ -89,7 +90,7 @@ A route needs a queue, and a Worker can only send to queues that are bound in it
 | `service`, `path` | A request to `path` through a service binding. It does not leave Cloudflare |
 | `url` | An HTTPS request to this address |
 
-Both accept `secret_name`, the name of a secret with one or two signing keys in the format `whsec_…`, separated by a space. `url` requires it. Queues are not supported as sinks because they do not preserve message order.
+Both accept `secret_name`, the name of a secret with one or two signing keys in the format `whsec_…`, separated by a space. `stepwell-server key --sink` prints such a key. `url` requires it. With `service`, leave it out only if nobody else can reach the application. A Worker without routes has a public address by default, because [`workers_dev`](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/) is on, and without a signature anyone could send it forged events. Queues are not supported as sinks because they do not preserve message order.
 
 The binding of a sink is a [circular dependency](#first-deployment) if the application also has a binding to the engine, which matters only for the first deployment.
 
@@ -233,8 +234,8 @@ An application that uses service bindings for its requests and for its events ne
    wrangler deploy -c first.jsonc
    ```
 
-3. Deploy the application with its binding to the engine.
-4. Deploy the engine again with its complete configuration: `wrangler deploy`.
+3. Deploy the application with its binding to the engine, and give it the signing key of its sink as a secret.
+4. Give the engine the same key with `wrangler secret put` and the `secret_name` of the sink. Then deploy it again with its complete configuration: `wrangler deploy`.
 5. Create the pools.
 
 Until step 4, the engine refuses graphs that name a sink with `unknown_sink`. A sink with a `url` needs none of this. The end-to-end test follows the same order.
