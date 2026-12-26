@@ -87,7 +87,7 @@ The integer codes below are permanent, and retired codes are never reused.
 |---|---|---|---|---|
 | 0 | `blocked` | `granted` | `active` | `open` |
 | 1 | `ready` | `running` | `settled` | `tripped`: the circuit breaker is open |
-| 2 | `granted` | `succeeded` | `canceled` | `probing`: a trial grant is out |
+| 2 | `granted` | `succeeded` | `canceled` | `probing`: a few attempts test the service |
 | 3 | `running` | `failed` | `deleting` | `stopped`: waits for an operator |
 | 4 | `retry_wait` | `lost` | | |
 | 5 | `succeeded` | `superseded` | | |
@@ -128,7 +128,8 @@ The integer codes below are permanent, and retired codes are never reused.
 - `pool_link.last_slot` is the highest slot number that the graph has seen from this pool, which makes repeated grants harmless.
 - `graph_slot.released_seq` is null while the slot is in use. Once released, it holds the sequence number of the first report containing that release, and the row is deleted when the pool confirms that report.
 - `graph_slot.wake_at` is set only for a slot whose attempt was superseded while running.
-- `pool.working` is the current limit, which drops below `capacity` after throttling. `pool.epoch_slot` separates attempts from before and after the last change to `pool.state`.
+- `pool.working` is the current limit, which drops below `capacity` after throttling. `pool.epoch_slot` separates attempts from before and after the last change to `pool.state`, except that the [trials](core.md#probing) of a `probing` pool still count once it is `open`.
+- `pool.state_until` is the end of the pause while a pool is `tripped`, and the earliest time for more trials while it is `probing`.
 - `task.ready_at` records when the current generation first became ready and is the baseline for queue wait times reported in events.
 - `attempt` rows remain until the graph is deleted, providing a record of the run and letting the engine verify late success reports from earlier attempts.
 - Before an executor starts work, `attempt.lease_until` holds the time limit to start the attempt, while `started_at` and `deadline` remain null. Once an executor starts, `started_at` and `deadline` are set and `attempt.lease_until` tracks the heartbeat lease.

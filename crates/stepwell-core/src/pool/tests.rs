@@ -95,6 +95,33 @@ impl Bench {
         own.map(|(no, _)| *no).collect()
     }
 
+    /// The graph confirms all of its slots.
+    fn hold(&mut self, graph: &str) {
+        let held = self.slots(graph);
+        self.report(graph, |report| report.held = held);
+    }
+
+    /// Lets time pass until the timer is due, and runs it.
+    fn wake(&mut self) {
+        let at = self.rows.wake_at().expect("the pool has a timer");
+        assert!(at > self.now, "the timer would run again at once");
+        self.now = at;
+        self.run(Event::Timer);
+    }
+
+    /// Ten attempts of `g` fail together, which trips the pool. Its other attempts go on.
+    fn trip(&mut self) {
+        let slots = self.slots("g");
+        self.report("g", |report| {
+            report.held = slots[10..].to_vec();
+            report.released = slots[..10]
+                .iter()
+                .map(|slot| (*slot, Outcome::Unavailable))
+                .collect();
+        });
+        assert_eq!(self.pool().state, PoolState::Tripped);
+    }
+
     /// The graph uses a slot and returns it.
     fn finish(&mut self, graph: &str, slot: i64, outcome: Outcome) {
         self.report(graph, |report| report.released = vec![(slot, outcome)]);
@@ -384,6 +411,180 @@ fn the_circuit_breaker_opens_probes_and_closes() {
         (bench.pool().state, bench.pool().failures),
         (PoolState::Open, 0)
     );
+}
+
+#[test]
+fn long_trials_let_the_pool_grow_until_it_is_open() {
+    let mut bench = Bench::new(100, &[]);
+    bench.wait("g", 0, 1_000);
+    bench.trip();
+    for slot in bench.slots("g") {
+        bench.finish("g", slot, Outcome::Succeeded);
+    }
+    assert_eq!(bench.pool().state, PoolState::Tripped);
+    let start = bench.now;
+    let mut steps = Vec::new();
+    for _ in 0..8 {
+        bench.wake();
+        steps.push(((bench.now - start) / 1_000, bench.slots("g").len()));
+        bench.hold("g");
+    }
+    let expected = [
+        (30, 1),
+        (90, 2),
+        (150, 4),
+        (210, 8),
+        (270, 16),
+        (330, 32),
+        (390, 64),
+        (450, 100),
+    ];
+    assert_eq!(steps, expected);
+    assert_eq!(bench.pool().state, PoolState::Open);
+    // No trial has proven anything yet, so one failure is enough.
+    let trial = bench.slots("g")[0];
+    bench.finish("g", trial, Outcome::Unavailable);
+    assert_eq!(bench.pool().state, PoolState::Tripped);
+    assert_eq!(bench.pool().state_until, Some(bench.now + 60_000));
+}
+
+#[test]
+fn an_older_attempt_that_succeeds_ends_probing() {
+    let mut bench = Bench::new(100, &[]);
+    bench.wait("g", 0, 1_000);
+    bench.trip();
+    let older = bench.slots("g");
+    bench.finish("g", older[0], Outcome::Succeeded);
+    assert_eq!(bench.pool().state, PoolState::Tripped);
+    bench.wake();
+    assert_eq!(bench.slots("g").len(), 90, "89 older attempts and a trial");
+    bench.finish("g", older[1], Outcome::Operator);
+    assert_eq!(bench.pool().state, PoolState::Probing);
+    bench.finish("g", older[2], Outcome::Succeeded);
+    assert_eq!(bench.pool().state, PoolState::Open);
+    assert_eq!(bench.pool().failures, 0);
+    assert_eq!(bench.slots("g").len(), 100);
+}
+
+#[test]
+fn an_older_attempt_that_fails_delays_the_next_trials() {
+    let mut bench = Bench::new(20, &[]);
+    bench.wait("g", 0, 1_000);
+    bench.trip();
+    let older = bench.slots("g")[0];
+    bench.wake();
+    bench.hold("g");
+    assert_eq!(bench.slots("g").len(), 11);
+    bench.now += 50_000;
+    bench.finish("g", older, Outcome::Unavailable);
+    assert_eq!(bench.pool().state, PoolState::Probing);
+    assert_eq!(bench.rows.wake_at(), Some(bench.now + 60_000));
+    assert_eq!(bench.slots("g").len(), 10);
+    bench.wake();
+    assert_eq!(bench.slots("g").len(), 11);
+}
+
+#[test]
+fn trials_that_were_not_confirmed_delay_the_next_ones() {
+    let mut bench = Bench::new(20, &[]);
+    bench.wait("g", 0, 1_000);
+    bench.trip();
+    for slot in bench.slots("g") {
+        bench.finish("g", slot, Outcome::Lost);
+    }
+    bench.wake();
+    let start = bench.now;
+    while bench.now < start + 120_000 {
+        bench.wake();
+        assert_eq!(bench.slots("g").len(), 1);
+    }
+    bench.hold("g");
+    assert_eq!(bench.slots("g").len(), 2, "the wait was over long ago");
+}
+
+#[test]
+fn trials_that_prove_nothing_start_the_wait_again() {
+    for outcome in [Outcome::Lost, Outcome::Unused] {
+        let mut bench = Bench::new(20, &[]);
+        bench.wait("g", 0, 1_000);
+        bench.trip();
+        for slot in bench.slots("g") {
+            bench.finish("g", slot, Outcome::Lost);
+        }
+        for _ in 0..3 {
+            bench.wake();
+            bench.hold("g");
+        }
+        assert_eq!(bench.slots("g").len(), 4);
+        bench.now += 59_000;
+        let trials = bench.slots("g");
+        bench.finish("g", trials[0], outcome);
+        bench.now += 59_000;
+        bench.hold("g");
+        assert_eq!(bench.slots("g").len(), 3);
+        bench.wake();
+        assert_eq!(bench.slots("g").len(), 6);
+    }
+}
+
+#[test]
+fn the_wait_for_more_trials_ends_without_waiting_tasks() {
+    let mut bench = Bench::new(20, &[]);
+    bench.wait("g", 0, 1_000);
+    bench.trip();
+    for slot in bench.slots("g") {
+        bench.finish("g", slot, Outcome::Lost);
+    }
+    bench.wake();
+    bench.hold("g");
+    bench.wait("g", 0, 0);
+    bench.wake();
+    assert_eq!(bench.pool().state, PoolState::Probing);
+    assert_eq!(bench.pool().state_until, None);
+    bench.wait("h", 0, 5);
+    assert_eq!(bench.slots("h").len(), 1, "one trial allows one more");
+}
+
+#[test]
+fn only_the_first_trial_ignores_reserved_slots() {
+    let mut bench = Bench::new(12, &[(0, 11)]);
+    bench.wait("g", 0, 1_000);
+    bench.trip();
+    for slot in bench.slots("g") {
+        bench.finish("g", slot, Outcome::Lost);
+    }
+    bench.wait("g", 0, 0);
+    bench.wait("bulk", 5, 1_000);
+    bench.wake();
+    assert_eq!(bench.slots("bulk").len(), 1);
+    bench.hold("bulk");
+    bench.wake();
+    assert_eq!(bench.slots("bulk").len(), 1);
+    bench.wait("top", 0, 1_000);
+    assert_eq!(bench.slots("top").len(), 1);
+}
+
+#[test]
+fn trials_still_count_after_one_of_them_has_opened_the_pool() {
+    let mut bench = Bench::new(40, &[]);
+    bench.wait("g", 0, 1_000);
+    bench.trip();
+    for slot in bench.slots("g") {
+        bench.finish("g", slot, Outcome::Lost);
+    }
+    for _ in 0..5 {
+        bench.wake();
+        bench.hold("g");
+    }
+    let trials = bench.slots("g");
+    assert_eq!(trials.len(), 16);
+    bench.finish("g", trials[0], Outcome::Succeeded);
+    assert_eq!(bench.pool().state, PoolState::Open);
+    for trial in &trials[1..11] {
+        assert_eq!(bench.pool().state, PoolState::Open);
+        bench.finish("g", *trial, Outcome::Unavailable);
+    }
+    assert_eq!(bench.pool().state, PoolState::Tripped);
 }
 
 #[test]

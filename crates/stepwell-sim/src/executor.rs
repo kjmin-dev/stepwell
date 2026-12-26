@@ -266,6 +266,8 @@ impl World<'_> {
             } else {
                 self.rng.millis(900_000)
             }
+        } else if self.config.long && !self.outage.contains(&now) {
+            60_000 + self.rng.millis(1_200_000)
         } else {
             self.rng.millis(40_000)
         };
