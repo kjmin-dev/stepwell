@@ -101,6 +101,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v7
+        env:
+          # Its record would become a file of the release.
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           push: true
           platforms: ${{ matrix.platform }}
@@ -144,8 +147,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           (cd files && sha256sum -- *.tar.gz > SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" \
-            --notes-file CHANGELOG.md files/*
+          # The section of this version. Relative links do not work on the page of a release.
+          version="${GITHUB_REF_NAME#v}"
+          files_url="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME"
+          awk -v heading="## $version" '/^## / { found = $0 == heading; next } found' CHANGELOG.md |
+            sed -E "s#\]\(([A-Za-z]+\.md)#](${files_url}/\1#g" > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --title "stepwell $version" \
+            --notes-file notes.md files/*.tar.gz files/SHA256SUMS
 
   crates:
     # Last, because a published version cannot be taken back.
