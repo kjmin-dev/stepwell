@@ -420,6 +420,37 @@ async fn a_checkpoint_is_sent_again_if_its_predecessor_may_be_stored() {
     assert!(saves[1].contains(expected), "{}", saves[1]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_work_continues_soon_after_an_outage() {
+    // The pauses are random.
+    for _ in 0..50 {
+        let (client, fake) = client(|now, request| {
+            match request.path.split('?').next().unwrap().rsplit('/').next() {
+                Some("start") => json(200, &started_with_input()),
+                _ if now < seconds(50) => Answer::Refused,
+                Some("inputs") => json(200, r#"{"inputs":[],"next":null}"#),
+                Some("heartbeat") => json(200, EXTENDED),
+                _ => json(200, ACCEPTED),
+            }
+        });
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let done = times.clone();
+        let executor =
+            Executor::new(client, "r").handle_fn("k", move |attempt: stepwell::Attempt| {
+                let (done, fake) = (done.clone(), fake.clone());
+                async move {
+                    attempt.inputs().await?;
+                    done.lock().unwrap().push(fake.elapsed());
+                    Ok(Success::empty())
+                }
+            });
+        let processed = executor.process(message()).await;
+        assert_eq!(processed, Processed::Reported { accepted: true });
+        let time = times.lock().unwrap()[0];
+        assert!(time < seconds(53), "{time:?}");
+    }
+}
+
 /// Runs an attempt whose handler needs `work` seconds. The answers to its start say that the
 /// attempt may run for `limit` seconds. Returns the last report.
 async fn outcome(

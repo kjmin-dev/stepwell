@@ -142,6 +142,15 @@ impl<T: Transport> Session<T> {
         Ok((serde_json::from_slice(&response.body)?, sent))
     }
 
+    /// Repeats a request with short pauses until the lease ends. The work often waits for the
+    /// answer, and must not lose more time than the engine was away.
+    fn soon(&self, time: Duration) -> Retry {
+        Retry {
+            urgent_until: lock(&self.lease).limit(),
+            ..Retry::attempt(time)
+        }
+    }
+
     async fn heartbeat(&self, timeout: Duration) -> Result<Lease, Error> {
         let mut request =
             self.client
@@ -171,11 +180,7 @@ impl<T: Transport> Session<T> {
         request.timeout = HEARTBEAT_TIMEOUT;
         // No heartbeat extends the lease any more. When it ends, the result can lose to another
         // attempt, or the task fails.
-        let retry = Retry {
-            urgent_until: lock(&self.lease).limit(),
-            ..Retry::attempt(REPORT_FOR)
-        };
-        let (response, _) = self.client.send(request, retry).await?;
+        let (response, _) = self.client.send(request, self.soon(REPORT_FOR)).await?;
         Ok(serde_json::from_slice(&response.body)?)
     }
 }
@@ -204,7 +209,8 @@ impl<T: Transport> Port for Session<T> {
             let path = self.path("heartbeat");
             let mut request = self.client.request("POST", path, Some(&body))?;
             request.timeout = HEARTBEAT_TIMEOUT;
-            let (response, sent) = self.client.send(request, Retry::attempt(SAVE_FOR)).await?;
+            let retry = self.soon(SAVE_FOR);
+            let (response, sent) = self.client.send(request, retry).await?;
             // The engine has extended the lease, so the next heartbeat can wait.
             if let Ok(answer) = serde_json::from_slice::<Lease>(&response.body) {
                 lock(&self.lease).extend(sent, answer);
@@ -230,10 +236,7 @@ impl<T: Transport> Port for Session<T> {
             request
                 .headers
                 .push((stepwell_protocol::RUN_TOKEN_HEADER, token));
-            let (response, _) = self
-                .client
-                .send(request, Retry::attempt(INPUTS_FOR))
-                .await?;
+            let (response, _) = self.client.send(request, self.soon(INPUTS_FOR)).await?;
             Ok(serde_json::from_slice(&response.body)?)
         })
     }

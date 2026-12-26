@@ -108,7 +108,7 @@ For each message, the SDK:
 
 Only the engine itself can refuse a request of an attempt. An error without its [body](protocol.md#errors) comes from something in between, for example a proxy that does not find the engine during a restart, and the request is repeated. The exception is the status 413.
 
-An outage of the engine costs no try if it ends before the lease. Otherwise, the engine counts the attempt as `lost`, although it accepts a success that arrives before the task has finished in another way. Reading inputs is repeated as long as the attempt may run, and `save_checkpoint` for up to five minutes. If the lease ends first, the attempt is `interrupted`.
+An outage of the engine costs no try if it ends before the lease. Otherwise, the engine counts the attempt as `lost`, although it accepts a success that arrives before the task has finished in another way. Reading inputs is repeated as long as the attempt may run, and `save_checkpoint` for up to five minutes, both with the same short pauses as a heartbeat until the lease ends. The work therefore continues a moment after the engine is back. If the lease ends first, the attempt is `interrupted`.
 
 Heartbeats are sent by the same Tokio task that runs the handler. A long computation therefore has to run on another thread, for example with `tokio::task::spawn_blocking`. Otherwise no heartbeat is sent, and the engine gives the attempt to another executor when the lease ends, after [one or three minutes](core.md#constants).
 
