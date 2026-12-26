@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 hmac = "0.13"
 sha2 = "0.11"
+stepwell-core = { path = "crates/stepwell-core", version = "0.0.0" }
 
 [workspace.lints.rust]
 missing_docs = "warn"
