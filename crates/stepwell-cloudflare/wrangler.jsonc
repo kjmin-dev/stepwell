@@ -32,8 +32,10 @@
   // One binding for each sink that is a Worker.
   "services": [{ "binding": "SINK_BOOKS", "service": "books" }],
   "vars": {
-    "STEPWELL_SINKS": { "app": { "books": { "service": "SINK_BOOKS", "path": "/stepwell/events" } } },
+    "STEPWELL_SINKS": { "app": { "books": { "service": "SINK_BOOKS", "path": "/stepwell/events", "secret_name": "SINK_BOOKS_KEY" } } },
     "STEPWELL_ROUTES": { "app": { "workers": "ROUTE_BOOKS" } }
   }
-  // Secrets: STEPWELL_TOKENS and STEPWELL_KEYS
+  // Secrets: STEPWELL_TOKENS and STEPWELL_KEYS, and for each sink with a `secret_name` its signing
+  // key, here SINK_BOOKS_KEY. `stepwell-server key --sink` prints one. The Worker that receives the
+  // events needs the same key.
 }

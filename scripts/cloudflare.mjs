@@ -28,12 +28,20 @@ const entries = ['client', 'executor', 'admin'].map((scope) => {
   const sha256 = createHash('sha256').update(tokens[scope]).digest('hex');
   return { name: `app-${scope}`, namespace: 'app', scope, sha256 };
 });
+const newSinkKey = () => `whsec_${randomBytes(32).toString('base64')}`;
+const eventsKey = newSinkKey();
 const secrets = {
   engine: {
     STEPWELL_TOKENS: JSON.stringify(entries),
     STEPWELL_KEYS: JSON.stringify({ current: 1, keys: { 1: randomBytes(32).toString('base64') } }),
+    SINK_BOOKS_KEY: eventsKey,
+    SINK_FORGED_KEY: newSinkKey(),
   },
-  app: { STEPWELL_CLIENT_TOKEN: tokens.client, STEPWELL_EXECUTOR_TOKEN: tokens.executor },
+  app: {
+    STEPWELL_CLIENT_TOKEN: tokens.client,
+    STEPWELL_EXECUTOR_TOKEN: tokens.executor,
+    STEPWELL_EVENTS_KEY: eventsKey,
+  },
 };
 
 /** Copies a Worker with its configuration, but uses the finished build and new secrets. */
@@ -52,6 +60,11 @@ const configs = [
   prepare('engine', 'crates/stepwell-cloudflare'),
   prepare('app', 'examples/books-worker'),
 ];
+// The same destination with a key that the application does not have.
+const sink = /"books": (\{ "service": "SINK_BOOKS".*?"secret_name": )"SINK_BOOKS_KEY" \}/;
+const complete = readFileSync(configs[0], 'utf8');
+assert.match(complete, sink);
+writeFileSync(configs[0], complete.replace(sink, '$&, "forged": $1"SINK_FORGED_KEY" }'));
 // The engine and the application need each other, so the first deployment of the engine has no
 // sinks.
 const withoutSinks = path.join(directory, 'engine/first.jsonc');
@@ -218,6 +231,17 @@ try {
   await until('the catalog forgets the graph', 20, async () => {
     return (await call('admin', 'GET', '/v1/graphs')).body.graphs.length === 0;
   });
+
+  // The application refuses events with a wrong signature.
+  const forged = { owner: 'user-42', sink: 'forged', tasks: [{ ...page(1), payload: 'not a page' }] };
+  assert.equal((await call('client', 'PUT', '/v1/graphs/forged', forged)).status, 201);
+  await until('the application refuses the events', 40, async () => log.includes('were not accepted by forged'));
+  const refused = await until('the forged graph settles', 40, async () => {
+    const { body } = await call('client', 'GET', '/v1/graphs/forged');
+    return body.state === 'settled' && body;
+  });
+  assert.equal(refused.events.acked_seq, 0);
+  assert.equal((await call('client', 'DELETE', '/v1/graphs/forged')).status, 202);
 
   // Every outcome was stored once.
   const folder = path.join(state, 'v3/d1/miniflare-D1DatabaseObject');

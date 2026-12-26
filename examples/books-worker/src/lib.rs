@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use stepwell::protocol::AttemptMessage;
 use stepwell::worker::{Binding, read_events};
-use stepwell::{Attempt, Client, EventKey, Executor, Failure, Graph, Success, Task};
+use stepwell::{Attempt, Client, EventKey, Executor, Failure, Graph, Secret, Success, Task};
 use worker::{Context, Env, MessageBatch, Method, Request, Response, Result, Router, event, query};
 
 /// The payload of a task that renders a page.
@@ -54,6 +54,7 @@ async fn fetch(request: Request, env: Env, _: Context) -> Result<Response> {
     if request.method() == Method::Post && request.path() == "/stepwell/events" {
         return receive(request, &env).await;
     }
+    // Anybody can call these. A real application checks first who sends the request.
     Router::new()
         .put_async("/books/:id", async |mut request, context| {
             let id = context.param("id").cloned().unwrap_or_default();
@@ -80,10 +81,15 @@ async fn fetch(request: Request, env: Env, _: Context) -> Result<Response> {
 
 /// Stores the outcomes of tasks. The engine sends a batch again until it is accepted.
 ///
-/// The request comes through a service binding and has no signature here. If the Worker can be
-/// reached from the internet, give the sink a `secret_name` and pass the key to `read_events`.
+/// This Worker has a public address, so others can send requests to this path as well. The
+/// signature shows which ones come from the engine.
 async fn receive(mut request: Request, env: &Env) -> Result<Response> {
-    let batch = read_events(&mut request, &[]).await?;
+    let key = env.secret("STEPWELL_EVENTS_KEY")?.to_string();
+    let key = Secret::parse(&key).map_err(failed)?;
+    let batch = match read_events(&mut request, &[key]).await {
+        Ok(batch) => batch,
+        Err(error) => return Response::error(error.to_string(), 400),
+    };
     let database = env.d1("DB")?;
     let mut statements = Vec::new();
     for event in &batch.events {
