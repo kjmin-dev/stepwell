@@ -142,6 +142,27 @@ async fn nothing_is_committed_if_one_of_the_last_statements_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_dispatch_does_not_offer_a_claimed_attempt_again() {
+    for server in servers() {
+        let options = create(&server).await;
+        migrate(&options).await.unwrap();
+        let shared = with_connections(&options, 1);
+        let id = graph("g");
+        run(&shared, &id, submission(), NOW).await.unwrap();
+        run(&shared, &id, grant(&id, NOW), NOW).await.unwrap();
+        // The first repetition comes before the claim, and the second one after it.
+        for (delay, expected) in [(30_000, 1), (90_000, 0)] {
+            let repeated = run(&shared, &id, Event::Timer, NOW + delay).await.unwrap();
+            let is_dispatch = |command: &Command| matches!(command, Command::Dispatch(_));
+            assert!(repeated.commands.iter().any(is_dispatch), "{server}");
+            let claimed = shared.claim(&name("n"), &name("r"), 5).await.unwrap();
+            assert_eq!(claimed.len(), expected, "{server}");
+        }
+        drop_database(&options).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_lost_connection_leaves_a_whole_transaction_or_nothing() {
     for server in servers() {
         let (options, proxy) = create_behind_proxy(&server).await;

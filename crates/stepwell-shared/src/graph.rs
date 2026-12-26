@@ -845,7 +845,8 @@ impl Machine for Graph {
 
     fn write_command<'a>(command: &'a Command, now: i64, writes: &mut Writes<'a>) {
         match command {
-            Command::Dispatch(offer) => writes.upsert(
+            // If the row exists, an executor may have claimed it a moment ago.
+            Command::Dispatch(offer) => writes.insert_new(
                 &DISPATCHES,
                 vec![
                     offer.attempt.into(),
