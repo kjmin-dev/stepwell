@@ -601,10 +601,9 @@ impl Files {
 
     /// Prepares all units after a backup was restored. Returns the number of graphs and pools.
     pub async fn recover(self: &Arc<Self>) -> Result<(usize, usize)> {
-        let units = self.all().await?;
-        let (pools, graphs): (Vec<_>, Vec<_>) = units
-            .into_iter()
-            .partition(|unit| unit.kind == UnitKind::Pool);
+        let pools = self.all_pools().await?;
+        // Pools serve the graphs of an owner in the order of their incarnations.
+        let graphs = self.catalog(|db| Ok(catalog::by_age(db)?)).await?;
         for id in &pools {
             // Token keys only matter for new attempts, which a recovery does not create.
             self.transact::<Pool>(id.clone(), vec![pool::Event::Recover], 0)

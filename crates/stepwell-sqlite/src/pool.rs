@@ -25,12 +25,11 @@ pub(crate) fn load<C: Connection>(
     })?
     .into_iter()
     .collect();
-    let sql = "SELECT graph_id, class, owner, waiting, since FROM demand";
+    let sql = "SELECT graph_id, class, owner, waiting FROM demand";
     rows.demand = read(db, sql, &[], |row| {
         let value = DemandRow {
             owner: name(row, 2, "demand.owner")?,
             waiting: number(row, 3, "demand.waiting")?,
-            since: int(row, 4, "demand.since")?,
         };
         Ok(((name(row, 0, "demand.graph_id")?, class(row, 1)?), value))
     })?
@@ -127,15 +126,14 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
             &[(*class).into()],
         ),
         Change::PutDemand(graph, class, row) => run(
-            "INSERT INTO demand (graph_id, class, owner, waiting, since) \
-             VALUES (?1, ?2, ?3, ?4, ?5) \
-             ON CONFLICT (graph_id, class) DO UPDATE SET owner = ?3, waiting = ?4, since = ?5",
+            "INSERT INTO demand (graph_id, class, owner, waiting) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (graph_id, class) DO UPDATE SET owner = ?3, waiting = ?4",
             &[
                 graph.as_str().into(),
                 (*class).into(),
                 row.owner.as_str().into(),
                 row.waiting.into(),
-                row.since.into(),
             ],
         ),
         Change::DeleteDemand(graph, class) => run(

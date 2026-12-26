@@ -51,7 +51,7 @@ Events that arrive while a transaction of the same graph or pool is running can 
 An event often affects rows that were not loaded, such as the dependents of a finished task. The core then continues in the same transaction:
 
 1. **Resolve** runs for each task whose last dependency has finished.
-2. Once the transaction has changed 1,000 rows or reused 4 MiB of results, the remaining tasks are resolved in the next transaction. Nothing is lost, because every task that waits for this step is then stored with `wake_at = now`. A task that is resolved in the same transaction is stored only once, in its new state.
+2. Once the transaction has changed 1,000 rows or reused 4 MiB of results, the remaining tasks are resolved in the next transaction. Nothing is lost, because every task that waits for this step is then stored with `wake_at = now`. A task that is resolved in the same transaction is stored only once, in its new state. It is held back only while it is `blocked`. Once it has another state, it is stored before the next rows are read, because its dependents are resolved from these rows.
 3. **Settle** runs once.
 4. **Report** runs once for each pool that needs a report now, so the report matches the rows that are about to be committed.
 5. **Push** adds the next events for the sink if the feed is due.
@@ -86,6 +86,7 @@ These values are part of the engine and cannot be configured.
 | `WAITING_CAP` | 1,000 | Maximum waiting tasks reported for a class |
 | `FOLLOW_UP_ROWS` | 1,000 | Changed rows after which follow-ups move to the next transaction |
 | `FOLLOW_UP_BYTES` | 4 MiB | Reused results after which follow-ups move to the next transaction |
+| `RESOLVE_BATCH` | 500 | Tasks that are resolved with one load |
 | `PUSH_TIMEOUT` | 60 s | Repeating an unanswered push of events |
 
 `lease` and `heartbeat` depend on the `max_attempt_ms` that the attempt was granted with, so a later change of the pool does not affect it. Long attempts have a longer lease because every heartbeat costs a request, and a [queue consumer on Cloudflare](cloudflare.md#calls-of-a-consumer) can make only a few of them. An attempt never needs more than 15 heartbeats in the 15 minutes that such a consumer may run. The price is that the engine notices later when the executor of a long attempt has disappeared, and that the executor learns later that its attempt was superseded.
@@ -272,6 +273,8 @@ A graph without a sink never pushes. `AckEvents` from the client has the same ef
 
 `Recover` runs once for each graph after a backup is restored. It sets the incarnation to `now`, marks every `granted` or `running` attempt as `lost`, makes the tasks of those attempts ready without counting a try, deletes all slots, and sets `seq = 1`, `acked_seq = 0`, and `last_slot = 0` in every `pool_link`, making each link due immediately. Unacknowledged events are pushed again under the new incarnation.
 
+The host recovers graphs from the oldest to the newest. Their new incarnations then have the same order, which decides [which graph of an owner](#allocate) gets a slot first. Graphs that are recovered in the same millisecond can change places.
+
 ## Pool
 
 ### Events
@@ -292,7 +295,7 @@ Every event ends with [Allocate](#allocate). Each graph that receives a new offe
 2. If `seq` is not higher than the stored value, change nothing. Still send the reply below, because the previous one may have been lost.
 3. For each released slot still recorded for this graph, delete the slot and apply its [outcome](#outcomes). Unknown slots were already handled.
 4. For each held slot, clear `offered` and `wake_at`. Delete slots of this graph that are neither offered nor held.
-5. Replace the graph's demand. `since` keeps its value while a class has waiting tasks and is set to `now` when waiting tasks appear.
+5. Replace the graph's demand.
 6. Run Allocate and reply with a grant for this graph.
 7. If the report is marked `closed`, delete all rows of the graph.
 
@@ -309,7 +312,7 @@ The pool's state determines how many slots may be handed out. `used` is the numb
 Then, for each class from 0 to 9:
 
 1. Compute the number of slots that must stay free: the sum of `max(0, reserved − used in that class)` across all more urgent classes. For the first trial of a `probing` pool, this number is 0.
-2. While more slots are free than must stay free, choose a graph. A graph qualifies if its waiting tasks in this class outnumber its open offers in this class, and if its owner has fewer than `max_per_owner` slots, whether offered or held, in all classes and graphs together. Take the owner with the lowest `turn`, then the graph with the oldest `since`, then the lowest graph ID in byte order.
+2. While more slots are free than must stay free, choose a graph. A graph qualifies if its waiting tasks in this class outnumber its open offers in this class, and if its owner has fewer than `max_per_owner` slots, whether offered or held, in all classes and graphs together. Take the owner with the lowest `turn`, then the graph with the lowest incarnation, which is the oldest one, then the lowest graph ID in byte order.
 3. Create a slot numbered `next_slot` with `offered = 1`, `wake_at = now + OFFER_REPEAT`, and `expires_at = now + START_WINDOW + max_attempt_ms + SLOT_MARGIN`. Set the owner's `turn` to `next_turn`, and increment `next_slot` and `next_turn`.
 
 `owner_turn` has one row per owner with waiting tasks. A newly waiting owner gets `next_turn`, placing it at the end of the line, and its row is deleted once it has no tasks waiting. New owners can therefore never delay an owner that is already waiting. An owner that has reached `max_per_owner` keeps its `turn` while it is passed over, so it is among the first to get a slot once it may have one again.

@@ -85,7 +85,7 @@ impl Stored for Pool {
     fn load<C: Connection>(db: &C, loads: &[Self::Load]) -> Result<Self::Rows, Error<C::Error>> {
         let mut rows = Self::Rows::default();
         for pool::Load::Everything { graphs } in loads {
-            rows = pool_rows::load(db, Some(graphs))?;
+            rows = pool_rows::load(db, graphs.as_deref())?;
         }
         Ok(rows)
     }
