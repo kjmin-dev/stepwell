@@ -1,6 +1,6 @@
 # Cloudflare host
 
-This document specifies `stepwell-cloudflare`, which runs the engine as a Worker with Durable Objects and Queues. [design.md](design.md#hosts) compares it with the standalone server. Nothing here is implemented yet. Cloudflare limits and prices were checked on 2026-12-26.
+This document specifies `stepwell-cloudflare`, which runs the engine as a Worker with Durable Objects and Queues. [design.md](design.md#hosts) compares it with the standalone server. Cloudflare limits and prices were checked on 2026-12-26.
 
 ## Components
 
@@ -100,13 +100,13 @@ The Worker handles a request in this order:
 
 Before a submission or amendment, the Worker asks the pools named in the request whether they exist. Pools cannot be deleted, so the answer stays valid. The isolate caches it in memory.
 
-The Worker retries a failed call to an object up to three times with a new stub if the error is marked `retryable`. If the error is marked [`overloaded`](https://developers.cloudflare.com/durable-objects/best-practices/error-handling/), the Worker returns 503 with the code `overloaded` instead.
+The Worker tries a call to an object up to three times with a new stub, because every request can be repeated. If the error is marked [`overloaded`](https://developers.cloudflare.com/durable-objects/best-practices/error-handling/), the Worker returns 503 with the code `overloaded` instead.
 
 ## Transactions
 
 A transition is synchronous from the first read to the commit. It runs inside [`transactionSync`](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#transactionsync), which `workers-rs` has provided as `Storage::transaction_sync` since version 0.10. No other event can run in between, and an error rolls everything back.
 
-After the commit, the object sets its [alarm](https://developers.cloudflare.com/durable-objects/api/alarms/) if the earliest `wake_at` has changed, replies to the request, and then runs the commands with `wait_until`. The runtime holds back every outgoing message until the preceding writes are stored durably, so a message can never announce something that is lost afterwards.
+After the commit, the object sets its [alarm](https://developers.cloudflare.com/durable-objects/api/alarms/) if the earliest `wake_at` is before the current alarm, replies to the request, and then runs the commands with `wait_until`. The runtime holds back every outgoing message until the preceding writes are stored durably, so a message can never announce something that is lost afterwards.
 
 An object replies before it calls another object. A graph and a pool can therefore call each other at the same time without waiting for each other.
 
@@ -116,11 +116,11 @@ SQLite in Durable Objects has [limits](https://developers.cloudflare.com/durable
 - `BEGIN`, `SAVEPOINT`, and `PRAGMA user_version` are not available. The schema version is stored in `meta`.
 - A row is at most 8 MB, which the payload limit never reaches.
 
-The object creates or migrates the schema in its constructor before it handles a request.
+The object creates or migrates the schema before its first transaction. A graph or pool that does not exist gets no schema, and a graph that was deleted removes everything from its object, so neither costs storage.
 
 ## Timers
 
-An object has one alarm. The handler runs the `Timer` event and sets the next alarm. It catches every error and, when one occurs, sets an alarm for one minute later because Cloudflare gives up after six failed retries.
+An object has one alarm. An alarm that is too early does no harm, and leaving it alone saves a write for every heartbeat. The handler runs the `Timer` event and sets the next alarm. It catches every error and, when one occurs, sets an alarm for one minute later because Cloudflare gives up after six failed retries.
 
 ### Catalog
 
