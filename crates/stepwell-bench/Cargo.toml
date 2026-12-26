@@ -1,0 +1,17 @@
+[package]
+name = "stepwell-bench"
+description = "Measures a running stepwell engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+clap = { workspace = true, features = ["env"] }
+stepwell = { workspace = true, features = ["http"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

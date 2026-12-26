@@ -69,3 +69,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: docker compose -f scripts/databases.yaml up -d --wait
       - run: STEPWELL_TEST_DATABASES="$(cat scripts/databases.txt)" mise run check:databases
+
+  container:
+    name: Container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build --tag stepwell .
+      - name: Create a configuration and start the server
+        run: |
+          mkdir data && cd data
+          options=(--user "$(id -u)" --volume "$PWD:/data")
+          docker run --rm "${options[@]}" stepwell \
+            init --listen 0.0.0.0:7400 --admin-listen 0.0.0.0:7401
+          docker run --detach --name stepwell "${options[@]}" \
+            --publish 7400:7400 --publish 127.0.0.1:7401:7401 stepwell
+          curl --silent --show-error --fail --retry 20 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:7401/readyz
+          . ./stepwell.env
+          curl --silent --show-error --fail \
+            --header "authorization: Bearer $STEPWELL_CLIENT_TOKEN" http://127.0.0.1:7400/v1/info
+          docker stop --timeout 45 stepwell
+          test "$(docker inspect --format '{{.State.ExitCode}}' stepwell)" = 0

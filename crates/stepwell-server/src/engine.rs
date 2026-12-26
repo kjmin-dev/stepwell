@@ -1,0 +1,842 @@
+//! Runs graphs and pools: collects their events, carries out their commands, and wakes them.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+use stepwell_core::graph::{self, Dispatch, Graph};
+use stepwell_core::memory::Committed;
+use stepwell_core::pool::{self, Pool};
+use stepwell_core::{Millis, Name, Unit, UnitId, UnitKind};
+use stepwell_host::ApiError;
+use stepwell_host::observe::{Label, Level, Observer, Record, graph_note, pool_note};
+use stepwell_protocol::ErrorCode;
+use stepwell_shared::Shared;
+use stepwell_sqlite::catalog;
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
+
+use crate::config::{Access, Limits};
+use crate::metrics::Metrics;
+use crate::offers::Offers;
+use crate::push::Pushes;
+use crate::storage::sqlite::{Files, Woken};
+use crate::storage::{Machine, Storage, StorageError, now};
+
+/// Events of one unit that are handled in one transaction.
+const MAX_BATCH: usize = 256;
+/// Time after which a unit is woken if its transaction has failed.
+const RETRY: Millis = 1_000;
+/// Units that the sweep wakes at once.
+const SWEEP: u32 = 500;
+/// Units that are read at the same time after a start.
+const WAKE_PARALLEL: usize = 50;
+/// How often an instance looks for due timers in a shared database.
+const POLL_TIMERS: Duration = Duration::from_millis(500);
+/// How often an instance looks for offers in a shared database while executors wait.
+const POLL_OFFERS: Duration = Duration::from_millis(200);
+/// The same after there were none for some time.
+const POLL_OFFERS_IDLE: Duration = Duration::from_secs(1);
+/// The time after which there are probably no offers soon.
+const BUSY: Duration = Duration::from_secs(10);
+
+type Answer<U> = oneshot::Sender<Result<<U as Unit>::Reply, ApiError>>;
+
+struct Item<U: Unit> {
+    event: U::Event,
+    answer: Option<Answer<U>>,
+}
+
+/// Events that wait for the transaction of their unit. A unit is in the map while a task handles
+/// its events, so that at most one transaction of a unit runs at a time.
+pub struct Units<U: Unit>(Mutex<HashMap<UnitId, Vec<Item<U>>>>);
+
+impl<U: Unit> Default for Units<U> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+/// Units in the order of their timers, and the time of each unit.
+type Times = (BTreeSet<(Millis, UnitId)>, HashMap<UnitId, Millis>);
+
+/// When each unit has to be woken. Used only if timers are not kept in a shared database.
+#[derive(Default)]
+struct Timers {
+    times: Mutex<Times>,
+    changed: Notify,
+}
+
+/// The engine of this process.
+pub struct Engine {
+    /// Where graphs and pools are stored.
+    pub storage: Storage,
+    /// Metrics of this process.
+    pub metrics: Metrics,
+    /// Attempts that wait for an executor.
+    pub offers: Offers,
+    /// Requests that are processed.
+    pub requests: Semaphore,
+    /// Requests that wait for attempts or events.
+    pub waiting: Semaphore,
+    pub(crate) http: reqwest::Client,
+    /// Events that are on their way to sinks.
+    pub(crate) pushes: Pushes,
+    access: RwLock<Arc<Access>>,
+    graphs: Units<Graph>,
+    pools: Units<Pool>,
+    timers: Timers,
+    known_pools: Mutex<HashSet<UnitId>>,
+    watchers: Mutex<HashMap<UnitId, Arc<Notify>>>,
+    active: AtomicUsize,
+    idle: Notify,
+    is_ready: AtomicBool,
+    stop: watch::Sender<bool>,
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl From<StorageError> for ApiError {
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::Busy => Self::new(ErrorCode::Overloaded, error.to_string()),
+            StorageError::Outdated(message) => Self::new(ErrorCode::EngineOutdated, message),
+            StorageError::InUse(message) | StorageError::Failed(message) => {
+                tracing::error!(error = %message, "storage has failed");
+                Self::new(
+                    ErrorCode::Internal,
+                    "storage has failed; the log contains the reason",
+                )
+            }
+        }
+    }
+}
+
+/// How the engine handles each kind of state machine.
+pub trait Handled: Machine {
+    /// Label for metrics.
+    const LABEL: &'static str;
+    /// The event of a timer.
+    fn timer() -> Self::Event;
+    /// Waiting events of this kind.
+    fn units(engine: &Engine) -> &Units<Self>;
+    /// Handles what happened, and carries out the commands.
+    fn finish(
+        engine: &Arc<Engine>,
+        id: &UnitId,
+        notes: Vec<Self::Note>,
+        commands: Vec<Self::Command>,
+    );
+}
+
+/// Counts running work, so that a shutdown can wait for it.
+pub(crate) struct Working(Arc<Engine>);
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+/// Watches a graph until it is dropped, also if a client goes away while it waits.
+pub struct Watcher {
+    engine: Arc<Engine>,
+    id: UnitId,
+    /// Is notified when events are appended.
+    pub notify: Arc<Notify>,
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        let mut watchers = lock(&self.engine.watchers);
+        // Give up this reference while the map is locked, so that the last watcher notices it.
+        self.notify = Arc::default();
+        if watchers
+            .get(&self.id)
+            .is_some_and(|notify| Arc::strong_count(notify) == 1)
+        {
+            watchers.remove(&self.id);
+        }
+    }
+}
+
+impl Engine {
+    /// Creates an engine that does not run yet.
+    pub fn new(storage: Storage, access: Access, limits: &Limits) -> Result<Arc<Self>, String> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .user_agent(concat!("stepwell/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|error| format!("cannot create an HTTP client: {error}"))?;
+        Ok(Arc::new(Self {
+            storage,
+            metrics: Metrics::default(),
+            offers: Offers::default(),
+            requests: Semaphore::new(limits.requests),
+            waiting: Semaphore::new(limits.waiting_requests),
+            http,
+            pushes: Pushes::default(),
+            access: RwLock::new(Arc::new(access)),
+            graphs: Units::default(),
+            pools: Units::default(),
+            timers: Timers::default(),
+            known_pools: Mutex::default(),
+            watchers: Mutex::default(),
+            active: AtomicUsize::new(0),
+            idle: Notify::new(),
+            is_ready: AtomicBool::new(false),
+            stop: watch::Sender::new(false),
+        }))
+    }
+
+    /// Tokens, keys and sinks.
+    pub fn access(&self) -> Arc<Access> {
+        self.access
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces tokens, keys and sinks.
+    pub fn set_access(&self, access: Access) {
+        *self.access.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(access);
+    }
+
+    /// Whether the engine accepts requests.
+    pub fn is_ready(&self) -> bool {
+        self.is_ready.load(Ordering::Acquire)
+    }
+
+    /// Reports whether load balancers should send requests.
+    pub fn set_ready(&self, ready: bool) {
+        self.is_ready.store(ready, Ordering::Release);
+    }
+
+    /// Whether the engine is stopping.
+    pub fn is_stopping(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    /// Resolves when the engine starts to stop.
+    pub async fn stopped(&self) {
+        let mut stop = self.stop.subscribe();
+        // An error means that the engine is gone, which is the same for the caller.
+        let _ = stop.wait_for(|stopping| *stopping).await;
+    }
+
+    /// Ends waiting requests and waits until all work is done.
+    pub async fn shut_down(&self, time: Duration) {
+        self.stop.send_replace(true);
+        let finished = async {
+            loop {
+                let idle = self.idle.notified();
+                if self.active.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                idle.await;
+            }
+        };
+        if tokio::time::timeout(time, finished).await.is_err() {
+            tracing::warn!("some work did not finish in time; it continues after the next start");
+        }
+        self.storage.close();
+    }
+
+    pub(crate) fn working(self: &Arc<Self>) -> Working {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        Working(self.clone())
+    }
+
+    /// Gives an event to its unit without waiting.
+    pub fn post<U: Handled>(
+        self: &Arc<Self>,
+        id: &UnitId,
+        event: U::Event,
+        answer: Option<Answer<U>>,
+    ) {
+        let item = Item { event, answer };
+        let mut units = lock(&U::units(self).0);
+        if let Some(inbox) = units.get_mut(id) {
+            inbox.push(item);
+            return;
+        }
+        units.insert(id.clone(), vec![item]);
+        drop(units);
+        tokio::spawn(run_unit::<U>(self.clone(), id.clone(), self.working()));
+    }
+
+    /// Gives an event to its unit and waits for the reply.
+    ///
+    /// # Errors
+    ///
+    /// Fails if storage fails.
+    pub async fn ask<U: Handled>(
+        self: &Arc<Self>,
+        id: &UnitId,
+        event: U::Event,
+    ) -> Result<U::Reply, ApiError> {
+        let (answer, reply) = oneshot::channel();
+        self.post::<U>(id, event, Some(answer));
+        reply.await.unwrap_or_else(|_| {
+            Err(ApiError::new(
+                ErrorCode::Internal,
+                "the request was not finished",
+            ))
+        })
+    }
+
+    /// Announces events that are appended to a graph.
+    pub fn watch(self: &Arc<Self>, id: &UnitId) -> Watcher {
+        let notify = lock(&self.watchers).entry(id.clone()).or_default().clone();
+        Watcher {
+            engine: self.clone(),
+            id: id.clone(),
+            notify,
+        }
+    }
+
+    /// Takes offers for an executor.
+    ///
+    /// # Errors
+    ///
+    /// Fails if storage fails.
+    pub async fn claim(
+        &self,
+        namespace: &Name,
+        route: &Name,
+        limit: u32,
+    ) -> Result<Vec<Dispatch>, StorageError> {
+        match &self.storage {
+            Storage::Sqlite(_) => Ok(self.offers.claim(namespace, route, limit, now())),
+            Storage::Shared(shared) => {
+                let claimed = shared.claim(namespace, route, limit).await?;
+                if claimed.len() == limit as usize {
+                    // There may be more for the next executor.
+                    self.offers.wake(namespace, route);
+                }
+                Ok(claimed)
+            }
+        }
+    }
+
+    fn announce(&self, id: &UnitId) {
+        if let Some(watcher) = lock(&self.watchers).get(id) {
+            watcher.notify_waiters();
+        }
+    }
+
+    /// Whether a pool exists. Pools cannot be deleted, so the answer stays valid.
+    ///
+    /// # Errors
+    ///
+    /// Fails if storage fails.
+    pub async fn has_pool(&self, id: &UnitId) -> Result<bool, StorageError> {
+        if lock(&self.known_pools).contains(id) {
+            return Ok(true);
+        }
+        let exists = self.storage.pool(id).await?.pool.is_some();
+        if exists {
+            lock(&self.known_pools).insert(id.clone());
+        }
+        Ok(exists)
+    }
+
+    fn set_timer(&self, id: &UnitId, wake_at: Option<Millis>) {
+        if matches!(self.storage, Storage::Shared(_)) {
+            // The timer is a column that every instance looks at.
+            return;
+        }
+        let mut times = lock(&self.timers.times);
+        let (order, by_unit) = &mut *times;
+        if let Some(old) = by_unit.remove(id) {
+            order.remove(&(old, id.clone()));
+        }
+        if let Some(at) = wake_at {
+            by_unit.insert(id.clone(), at);
+            order.insert((at, id.clone()));
+            if order.first().is_some_and(|(first, _)| *first == at) {
+                self.timers.changed.notify_one();
+            }
+        }
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "durations are far below the limit"
+    )]
+    fn observe_timer(&self, unit: &UnitId, delay: Millis) {
+        let label = if unit.kind == UnitKind::Graph {
+            "graph"
+        } else {
+            "pool"
+        };
+        let seconds = delay.max(0) as f64 / 1_000.0;
+        self.metrics
+            .observe("stepwell_timer_delay_seconds", &[("unit", label)], seconds);
+    }
+
+    /// Runs the `Timer` event of a unit.
+    pub fn wake(self: &Arc<Self>, id: &UnitId) {
+        match id.kind {
+            UnitKind::Graph => self.post::<Graph>(id, Graph::timer(), None),
+            UnitKind::Pool => self.post::<Pool>(id, Pool::timer(), None),
+        }
+    }
+
+    /// Starts everything that runs in the background.
+    ///
+    /// # Errors
+    ///
+    /// Fails if storage cannot be read.
+    pub async fn start(self: &Arc<Self>) -> Result<(), StorageError> {
+        match &self.storage {
+            Storage::Sqlite(files) => {
+                self.restore_timers(files).await?;
+                tokio::spawn(run_timers(self.clone()));
+                tokio::spawn(run_sweep(self.clone(), files.clone()));
+                tokio::spawn(repeat_offers(self.clone(), files.clone()));
+            }
+            Storage::Shared(shared) => {
+                tokio::spawn(poll_timers(self.clone(), shared.clone()));
+                tokio::spawn(poll_offers(self.clone(), shared.clone()));
+            }
+        }
+        self.set_ready(true);
+        Ok(())
+    }
+
+    /// Reads the timers and the offers of all units, which exist only in memory.
+    async fn restore_timers(self: &Arc<Self>, files: &Arc<Files>) -> Result<(), StorageError> {
+        let units = files.all().await?;
+        let count = units.len();
+        let mut running = tokio::task::JoinSet::new();
+        for unit in units {
+            if running.len() == WAKE_PARALLEL {
+                running.join_next().await;
+            }
+            let (engine, files) = (self.clone(), files.clone());
+            running.spawn(async move {
+                match files.wake(unit.clone()).await {
+                    Ok(Some(woken)) => {
+                        engine.set_timer(&unit, woken.wake_at);
+                        for dispatch in woken.offers {
+                            engine.offers.add(dispatch);
+                        }
+                        if let Some(incarnation) = woken.push {
+                            // Nobody else can be sending these events.
+                            let event = graph::Event::FeedFailed { incarnation };
+                            engine.post::<Graph>(&unit, event, None);
+                        }
+                    }
+                    // The sweep removes the entry.
+                    Ok(None) => {}
+                    Err(error) => tracing::error!(%unit, %error, "a unit cannot be opened"),
+                }
+            });
+        }
+        while running.join_next().await.is_some() {}
+        if count > 0 {
+            tracing::info!(units = count, "restored timers and offers");
+        }
+        Ok(())
+    }
+}
+
+/// The name of an event without its contents, which may be large or confidential.
+fn kind_of(event: &impl std::fmt::Debug) -> String {
+    struct Name(String);
+    impl std::fmt::Write for Name {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            let end = text
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(text.len());
+            self.0.push_str(&text[..end]);
+            if end < text.len() {
+                Err(std::fmt::Error)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let mut name = Name(String::new());
+    // The error means that the name is complete.
+    let _ = std::fmt::write(&mut name, format_args!("{event:?}"));
+    name.0
+}
+
+/// Handles the events of a unit until none are left.
+async fn run_unit<U: Handled>(engine: Arc<Engine>, id: UnitId, _working: Working) {
+    loop {
+        let items = {
+            let mut units = lock(&U::units(&engine).0);
+            match units.get_mut(&id) {
+                Some(inbox) if !inbox.is_empty() => {
+                    let count = inbox.len().min(MAX_BATCH);
+                    inbox.drain(..count).collect::<Vec<_>>()
+                }
+                _ => {
+                    units.remove(&id);
+                    return;
+                }
+            }
+        };
+        let (events, answers): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .map(|item| (item.event, item.answer))
+            .unzip();
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let kinds: Vec<String> = events.iter().map(kind_of).collect();
+            tracing::debug!(unit = %id, events = kinds.join(","), "transaction");
+        }
+        let started = Instant::now();
+        let token_key = engine.access().keys.current();
+        let result = engine.storage.transact::<U>(&id, events, token_key).await;
+        let seconds = started.elapsed().as_secs_f64();
+        engine.metrics.observe(
+            "stepwell_transaction_seconds",
+            &[("unit", U::LABEL)],
+            seconds,
+        );
+        match result {
+            Ok(Committed {
+                commands,
+                replies,
+                notes,
+                wake_at,
+            }) => {
+                for (answer, reply) in answers.into_iter().zip(replies) {
+                    if let Some(answer) = answer {
+                        let _ = answer.send(Ok(reply));
+                    }
+                }
+                U::finish(&engine, &id, notes, commands);
+                if wake_at.is_some_and(|at| at <= engine.storage.now()) {
+                    engine.post::<U>(&id, U::timer(), None);
+                } else {
+                    engine.set_timer(&id, wake_at);
+                }
+            }
+            Err(error) => {
+                let error = ApiError::from(error);
+                for answer in answers.into_iter().flatten() {
+                    let _ = answer.send(Err(error.clone()));
+                }
+                engine.set_timer(&id, Some(now() + RETRY));
+            }
+        }
+    }
+}
+
+/// Wakes units whose time has come.
+async fn run_timers(engine: Arc<Engine>) {
+    while !engine.is_stopping() {
+        let next = {
+            let mut times = lock(&engine.timers.times);
+            let (order, by_unit) = &mut *times;
+            let now = now();
+            loop {
+                match order.first() {
+                    Some((at, _)) if *at <= now => {
+                        let Some((at, unit)) = order.pop_first() else {
+                            break None;
+                        };
+                        by_unit.remove(&unit);
+                        engine.observe_timer(&unit, now - at);
+                        engine.wake(&unit);
+                    }
+                    Some((at, _)) => break Some(*at - now),
+                    None => break None,
+                }
+            }
+        };
+        let delay = Duration::from_millis(next.map_or(60_000, |ms| u64::try_from(ms).unwrap_or(0)));
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = engine.timers.changed.notified() => {}
+            () = engine.stopped() => {}
+        }
+    }
+}
+
+/// Checks units whose timer should have run long ago.
+async fn run_sweep(engine: Arc<Engine>, files: Arc<Files>) {
+    while !engine.is_stopping() {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_mins(1)) => {}
+            () = engine.stopped() => return,
+        }
+        let due = match files.due(SWEEP).await {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::error!(%error, "the catalog cannot be read");
+                continue;
+            }
+        };
+        for unit in due {
+            let started = now();
+            let result = match files.wake(unit.clone()).await {
+                Ok(Some(Woken { wake_at, .. })) => {
+                    if wake_at.is_some_and(|at| at < now() - catalog::GRACE) {
+                        let label = if unit.kind == UnitKind::Graph {
+                            "graph"
+                        } else {
+                            "pool"
+                        };
+                        engine
+                            .metrics
+                            .count("stepwell_sweep_repairs_total", &[("unit", label)]);
+                        tracing::warn!(%unit, "the sweep found a unit that was not woken");
+                        engine.wake(&unit);
+                    }
+                    let next = catalog::next_check(now(), wake_at);
+                    files.set_check(unit, next).await
+                }
+                Ok(None) if unit.kind == UnitKind::Graph => {
+                    // A graph that was submitted since then exists.
+                    files.erase(unit, started - catalog::GRACE).await
+                }
+                Ok(None) => files.set_check(unit, now() + catalog::IDLE).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                tracing::error!(%error, "the sweep has failed");
+            }
+        }
+    }
+}
+
+/// Offers claimed attempts again, and closes files that are not used.
+async fn repeat_offers(engine: Arc<Engine>, files: Arc<Files>) {
+    let mut seconds = 0u32;
+    while !engine.is_stopping() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        engine.offers.repeat(now());
+        seconds += 1;
+        if seconds.is_multiple_of(10) {
+            let files = files.clone();
+            // Closing a database writes its log back.
+            let _ = tokio::task::spawn_blocking(move || files.close_idle()).await;
+        }
+    }
+}
+
+/// Wakes units whose time has come. All instances look, and each unit goes to one of them.
+async fn poll_timers(engine: Arc<Engine>, shared: Arc<Shared>) {
+    while !engine.is_stopping() {
+        tokio::select! {
+            () = tokio::time::sleep(POLL_TIMERS) => {}
+            () = engine.stopped() => return,
+        }
+        // Many timers can be due after an interruption, so this does not wait between batches.
+        loop {
+            match shared.due().await {
+                Ok(due) if due.is_empty() => break,
+                Ok(due) => {
+                    let now = engine.storage.now();
+                    for (unit, wake_at) in due {
+                        engine.observe_timer(&unit, now - wake_at);
+                        engine.wake(&unit);
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(%error, "the timers cannot be read");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Looks for attempts that other instances have offered while executors wait here.
+async fn poll_offers(engine: Arc<Engine>, shared: Arc<Shared>) {
+    let mut idle = Duration::ZERO;
+    while !engine.is_stopping() {
+        let pause = if idle < BUSY {
+            POLL_OFFERS
+        } else {
+            POLL_OFFERS_IDLE
+        };
+        tokio::time::sleep(pause).await;
+        idle += pause;
+        let routes = engine.offers.waiting_routes();
+        if routes.is_empty() {
+            continue;
+        }
+        match shared.offered(&routes).await {
+            Ok(offered) => {
+                for (namespace, route) in offered {
+                    idle = Duration::ZERO;
+                    engine.offers.wake(&namespace, &route);
+                }
+            }
+            Err(error) => tracing::error!(%error, "the offers cannot be read"),
+        }
+    }
+}
+
+impl Handled for Graph {
+    const LABEL: &'static str = "graph";
+
+    fn timer() -> graph::Event {
+        graph::Event::Timer
+    }
+
+    fn units(engine: &Engine) -> &Units<Self> {
+        &engine.graphs
+    }
+
+    fn finish(
+        engine: &Arc<Engine>,
+        id: &UnitId,
+        notes: Vec<graph::Note>,
+        commands: Vec<graph::Command>,
+    ) {
+        let mut has_events = false;
+        for note in notes {
+            graph_note(&**engine, id, &note);
+            has_events |= matches!(
+                note,
+                graph::Note::Settled { .. }
+                    | graph::Note::Canceled
+                    | graph::Note::Finished { .. }
+                    | graph::Note::Deleted { .. }
+            );
+            if let graph::Note::Deleted { incarnation } = note {
+                let (engine, id, working) = (engine.clone(), id.clone(), engine.working());
+                tokio::spawn(async move {
+                    let _working = working;
+                    if let Err(error) = engine.storage.erase(id, incarnation).await {
+                        tracing::error!(%error, "a deleted graph could not be removed");
+                    }
+                });
+            }
+        }
+        if has_events {
+            engine.announce(id);
+        }
+        for command in commands {
+            match command {
+                graph::Command::SendReport(report) => {
+                    let pool = UnitId::pool(id.namespace.clone(), report.pool.clone());
+                    engine.post::<Pool>(&pool, pool::Event::Report(report), None);
+                }
+                graph::Command::SendGone(gone) => {
+                    let pool = UnitId::pool(id.namespace.clone(), gone.pool.clone());
+                    engine.post::<Pool>(&pool, pool::Event::Gone(gone), None);
+                }
+                graph::Command::Dispatch(dispatch) => match engine.storage {
+                    Storage::Sqlite(_) => engine.offers.add(dispatch),
+                    // The transaction has stored it already.
+                    Storage::Shared(_) => engine.offers.wake(&id.namespace, &dispatch.route),
+                },
+                graph::Command::Undispatch { attempt, .. } => {
+                    if matches!(engine.storage, Storage::Sqlite(_)) {
+                        engine.offers.remove(id, attempt);
+                    }
+                }
+                graph::Command::PushEvents {
+                    graph,
+                    sink,
+                    events,
+                } => crate::push::start(engine, graph, sink, events),
+            }
+        }
+    }
+}
+
+impl Observer for Engine {
+    fn log(&self, record: &Record<'_>) {
+        let Record {
+            message,
+            namespace,
+            graph,
+            pool,
+            state,
+            revision,
+            tasks,
+            working,
+            ..
+        } = record;
+        match record.level {
+            Level::Info => {
+                tracing::info!(
+                    namespace,
+                    graph,
+                    pool,
+                    state,
+                    revision,
+                    tasks,
+                    working,
+                    "{message}"
+                );
+            }
+            Level::Warn => {
+                tracing::warn!(
+                    namespace,
+                    graph,
+                    pool,
+                    state,
+                    revision,
+                    tasks,
+                    working,
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    fn count(&self, metric: &'static str, labels: &[Label<'_>]) {
+        self.metrics.count(metric, labels);
+    }
+
+    fn observe(&self, metric: &'static str, labels: &[Label<'_>], seconds: f64) {
+        self.metrics.observe(metric, labels, seconds);
+    }
+}
+
+impl Handled for Pool {
+    const LABEL: &'static str = "pool";
+
+    fn timer() -> pool::Event {
+        pool::Event::Timer
+    }
+
+    fn units(engine: &Engine) -> &Units<Self> {
+        &engine.pools
+    }
+
+    fn finish(
+        engine: &Arc<Engine>,
+        id: &UnitId,
+        notes: Vec<pool::Note>,
+        commands: Vec<pool::Command>,
+    ) {
+        for note in notes {
+            pool_note(&**engine, id, &note);
+        }
+        for pool::Command::SendGrant(grant) in commands {
+            let unit = grant.graph.unit();
+            engine.post::<Graph>(&unit, graph::Event::Grant(grant), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logs_do_not_contain_the_contents_of_events() {
+        assert_eq!(kind_of(&graph::Event::Timer), "Timer");
+        assert_eq!(
+            kind_of(&graph::Event::FeedFailed { incarnation: 1 }),
+            "FeedFailed"
+        );
+        assert_eq!(kind_of(&Some("secret")), "Some");
+    }
+}

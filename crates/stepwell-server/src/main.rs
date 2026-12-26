@@ -1,10 +1,19 @@
-//! Standalone server for the stepwell engine.
+//! Standalone stepwell engine for virtual machines and containers.
 //!
-//! **Status:** design stage. The server is not implemented yet.
+//! `docs/server.md` in the repository is the specification.
+
+mod command;
+mod config;
+mod engine;
+mod gauges;
+mod http;
+mod metrics;
+mod offers;
+mod push;
+mod storage;
 
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    eprintln!("stepwell-server is not implemented yet");
-    ExitCode::FAILURE
+    command::main()
 }

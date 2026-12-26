@@ -1,6 +1,6 @@
 # Standalone server
 
-This document specifies `stepwell-server`, the host for virtual machines and containers. [design.md](design.md#hosts) compares it with the Cloudflare host. Nothing here is implemented yet.
+This document specifies `stepwell-server`, the host for virtual machines and containers. [design.md](design.md#hosts) compares it with the Cloudflare host.
 
 ## Modes
 
@@ -16,14 +16,15 @@ All modes run the same core and offer the same protocol. Moving running graphs b
 
 | Command | Purpose |
 |---|---|
+| `stepwell-server init` | Write `stepwell.toml` for a first try, with SQLite and a signing key, and `stepwell.env` with one token for each scope. `--listen` and `--admin-listen` set the addresses |
 | `stepwell-server serve` | Run the server |
 | `stepwell-server migrate` | Create or upgrade the schema of a shared database |
-| `stepwell-server check` | Check the configuration and storage connection, then exit |
+| `stepwell-server check` | Check the configuration and the storage, then exit. While a server uses the SQLite directory, only the configuration is checked |
 | `stepwell-server token --namespace <name> --scope <scope>` | Create an [API token](operations.md#api-tokens) and print its configuration entry |
-| `stepwell-server key` | Create a [signing key](operations.md#secrets) |
+| `stepwell-server key` | Create a [signing key](operations.md#secrets) for run tokens, or with `--sink` for the events of a sink |
 | `stepwell-server recover` | Prepare data after [restoring a backup](operations.md#restoring-a-backup) |
 
-Every command except `token` and `key` reads the configuration file specified by `--config` (`stepwell.toml` in the current directory by default). The exit code is 0 for success, 1 for failure, and 2 for an invalid command line or configuration.
+Every command except `init`, `token`, and `key` reads the configuration file specified by `--config` (`stepwell.toml` in the current directory by default). The exit code is 0 for success, 1 for failure, and 2 for an invalid command line or configuration.
 
 ## Configuration
 
@@ -67,6 +68,7 @@ current = 1
 | `log_format` | `json` | `json` or `text` |
 | `database.connections` | 16 | Connections from this instance to a shared database |
 | `database.tls` | `verify` | `verify` or `off` |
+| `database.ca_file` | None | Certificates in PEM format that are trusted in addition to those of the system |
 | `limits.requests` | 1,024 | Requests processed at the same time |
 | `limits.waiting_requests` | 10,000 | Requests waiting for attempts or events |
 | `limits.shutdown_seconds` | 30 | Time for running requests to finish after a stop signal |
@@ -74,7 +76,7 @@ current = 1
 | `sinks.<namespace>.<name>` | Empty | Event destinations, each with one or two signing keys for key rotation |
 | `keys` | Required | Signing keys for run tokens |
 
-Every string value may be written as `env:NAME` or `file:/path` to read it from an environment variable or a file. Keys, sink secrets, and database passwords should be supplied this way. Unknown settings are an error.
+`storage`, the signing keys, and the `url` and `secrets` of a sink may be written as `env:NAME` or `file:/path` to read them from an environment variable or a file. Anything secret should be supplied this way. Unknown settings are an error.
 
 On `SIGHUP`, the server reloads `tokens`, `sinks`, `keys`, and `log`. If the new configuration is invalid, the server logs the error and keeps the old configuration. Other settings require a restart.
 
@@ -84,7 +86,9 @@ Routes need no configuration. Any route named by a pool can be claimed using a t
 
 ## Inside the server
 
-The server uses [Tokio](https://tokio.rs) and [axum](https://github.com/tokio-rs/axum). Storage uses `rusqlite` (with bundled SQLite), `tokio-postgres` (which can send multiple statements without waiting for each response), and `mysql_async`.
+The server uses [Tokio](https://tokio.rs) and [axum](https://github.com/tokio-rs/axum). Each graph or pool that has something to do gets a Tokio task. It handles all events that wait, up to 256, in one transaction and ends when none are left. While one transaction is on its way to the disk or the database, the next events collect, so a busy graph needs few commits.
+
+Storage uses `rusqlite` (with bundled SQLite), `tokio-postgres` (which can send multiple statements without waiting for each response), and `mysql_async`.
 
 ### With SQLite
 
@@ -98,21 +102,26 @@ pools/<first two digits>/<SHA-256 of "namespace|pool">.db
 ```
 
 - The server holds an exclusive lock on `stepwell.lock` while it runs. A second server on the same directory exits with an error.
-- Each graph or pool in use has a Tokio task that processes its events one at a time. Transactions run on a blocking thread pool. After 60 seconds without an event, the Tokio task closes the file and exits.
-- At most 512 databases are open at a time. If more are needed, the server closes the ones idle the longest.
-- Timers are kept in memory, ordered by time. At startup, the server wakes every unit in the catalog, 50 at a time. The sweep is the same as on Cloudflare.
-- Attempts waiting for an executor are kept in memory for each route, ordered by class and age. They are lost when the server stops. At startup, the server therefore offers all granted attempts again, before it accepts requests.
+- Transactions run on blocking threads, at most 64 at the same time. A database is closed after 60 seconds without an event. At most 512 databases are open at a time. If more are needed, the server closes the one that has been idle the longest.
+- Changes to the catalog are collected and written by one thread. A submission is confirmed only after the graph is in the catalog.
+- Timers are kept in memory, ordered by time. At startup, the server reads the timers of every unit in the catalog, 50 units at a time. The sweep is the same as on Cloudflare.
+- Attempts waiting for an executor are kept in memory for each route, ordered by class and age. They are lost when the server stops. At startup, the server therefore offers all granted attempts again and repeats pushes that were interrupted, before it accepts requests.
 
 ### With a shared database
 
 Instances have no state that matters. [storage-shared.md](storage-shared.md) specifies locks, timers, and dispatch. Each instance runs:
 
-- Request handlers, which execute one transaction per event
-- One timer loop, twice per second
-- One claim loop per route with waiting executors
-- A command queue with 8 workers. When a graph sends a report, the same instance runs the pool transaction and then the transactions for the graphs that receive slots
+- Request handlers, which give their events to the task of the graph or pool
+- One loop that wakes units with a due timer, twice per second
+- One loop that looks for attempts from other instances while executors wait
 
-The command queue holds 10,000 entries. If it is full, new commands are dropped, and the timers repeat them.
+If the database does not answer when a server starts, the server tries again for 30 seconds and then exits with code 1.
+
+When a graph sends a report, the same instance runs the transaction of the pool and then the transactions of the graphs that receive slots.
+
+At most 256 pushes are on their way at the same time, and 64 to one sink, so a slow sink does not delay the others. A push that does not get its turn within 20 seconds counts as failed and is repeated later.
+
+If an instance crashes while it sends events to a sink, the events are sent again after one minute, because the other instances cannot know whether it is still working.
 
 ### Overload
 
@@ -130,9 +139,9 @@ These endpoints are served on `admin_listen`:
 
 On `SIGTERM` or `SIGINT`, the server:
 
-1. Reports that it is not ready and continues accepting requests for 5 seconds so load balancers notice.
+1. Reports that it is not ready and, after `SIGTERM`, continues accepting requests for 5 seconds so load balancers notice.
 2. Responds to new requests with 503 and code `shutting_down`, and ends waiting `claim` and `events` requests with an empty result.
-3. Lets running requests and commands finish for up to `shutdown_seconds`.
+3. Lets running requests, pushes, and commands finish for up to `shutdown_seconds`.
 4. Closes storage and exits with code 0.
 
 On a second signal, the server exits immediately; as with a crash, this is safe.
@@ -141,16 +150,30 @@ On a second signal, the server exits immediately; as with a crash, this is safe.
 
 Each release includes:
 
-- A minimal container image for `linux/amd64` and `linux/arm64` that runs as an unprivileged user. The data directory is `/data`.
-- Archives containing the executable for Linux and macOS.
+- A container image for `linux/amd64` and `linux/arm64` that runs as an unprivileged user. The working directory is `/data`, where the server looks for `stepwell.toml`.
+- Archives containing the executable for Linux with glibc 2.35 or newer, and for macOS on Apple silicon.
 - `cargo install stepwell-server`.
+
+### Containers
+
+Both addresses are `127.0.0.1` by default, which cannot be reached from outside a container. Create the configuration with other addresses:
+
+```sh
+mkdir stepwell && cd stepwell
+docker run --rm --user "$(id -u)" -v "$PWD:/data" ghcr.io/kjmin-dev/stepwell:v1.0.0 \
+  init --listen 0.0.0.0:7400 --admin-listen 0.0.0.0:7401
+docker run -d --name stepwell --user "$(id -u)" -v "$PWD:/data" \
+  -p 7400:7400 --stop-timeout 45 ghcr.io/kjmin-dev/stepwell:v1.0.0
+```
+
+Do not publish port 7401 to the internet, because health checks and metrics have no authentication. The server does not terminate TLS, so put a proxy in front of port 7400 if requests come from another network.
 
 ### Kubernetes
 
 With a shared database, run a `Deployment` with at least two replicas:
 
 - Run `stepwell-server migrate` as a job before rolling out the new version.
-- Use `/healthz` as the liveness probe and `/readyz` as the readiness probe.
+- Set `admin_listen` to `0.0.0.0:7401`. Use `/healthz` as the liveness probe and `/readyz` as the readiness probe.
 - Set `terminationGracePeriodSeconds` to at least 45, which covers the 5 seconds before and the 30 seconds after the server stops accepting requests.
 
 With SQLite, run a `StatefulSet` with one replica, using a volume that supports file locks and is not a network file system.

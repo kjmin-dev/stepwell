@@ -1,0 +1,578 @@
+//! One SQLite file for each graph and pool, and a catalog of all of them.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::JoinHandle;
+
+use rusqlite::{Connection, TransactionBehavior};
+use sha2::{Digest, Sha256};
+use stepwell_core::graph::{Dispatch, Graph};
+use stepwell_core::memory::{Committed, GraphData};
+use stepwell_core::pool::{self, Pool};
+use stepwell_core::view::{Query, View};
+use stepwell_core::{Millis, Name, UnitId, UnitKind};
+use stepwell_protocol::GraphEntry;
+use stepwell_sqlite::catalog::{self, Entry};
+use stepwell_sqlite::schema::{self, Kind};
+use stepwell_sqlite::{
+    Stored, granted, identity, interrupted_push, read_pool, transact, transact_absent, view,
+};
+use tokio::sync::{Semaphore, oneshot};
+
+use super::{Machine, Result, StorageError, context, now};
+
+/// Databases that stay open at the same time.
+const MAX_OPEN: usize = 512;
+/// Time after which an unused database is closed.
+const IDLE: Millis = 60_000;
+/// Transactions that run at the same time. Most of their time is spent on waiting for the disk.
+const PARALLEL: usize = 64;
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+impl From<stepwell_sqlite::Error<rusqlite::Error>> for StorageError {
+    fn from(error: stepwell_sqlite::Error<rusqlite::Error>) -> Self {
+        match error {
+            stepwell_sqlite::Error::Outdated { .. } => Self::Outdated(error.to_string()),
+            error => Self::Failed(error.to_string()),
+        }
+    }
+}
+
+struct Open {
+    database: Mutex<Option<Connection>>,
+    used_at: AtomicI64,
+}
+
+type Apply = Box<dyn FnOnce(&Connection) -> Result<()> + Send>;
+
+/// A change of the catalog, and who waits for it.
+struct Change {
+    apply: Apply,
+    done: Option<oneshot::Sender<bool>>,
+}
+
+/// What a unit has to do after a restart.
+#[derive(Default)]
+pub struct Woken {
+    /// Attempts that nobody has started.
+    pub offers: Vec<Dispatch>,
+    /// The time of the timer.
+    pub wake_at: Option<Millis>,
+    /// The incarnation, if events were being pushed.
+    pub push: Option<Millis>,
+}
+
+/// The data directory.
+pub struct Files {
+    directory: PathBuf,
+    open: Mutex<HashMap<UnitId, Arc<Open>>>,
+    permits: Semaphore,
+    catalog: Mutex<Connection>,
+    changes: Mutex<Option<mpsc::Sender<Change>>>,
+    writer: Mutex<Option<JoinHandle<()>>>,
+    /// Held while the server runs, so that no second one uses the directory.
+    _lock: File,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn open(path: &Path, kind: Kind) -> Result<Connection> {
+    let mut database = Connection::open(path)?;
+    database.set_prepared_statement_cache_capacity(96);
+    if kind != Kind::Catalog {
+        // Only one connection exists, so the index of the log does not need shared memory.
+        database.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    }
+    database.pragma_update(None, "journal_mode", "WAL")?;
+    database.pragma_update(None, "synchronous", "FULL")?;
+    database.pragma_update(None, "cache_size", -1_024)?;
+    database.pragma_update(None, "temp_store", "MEMORY")?;
+    database.busy_timeout(std::time::Duration::from_secs(5))?;
+    let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    schema::open(&*transaction, kind)?;
+    transaction.commit()?;
+    Ok(database)
+}
+
+/// Creates the 256 folders of a part, and makes sure that they survive a power failure.
+fn create_folders(part: &Path) -> std::io::Result<()> {
+    if part.join("ff").exists() {
+        return Ok(());
+    }
+    for number in 0..=u8::MAX {
+        fs::create_dir_all(part.join(format!("{number:02x}")))?;
+    }
+    File::open(part)?.sync_all()?;
+    part.parent()
+        .map_or(Ok(()), |parent| File::open(parent)?.sync_all())
+}
+
+/// Applies changes of the catalog. Changes that arrive during a commit share the next one.
+fn write_catalog(database: &mut Connection, changes: &mpsc::Receiver<Change>) {
+    while let Ok(first) = changes.recv() {
+        let batch: Vec<Change> = std::iter::once(first)
+            .chain(changes.try_iter().take(1_000))
+            .collect();
+        let mut waiting = Vec::new();
+        let result = (|| {
+            let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for change in batch {
+                waiting.extend(change.done);
+                (change.apply)(&transaction)?;
+            }
+            transaction.commit().map_err(StorageError::from)
+        })();
+        if let Err(error) = &result {
+            tracing::error!(%error, "the catalog could not be written");
+        }
+        for done in waiting {
+            let _ = done.send(result.is_ok());
+        }
+    }
+}
+
+impl Files {
+    /// Opens a data directory and takes its lock.
+    ///
+    /// # Errors
+    ///
+    /// Fails if another server uses the directory, or if it cannot be read and written.
+    pub fn open(directory: &Path) -> Result<Arc<Self>> {
+        let failed = |what: &str, error: std::io::Error| {
+            StorageError::Failed(format!("cannot {what} {}: {error}", directory.display()))
+        };
+        for part in ["graphs", "pools"] {
+            create_folders(&directory.join(part)).map_err(|error| failed("create", error))?;
+        }
+        let lock = File::create(directory.join("stepwell.lock"))
+            .map_err(|error| failed("write to", error))?;
+        if fs4::FileExt::try_lock(&lock).is_err() {
+            return Err(StorageError::InUse(format!(
+                "another server uses the directory {}",
+                directory.display()
+            )));
+        }
+        let path = directory.join("catalog.db");
+        let mut writer = open(&path, Kind::Catalog)?;
+        let catalog = open(&path, Kind::Catalog)?;
+        let (sender, receiver) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("catalog".into())
+            .spawn(move || write_catalog(&mut writer, &receiver))
+            .map_err(|error| failed("start a thread for", error))?;
+        Ok(Arc::new(Self {
+            directory: directory.to_owned(),
+            open: Mutex::default(),
+            permits: Semaphore::new(PARALLEL),
+            catalog: Mutex::new(catalog),
+            changes: Mutex::new(Some(sender)),
+            writer: Mutex::new(Some(thread)),
+            _lock: lock,
+        }))
+    }
+
+    fn path(&self, id: &UnitId) -> PathBuf {
+        use std::fmt::Write;
+        let digest = Sha256::digest(id.to_string().as_bytes());
+        let mut name = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(name, "{byte:02x}");
+        }
+        let part = match id.kind {
+            UnitKind::Graph => "graphs",
+            UnitKind::Pool => "pools",
+        };
+        self.directory
+            .join(part)
+            .join(&name[..2])
+            .join(format!("{name}.db"))
+    }
+
+    fn slot(&self, id: &UnitId) -> Arc<Open> {
+        let mut open = lock(&self.open);
+        if open.len() >= MAX_OPEN && !open.contains_key(id) {
+            let oldest = open
+                .iter()
+                .filter(|(_, slot)| Arc::strong_count(slot) == 1)
+                .min_by_key(|(_, slot)| slot.used_at.load(Ordering::Relaxed))
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                open.remove(&oldest);
+            }
+        }
+        let slot = open.entry(id.clone()).or_insert_with(|| {
+            Arc::new(Open {
+                database: Mutex::new(None),
+                used_at: AtomicI64::new(0),
+            })
+        });
+        slot.used_at.store(now(), Ordering::Relaxed);
+        slot.clone()
+    }
+
+    /// Runs a function with the database of a unit. Without `create`, a unit without a file gives
+    /// nothing.
+    fn with<T>(
+        &self,
+        id: &UnitId,
+        create: bool,
+        run: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let slot = self.slot(id);
+        let mut database = lock(&slot.database);
+        let mut is_new = false;
+        if database.is_none() {
+            let path = self.path(id);
+            is_new = !path.exists();
+            if is_new && !create {
+                return Ok(None);
+            }
+            let kind = match id.kind {
+                UnitKind::Graph => Kind::Graph,
+                UnitKind::Pool => Kind::Pool,
+            };
+            *database = Some(open(&path, kind)?);
+        }
+        let Some(open) = database.as_mut() else {
+            return Ok(None);
+        };
+        let result = run(open);
+        if result.is_err() {
+            // The connection may be in an unknown state.
+            *database = None;
+        } else if is_new {
+            // A refused submission leaves nothing behind.
+            self.remove_if_empty(id, &mut database)?;
+        }
+        result.map(Some)
+    }
+
+    /// Returns whether the unit has no rows, and therefore no file any more.
+    fn remove_if_empty(&self, id: &UnitId, database: &mut Option<Connection>) -> Result<bool> {
+        let Some(open) = database.as_ref() else {
+            return Ok(true);
+        };
+        let sql = match id.kind {
+            UnitKind::Graph => "SELECT count(*) FROM graph",
+            UnitKind::Pool => "SELECT count(*) FROM pool",
+        };
+        if open.query_row(sql, [], |row| row.get::<_, i64>(0))? > 0 {
+            return Ok(false);
+        }
+        *database = None;
+        let path = self.path(id);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.clone().into_os_string();
+            file.push(suffix);
+            let _ = fs::remove_file(file);
+        }
+        Ok(true)
+    }
+
+    async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        run: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| StorageError::Busy)?;
+        let files = self.clone();
+        tokio::task::spawn_blocking(move || run(&files))
+            .await
+            .map_err(|error| StorageError::Failed(error.to_string()))?
+    }
+
+    /// Handles events in one transaction.
+    pub async fn transact<U: Machine>(
+        self: &Arc<Self>,
+        id: UnitId,
+        events: Vec<U::Event>,
+        token_key: u32,
+    ) -> Result<Committed<U>> {
+        self.blocking(move |files| {
+            let create = U::creates(&events);
+            let context = context(now(), token_key);
+            // Events for a unit without rows are answered without creating a file.
+            let absent = (!create).then(|| events.clone());
+            let result = files.with(&id, create, |database| {
+                let transaction =
+                    database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let committed = transact(&*transaction, id.clone(), events, context)?;
+                transaction.commit()?;
+                Ok(committed)
+            })?;
+            match (result, absent) {
+                (Some(committed), _) => Ok(committed),
+                (None, Some(events)) => Ok(transact_absent(id, events, context)),
+                (None, None) => Err(StorageError::Failed("the database was not created".into())),
+            }
+        })
+        .await
+    }
+
+    /// Reads a graph.
+    pub async fn view(self: &Arc<Self>, id: UnitId, query: Query) -> Result<View> {
+        self.blocking(move |files| {
+            let found = files.with(&id, false, |database| {
+                let transaction = database.transaction()?;
+                Ok(view(&*transaction, &query)?)
+            })?;
+            Ok(found.unwrap_or_else(|| GraphData::default().view(&query)))
+        })
+        .await
+    }
+
+    /// Reads a pool.
+    pub async fn pool(self: &Arc<Self>, id: UnitId) -> Result<pool::Rows> {
+        self.blocking(move |files| {
+            Ok(files
+                .with(&id, false, |database| Ok(read_pool(database)?))?
+                .unwrap_or_default())
+        })
+        .await
+    }
+
+    /// What a unit has to do after a restart, or nothing if it has no rows.
+    pub async fn wake(self: &Arc<Self>, id: UnitId) -> Result<Option<Woken>> {
+        self.blocking(move |files| {
+            let woken = files.with(&id, false, |database| {
+                if identity(database, id.kind)?.is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(match id.kind {
+                    UnitKind::Graph => Woken {
+                        offers: granted(database)?,
+                        wake_at: Graph::wake_at(database)?,
+                        push: interrupted_push(database)?,
+                    },
+                    UnitKind::Pool => Woken {
+                        wake_at: Pool::wake_at(database)?,
+                        ..Woken::default()
+                    },
+                }))
+            })?;
+            Ok(woken.flatten())
+        })
+        .await
+    }
+
+    /// Deletes the file of a graph whose rows were erased, and its entry in the catalog. Does
+    /// nothing if a new graph with the same ID exists already.
+    pub async fn erase(self: &Arc<Self>, id: UnitId, up_to: Millis) -> Result<()> {
+        let unit = id.clone();
+        let is_empty = self
+            .blocking(move |files| {
+                let slot = files.slot(&unit);
+                let mut database = lock(&slot.database);
+                let path = files.path(&unit);
+                if database.is_none() && path.exists() {
+                    *database = Some(open(&path, Kind::Graph)?);
+                }
+                files.remove_if_empty(&unit, &mut database)
+            })
+            .await?;
+        if !is_empty {
+            return Ok(());
+        }
+        self.change(true, move |catalog| {
+            Ok(catalog::remove_graph(
+                catalog,
+                &id.namespace,
+                &id.name,
+                up_to,
+                now(),
+            )?)
+        })
+        .await
+    }
+
+    /// Closes databases that nobody has used for a while.
+    pub fn close_idle(&self) {
+        let limit = now() - IDLE;
+        lock(&self.open).retain(|_, slot| {
+            Arc::strong_count(slot) > 1 || slot.used_at.load(Ordering::Relaxed) > limit
+        });
+    }
+
+    async fn change(
+        &self,
+        wait: bool,
+        apply: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let (done, finished) = oneshot::channel();
+        let change = Change {
+            apply: Box::new(apply),
+            done: wait.then_some(done),
+        };
+        let closed = || StorageError::Failed("the catalog is closed".into());
+        lock(&self.changes)
+            .as_ref()
+            .ok_or_else(closed)?
+            .send(change)
+            .map_err(|_| closed())?;
+        match (wait, finished.await) {
+            (false, _) | (true, Ok(true)) => Ok(()),
+            (true, _) => Err(StorageError::Failed(
+                "the catalog could not be written".into(),
+            )),
+        }
+    }
+
+    /// Announces a graph in the catalog before its submission is stored.
+    pub async fn announce_graph(&self, id: &UnitId, owner: Name, at: Millis) -> Result<()> {
+        let id = id.clone();
+        self.change(true, move |db| {
+            Ok(catalog::announce_graph(db, &id, &owner, at)?)
+        })
+        .await
+    }
+
+    /// Enters a graph into the catalog whose submission was stored.
+    pub async fn enter_graph(
+        &self,
+        id: &UnitId,
+        incarnation: Millis,
+        owner: Name,
+        announced_at: Millis,
+    ) -> Result<()> {
+        let namespace = id.namespace.clone();
+        let entry = Entry {
+            graph: id.name.clone(),
+            incarnation,
+            owner,
+        };
+        self.change(false, move |db| {
+            Ok(catalog::put_graph(db, &namespace, &entry, announced_at)?)
+        })
+        .await
+    }
+
+    /// Enters a pool into the catalog.
+    pub async fn enter_pool(&self, id: &UnitId) -> Result<()> {
+        let id = id.clone();
+        self.change(true, move |db| {
+            Ok(catalog::put_pool(db, &id.namespace, &id.name, now())?)
+        })
+        .await
+    }
+
+    /// Makes sure that a unit is checked soon.
+    pub async fn check_soon(&self, id: UnitId) -> Result<()> {
+        self.change(false, move |db| Ok(catalog::check_soon(db, &id, now())?))
+            .await
+    }
+
+    /// Stores when a unit has to be checked next.
+    pub async fn set_check(&self, id: UnitId, check_at: Millis) -> Result<()> {
+        self.change(false, move |db| Ok(catalog::set_check(db, &id, check_at)?))
+            .await
+    }
+
+    async fn catalog<T: Send + 'static>(
+        self: &Arc<Self>,
+        read: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.blocking(move |files| read(&lock(&files.catalog)))
+            .await
+    }
+
+    /// Units that have to be checked now.
+    pub async fn due(self: &Arc<Self>, limit: u32) -> Result<Vec<UnitId>> {
+        self.catalog(move |db| {
+            let units = catalog::due(db, now(), limit)?;
+            Ok(units.into_iter().map(|(unit, _)| unit).collect())
+        })
+        .await
+    }
+
+    /// All units.
+    pub async fn all(self: &Arc<Self>) -> Result<Vec<UnitId>> {
+        self.catalog(|db| Ok(catalog::all(db)?)).await
+    }
+
+    /// All pools.
+    pub async fn all_pools(self: &Arc<Self>) -> Result<Vec<UnitId>> {
+        let units = self.all().await?;
+        Ok(units
+            .into_iter()
+            .filter(|unit| unit.kind == UnitKind::Pool)
+            .collect())
+    }
+
+    /// Graphs of a namespace after the given ID.
+    pub async fn graphs(
+        self: &Arc<Self>,
+        namespace: Name,
+        after: String,
+        limit: u32,
+    ) -> Result<Vec<GraphEntry>> {
+        self.catalog(move |db| {
+            let entries = catalog::graphs(db, &namespace, &after, limit)?.into_iter();
+            Ok(entries
+                .map(|entry| GraphEntry {
+                    graph: entry.graph.to_string(),
+                    incarnation: entry.incarnation,
+                    owner: entry.owner.to_string(),
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// Pools of a namespace after the given name.
+    pub async fn pools(
+        self: &Arc<Self>,
+        namespace: Name,
+        after: String,
+        limit: u32,
+    ) -> Result<Vec<Name>> {
+        self.catalog(move |db| Ok(catalog::pools(db, &namespace, &after, limit)?))
+            .await
+    }
+
+    /// Prepares all units after a backup was restored. Returns the number of graphs and pools.
+    pub async fn recover(self: &Arc<Self>) -> Result<(usize, usize)> {
+        let units = self.all().await?;
+        let (pools, graphs): (Vec<_>, Vec<_>) = units
+            .into_iter()
+            .partition(|unit| unit.kind == UnitKind::Pool);
+        for id in &pools {
+            // Token keys only matter for new attempts, which a recovery does not create.
+            self.transact::<Pool>(id.clone(), vec![pool::Event::Recover], 0)
+                .await?;
+        }
+        for id in &graphs {
+            let event = stepwell_core::graph::Event::Recover;
+            self.transact::<Graph>(id.clone(), vec![event], 0).await?;
+        }
+        self.close();
+        Ok((graphs.len(), pools.len()))
+    }
+
+    /// Checks that the catalog answers.
+    pub async fn check(self: &Arc<Self>) -> Result<()> {
+        self.catalog(|db| Ok(catalog::due(db, 0, 1).map(drop)?))
+            .await
+    }
+
+    /// Writes everything that is still waiting and closes all files.
+    pub fn close(&self) {
+        drop(lock(&self.changes).take());
+        if let Some(writer) = lock(&self.writer).take() {
+            let _ = writer.join();
+        }
+        lock(&self.open).clear();
+    }
+}
