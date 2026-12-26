@@ -80,11 +80,18 @@ impl Hosted for Pool {
         Ok(Answer::empty(204))
     }
 
-    async fn finish(host: Rc<Host<Self>>, id: UnitId, notes: Vec<Note>, commands: Vec<Command>) {
+    async fn finish(
+        host: Rc<Host<Self>>,
+        id: UnitId,
+        notes: Vec<Note>,
+        commands: Vec<Command>,
+        _: u32,
+    ) {
         let observer = Workers::new(&host.env);
         for note in notes {
             pool_note(&observer, &id, &note);
         }
+        drop(observer);
         let Ok(config) = host.config().cloned() else {
             return;
         };

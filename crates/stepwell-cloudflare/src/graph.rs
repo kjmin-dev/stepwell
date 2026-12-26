@@ -30,6 +30,10 @@ use crate::unit::{Host, Hosted};
 
 /// How often a waiting request looks for events.
 const POLL: Duration = Duration::from_millis(250);
+/// Pushes in a row that one request makes. Each push through a service binding is an invocation
+/// of a Worker, and one request can cause 32 of them. The next push begins in an alarm, which
+/// counts anew.
+const PUSHES: u32 = 25;
 /// Time limit of a request to a sink.
 const PUSH: Duration = Duration::from_secs(30);
 
@@ -118,7 +122,13 @@ impl Hosted for Graph {
         Ok(Answer::empty(204))
     }
 
-    async fn finish(host: Rc<Host<Self>>, id: UnitId, notes: Vec<Note>, commands: Vec<Command>) {
+    async fn finish(
+        host: Rc<Host<Self>>,
+        id: UnitId,
+        notes: Vec<Note>,
+        commands: Vec<Command>,
+        pushes: u32,
+    ) {
         let observer = Workers::new(&host.env);
         let mut deleted = None;
         for note in notes {
@@ -127,6 +137,7 @@ impl Hosted for Graph {
             }
             graph_note(&observer, &id, &note);
         }
+        drop(observer);
         let Ok(config) = host.config().cloned() else {
             return;
         };
@@ -150,7 +161,13 @@ impl Hosted for Graph {
                     sink,
                     events,
                 } => {
-                    host.spawn(push(host.clone(), graph, sink, events));
+                    if pushes < PUSHES {
+                        host.spawn(push(host.clone(), graph, sink, events, pushes + 1));
+                    } else {
+                        let push = push(host.clone(), graph, sink, events, 1);
+                        // If this fails, the core sends the events again later.
+                        let _ = host.run_in_alarm(push).await;
+                    }
                 }
             }
         }
@@ -228,7 +245,14 @@ async fn dispatch(host: &Host<Graph>, dispatches: Vec<Dispatch>) {
     }
 }
 
-async fn push(host: Rc<Host<Graph>>, graph: GraphRef, sink: Name, events: Vec<EventRow>) {
+/// Sends events to a sink. `pushes` is the number of pushes in this request, including this one.
+async fn push(
+    host: Rc<Host<Graph>>,
+    graph: GraphRef,
+    sink: Name,
+    events: Vec<EventRow>,
+    pushes: u32,
+) {
     let (Some(first), Some(last)) = (events.first(), events.last()) else {
         return;
     };
@@ -248,7 +272,7 @@ async fn push(host: Rc<Host<Graph>>, graph: GraphRef, sink: Name, events: Vec<Ev
         }
     };
     // If this fails, the core sends the events again later.
-    let _ = host.handle(&id, event).await;
+    let _ = host.handle_after(&id, event, pushes).await;
 }
 
 async fn send(

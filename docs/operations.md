@@ -33,10 +33,10 @@ The engine needs at least one signing key for [run tokens](core.md#run-tokens). 
 To replace a key:
 
 1. Add the new key, then deploy or reload every instance.
-2. Set `current` to the new key, then deploy or reload again. Two steps are needed because instances update at different times.
+2. Set `current` to the new key, then deploy or reload again. Two steps are needed because instances update at different times. On Cloudflare, wait [five minutes](cloudflare.md#when-a-deployment-takes-effect) between them.
 3. Remove the old key after the longest `max_attempt_ms` of all pools plus one hour. Attempts signed with it can no longer report afterwards, not even a late result.
 
-If a key is exposed, remove it immediately. Running attempts then lose their lease and are retried.
+If a key is exposed, remove it immediately. Running attempts then lose their lease and are retried. On Cloudflare, use the [`immediate`](cloudflare.md#when-a-deployment-takes-effect) mode for this deployment. Otherwise, active graphs still sign attempts with the old key for up to five minutes, and nobody can start those.
 
 ## Security
 
@@ -63,7 +63,7 @@ Payloads, results, and tokens are not logged at any level. The engine reads `req
 
 ## Metrics
 
-The standalone server exposes these metrics in Prometheus format. On Cloudflare, if the `METRICS` binding exists, the host writes the metrics about graphs, tasks, attempts, pushes, and the sweep to a [Workers Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/) dataset. The name of the metric is the index, the values of the labels are the blobs in the order below, and the value is the first double. The state of a pool is available through the [pool API](protocol.md#pool-api).
+The standalone server exposes these metrics in Prometheus format. On Cloudflare, if the `METRICS` binding exists, the host writes the metrics about graphs, tasks, attempts, pushes, and the sweep to a [Workers Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/) dataset. The name of the metric is the index, the values of the labels are the blobs in the order below, and the value is the first double. Counters with the same labels are added up before they are written, so queries take the sum of the first double and not the number of data points. If more than 150 attempts of a graph are lost at once, some of their durations are left out, because an invocation can write [250 data points](https://developers.cloudflare.com/analytics/analytics-engine/limits/). The state of a pool is available through the [pool API](protocol.md#pool-api).
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
@@ -96,7 +96,7 @@ Graph and task names are never used as labels. Gauges are read from storage at m
 | `stepwell_pool_state` is 1 or 2 for 15 minutes | The external service is down | Check the service; the pool recovers on its own |
 | `stepwell_pool_waiting` is above 0 and `stepwell_pool_used` is 0 for 5 minutes while state is 0 | Pool capacity is 0, or units cannot reach each other | Check the pool configuration and logs |
 | Outcome `unused` grows faster than 1 per minute | No executor on the route, or too few | Start executors or lower the capacity |
-| Outcome `lost` is above 1% of attempts | Executors crash or miss heartbeats | Check the executors |
+| Outcome `lost` is above 1% of attempts | Executors crash or miss heartbeats. A lost attempt is counted when its lease ends, one or three minutes later | Check the executors |
 | `stepwell_event_age_seconds` is above 600 | The application is not accepting events | Check the application and its signature verification |
 | The 99th percentile of `stepwell_timer_delay_seconds` is above 10 s | Storage is too slow, or too few instances are running | See [Sizing](#sizing) |
 | `stepwell_sweep_repairs_total` grows | Alarms are being lost | Report a bug |
@@ -141,7 +141,7 @@ A finished task takes three transactions in its graph and one in its pool. The l
 
 Releases must not be skipped when the old and new versions run at the same time. With downtime, the server can be stopped, migrated across several releases, and started again.
 
-To roll back, deploy the previous release. The migration stays in place. Rolling back by more than one release requires a backup.
+To roll back, deploy the previous release. On Cloudflare, use the [`immediate`](cloudflare.md#when-a-deployment-takes-effect) mode if the new release is broken. The migration stays in place. Rolling back by more than one release requires a backup.
 
 ## Backups
 

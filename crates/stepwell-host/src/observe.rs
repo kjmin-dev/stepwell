@@ -1,6 +1,8 @@
 //! Logs and metrics about graphs and pools, the same on every host. `docs/operations.md`
 //! describes them.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use stepwell_core::graph::Note;
 use stepwell_core::model::PoolState;
@@ -56,6 +58,25 @@ pub trait Observer {
     fn count(&self, metric: &'static str, labels: &[Label<'_>]);
     /// Records a duration in seconds.
     fn observe(&self, metric: &'static str, labels: &[Label<'_>], seconds: f64);
+}
+
+/// Counters that are added up before they are written, for hosts that can write only a few data
+/// points at once. Canceling a graph finishes up to 20,000 tasks.
+#[derive(Debug, Default)]
+pub struct Counters(BTreeMap<(&'static str, Vec<String>), u32>);
+
+impl Counters {
+    /// Increases a counter by one.
+    pub fn add(&mut self, metric: &'static str, labels: &[Label<'_>]) {
+        let values = labels.iter().map(|(_, value)| (*value).to_owned());
+        *self.0.entry((metric, values.collect())).or_default() += 1;
+    }
+
+    /// Takes the sums, each with the name of the metric and the values of its labels.
+    pub fn take(&mut self) -> impl Iterator<Item = (&'static str, Vec<String>, u32)> + use<> {
+        let sums = std::mem::take(&mut self.0).into_iter();
+        sums.map(|((metric, labels), sum)| (metric, labels, sum))
+    }
 }
 
 fn record<'a>(id: &'a UnitId, message: &'static str) -> Record<'a> {
@@ -167,5 +188,55 @@ pub fn pool_note(observer: &impl Observer, id: &UnitId, note: &pool::Note) {
                 ..about("a slot was never returned")
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use stepwell_core::Name;
+    use stepwell_core::model::{Outcome, TaskState};
+
+    use super::*;
+
+    impl Observer for RefCell<Counters> {
+        fn log(&self, _: &Record<'_>) {}
+
+        fn count(&self, metric: &'static str, labels: &[Label<'_>]) {
+            self.borrow_mut().add(metric, labels);
+        }
+
+        fn observe(&self, _: &'static str, _: &[Label<'_>], _: f64) {}
+    }
+
+    #[test]
+    fn equal_notes_are_counted_together() {
+        let name = |text: &str| Name::new(text).unwrap();
+        let id = UnitId::graph(name("press"), name("book"));
+        let counters = RefCell::new(Counters::default());
+        for number in 0..20_000 {
+            let pool = name(if number % 4 == 0 { "cpu" } else { "render" });
+            let state = TaskState::Canceled;
+            graph_note(&counters, &id, &Note::Finished { pool, state });
+        }
+        let ended = Note::Ended {
+            pool: name("cpu"),
+            outcome: Outcome::Unused,
+            run_ms: None,
+        };
+        graph_note(&counters, &id, &ended);
+        let sums: Vec<_> = counters.borrow_mut().take().collect();
+        let of = |labels: [&str; 3]| labels.map(ToOwned::to_owned).to_vec();
+        let finished = "stepwell_tasks_finished_total";
+        assert_eq!(
+            sums,
+            [
+                ("stepwell_attempts_total", of(["press", "cpu", "unused"]), 1),
+                (finished, of(["press", "cpu", "canceled"]), 5_000),
+                (finished, of(["press", "render", "canceled"]), 15_000),
+            ]
+        );
+        assert_eq!(counters.borrow_mut().take().count(), 0);
     }
 }
