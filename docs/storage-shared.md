@@ -41,7 +41,7 @@ A transaction over a network is slow if every statement waits for the answer to 
 | One for each further load | The changes so far and the queries |
 | Last | The last changes, rows of `dispatch`, the new `wake_at`, the queries for the last messages, and `COMMIT` |
 
-A start, a heartbeat, a grant, and a report take two round trips. A completed task also takes two, or three if it is the last one of its graph or has dependents that wait for nothing else. The row lock is held from the first one to the last one.
+A start, a heartbeat, a grant, and a report take two round trips. A completed task also takes two, or three if it is the last one of its graph or has dependents that wait for nothing else. The row lock is held from the first one to the last one. A claim takes one round trip on PostgreSQL and two on MySQL.
 
 If a statement fails, the ones after it have no effect, even if they were sent with it. This is also true for `COMMIT`. PostgreSQL refuses every further statement of a failed transaction and answers `COMMIT` with a rollback, and MySQL stops at the first error in a text. If the changes need several texts, the server sends the next one only after the previous one has succeeded. The server always reports the first error, and then rolls back or closes the connection. If the connection is lost during the last round trip, it is unknown whether the transaction was committed, as described in [storage.md](storage.md#how-a-transition-is-stored).
 
@@ -83,7 +83,7 @@ Because the main tables already track every graph and pool, shared-database depl
 An executor may wait on one server instance while a different instance grants an attempt, so granted attempts are routed through the `dispatch` table:
 
 1. When a transaction assigns a slot to a task, it inserts a `dispatch` row in the same transaction. The row holds everything that the attempt message needs, so a claim reads no other table. When the core repeats the dispatch of an attempt, the existing row stays as it is, so an attempt that was claimed a moment ago is not offered to another executor.
-2. When an executor claims work on a route, the serving instance selects eligible rows with `FOR UPDATE SKIP LOCKED`, ordered by priority class and then by age, and advances `available_at` by 30 seconds on the first claim, doubling that interval on each subsequent claim.
+2. When an executor claims work on a route, the serving instance selects eligible rows with `FOR UPDATE SKIP LOCKED`, ordered by priority class and then by age, and advances `available_at` by 30 seconds on the first claim, doubling that interval on each subsequent claim. PostgreSQL does both with one `UPDATE … RETURNING`, and the commit does not wait for the disk (`synchronous_commit = off`). If the database fails right after a claim, the row can be claimed again at once, which is harmless, because only one executor can start the attempt.
 3. The transaction that admits an executor, ends an unstarted attempt, or supersedes it also deletes the `dispatch` row.
 4. If no executor starts the attempt before `available_at` arrives, the row can be claimed again.
 
@@ -123,7 +123,7 @@ Once the [core](core.md#settle) decides that a deleted graph is no longer needed
 | Index for ready tasks | Partial index covering only ready tasks | Composite index placing `state` ahead of scheduling columns, since MySQL lacks partial indexes |
 | Insert or update | `ON CONFLICT … DO UPDATE` | `ON DUPLICATE KEY UPDATE` |
 | Insert unless the row exists | `ON CONFLICT … DO NOTHING` | `ON DUPLICATE KEY UPDATE` that changes nothing |
-| Returning changed rows | Omits `RETURNING` so both backends follow the same query flow | Clause not supported |
+| Returning changed rows | `RETURNING` only for claims, where it saves a round trip | Clause not supported |
 | Writing many rows | Arrays with `unnest` | Lists of rows in statements of about 1 MiB, up to 5 MiB in one text; `max_allowed_packet` has to be at least 16 MiB |
 | Reading large values up to a limit | A running sum of the lengths, which are known without reading the values | A recursive query that stops at the limit, because MySQL reads a value to find its length |
 | Free space for updates | `fillfactor = 80` on frequently updated tables | Not needed |
