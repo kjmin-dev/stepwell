@@ -31,9 +31,9 @@ use crate::unit::{Host, Hosted};
 /// How often a waiting request looks for events.
 const POLL: Duration = Duration::from_millis(250);
 /// Pushes in a row that one request makes. Each push through a service binding is an invocation
-/// of a Worker, and one request can cause 32 of them. The next push begins in an alarm, which
-/// counts anew.
-const PUSHES: u32 = 25;
+/// of a Worker, and one request can cause 32 of them. The application may call the engine while it
+/// handles a push, which is one more. The next push begins in an alarm, which counts anew.
+const PUSHES: u32 = 12;
 /// Time limit of a request to a sink.
 const PUSH: Duration = Duration::from_secs(30);
 

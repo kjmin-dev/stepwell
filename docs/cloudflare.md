@@ -94,7 +94,7 @@ Both accept `secret_name`, the name of a secret with one or two signing keys in 
 
 The binding of a sink is a [circular dependency](#first-deployment) if the application also has a binding to the engine, which matters only for the first deployment.
 
-One request can cause [32 invocations](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/#limits) of Workers, and each push through a service binding is one. If a graph has a long backlog of events, its object therefore makes 25 pushes in a row and continues in an alarm, which counts anew.
+One request can cause [32 invocations](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/#limits) of Workers, and each push through a service binding is one. If the application calls the engine while it handles a push, for example to amend the graph, this is one more. If a graph has a long backlog of events, its object therefore makes 12 pushes in a row and continues in an alarm, which counts anew. An application that calls the engine more than once for each push does so after its answer, for example in a queue.
 
 Cloudflare does not say whether pushes also count toward the request that caused them. If they do, a push that follows a report takes one of the 32 invocations of the [consumer](#calls-of-a-consumer) that has sent this report. The local runtime does not enforce the limit, so this is open until the [test in a Cloudflare account](../ROADMAP.md#before-10). A `max_batch_size` of 1 is safe in both cases for all but the longest attempts, because one attempt sends few requests. If calls of an executor fail with a larger batch, reduce it.
 
@@ -133,7 +133,7 @@ An object has one alarm. An alarm that is too early does no harm, and leaving it
 
 ### Catalog
 
-A cron trigger runs once per minute and calls all 16 catalog objects. Each one wakes at most 500 units whose `check_at` has passed, 20 at a time, and stores the new times. If more are due, it continues in the next minute. [storage-sqlite.md](storage-sqlite.md#catalog-database) describes the entries.
+A cron trigger runs once per minute and calls all 16 catalog objects. Each one wakes at most 500 units whose `check_at` has passed, 20 at a time, and stores the new times. If more are due, it continues in the next minute. If a graph is submitted or amended while a sweep waits for its answer, the answer can be outdated, so the graph is checked again after five minutes. [storage-sqlite.md](storage-sqlite.md#catalog-database) describes the entries.
 
 The sweep is independent of alarms on purpose. It repairs a graph whose alarm was lost, whatever the reason. An object that still has the time of an alarm in its storage does not rely on it if the alarm is more than two and a half minutes late, and sets a new one. The runtime can delay an alarm by a minute, and its [retries](https://developers.cloudflare.com/durable-objects/api/alarms/) end after about two minutes.
 
