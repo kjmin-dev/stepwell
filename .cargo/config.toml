@@ -1,0 +1,4 @@
+[env]
+# SQLite counts its memory under one lock for all connections. Nobody reads the result, and threads
+# that use different databases wait for each other because of it.
+LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0"

@@ -17,6 +17,27 @@ use crate::{Error, mysql, postgres};
 const WAIT: Duration = Duration::from_secs(5);
 /// Longest time to open a connection.
 const CONNECT: Duration = Duration::from_secs(10);
+/// Longest time to wait for the answer to a statement. The database gives up earlier (`SET
+/// statement_timeout` and `innodb_lock_wait_timeout`), so nobody is there any more.
+pub(crate) const ANSWER: Duration = Duration::from_secs(40);
+/// Longest time to roll back. If it takes longer, the connection is closed instead.
+const ROLLBACK: Duration = Duration::from_secs(5);
+/// Time without traffic after which the system checks whether the other side still exists.
+pub(crate) const KEEPALIVE: Duration = Duration::from_secs(30);
+
+/// Waits for an answer of the database, but not forever: its host can disappear without closing
+/// the connection. The limit applies to each statement, so a long list of them can take longer.
+pub(crate) async fn answer<T, E>(
+    running: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T>
+where
+    Error: From<E>,
+{
+    match tokio::time::timeout(ANSWER, running).await {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(Error::Unavailable("it did not answer in time".into())),
+    }
+}
 
 /// How to connect to a database.
 #[derive(Clone, Debug)]
@@ -75,7 +96,7 @@ pub(crate) enum Connection {
 
 impl Connection {
     /// Sends statements together and returns the rows of each. If one fails, the following ones
-    /// have no effect, and the caller has to roll back or drop the connection.
+    /// have no effect, even a commit, and the caller has to roll back or drop the connection.
     pub async fn run(&mut self, statements: &[Statement<'_>]) -> Result<Vec<Vec<Row>>> {
         match self {
             Self::Postgres(connection) => connection.run(statements).await,
@@ -85,6 +106,11 @@ impl Connection {
 
     /// Runs a statement in the dialect of the database.
     pub async fn raw(&mut self, sql: &str) -> Result<Vec<Row>> {
+        answer(self.raw_slow(sql)).await
+    }
+
+    /// The same without a time limit, for changes of the schema.
+    pub async fn raw_slow(&mut self, sql: &str) -> Result<Vec<Row>> {
         match self {
             Self::Postgres(connection) => connection.raw(sql).await,
             Self::Mysql(connection) => connection.raw(sql).await,
@@ -115,6 +141,8 @@ pub(crate) struct Connections {
     permits: Semaphore,
     /// The most recently used connections are at the end.
     idle: Mutex<VecDeque<Connection>>,
+    /// Increases when connections are found broken. Older ones are not used again.
+    epoch: AtomicU64,
     /// Connections that were opened, for tests.
     opened: AtomicU64,
 }
@@ -123,10 +151,21 @@ pub(crate) struct Connections {
 pub(crate) struct Lease<'a> {
     connection: Connection,
     connections: &'a Connections,
+    epoch: u64,
     _permit: SemaphorePermit<'a>,
 }
 
 impl Lease<'_> {
+    /// Like [`Connection::run`]. If the database is not available, the idle connections are
+    /// probably broken too, so they are closed.
+    pub async fn run(&mut self, statements: &[Statement<'_>]) -> Result<Vec<Vec<Row>>> {
+        let result = self.connection.run(statements).await;
+        if matches!(result, Err(Error::Unavailable(_))) {
+            self.connections.clear();
+        }
+        result
+    }
+
     /// Gives a connection back that has no open transaction.
     pub fn release(self) {
         let mut idle = self
@@ -134,12 +173,15 @@ impl Lease<'_> {
             .idle
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        idle.push_back(self.connection);
+        if self.epoch == self.connections.epoch.load(Ordering::Relaxed) {
+            idle.push_back(self.connection);
+        }
     }
 
     /// Rolls the transaction back and gives the connection back if that has worked.
     pub async fn roll_back(mut self) {
-        if self.connection.raw("ROLLBACK").await.is_ok() {
+        let rollback = tokio::time::timeout(ROLLBACK, self.connection.raw("ROLLBACK"));
+        if matches!(rollback.await, Ok(Ok(_))) {
             self.release();
         }
     }
@@ -169,6 +211,7 @@ impl Connections {
             connector,
             permits: Semaphore::new(options.connections.max(1) as usize),
             idle: Mutex::default(),
+            epoch: AtomicU64::new(0),
             opened: AtomicU64::new(0),
         })
     }
@@ -180,6 +223,7 @@ impl Connections {
             .map_err(|_| Error::Unavailable("all connections are in use".into()))?
             .map_err(|error| Error::Unavailable(error.to_string()))?;
         loop {
+            let epoch = self.epoch.load(Ordering::Relaxed);
             let idle = self
                 .idle
                 .lock()
@@ -193,6 +237,7 @@ impl Connections {
             return Ok(Lease {
                 connection,
                 connections: self,
+                epoch,
                 _permit: permit,
             });
         }
@@ -213,11 +258,72 @@ impl Connections {
             .map_err(|_| Error::Unavailable("it did not accept a connection in time".into()))?
     }
 
-    /// Closes idle connections, for example after one of them was found broken.
+    /// Closes idle connections after one of them was found broken. Those that are in use are not
+    /// given back.
     pub fn clear(&self) {
-        self.idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        idle.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    /// Knows just enough of the protocol of PostgreSQL to open a connection, and then stays
+    /// silent. Reports when a statement arrives.
+    async fn fall_silent(mut stream: TcpStream, arrived: mpsc::UnboundedSender<()>) {
+        let mut buffer = [0; 4_096];
+        for answer in [&b"R\0\0\0\x08\0\0\0\0"[..], b"C\0\0\0\x08SET\0"] {
+            assert_ne!(stream.read(&mut buffer).await.unwrap(), 0);
+            stream.write_all(answer).await.unwrap();
+            stream.write_all(b"Z\0\0\0\x05I").await.unwrap();
+        }
+        assert_ne!(stream.read(&mut buffer).await.unwrap(), 0);
+        arrived.send(()).unwrap();
+        std::future::pending::<()>().await;
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn a_silent_database_does_not_hold_connections_forever() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (arrived, mut statements) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(fall_silent(stream, arrived.clone()));
+            }
+        });
+        let connections = Connections::new(&Options {
+            url: format!("postgres://u@127.0.0.1:{port}/d"),
+            connections: 3,
+            tls: false,
+            ca_file: None,
+        })
+        .unwrap();
+        let mut used = connections.get().await.unwrap();
+        let other = connections.get().await.unwrap();
+        connections.get().await.unwrap().release();
+        let hangs = async { used.run(&[Statement::Clock]).await.unwrap_err() };
+        let silence = async {
+            statements.recv().await.unwrap();
+            // From here on, nothing happens until the time is over.
+            tokio::time::pause();
+        };
+        let (error, ()) = tokio::join!(hangs, silence);
+        assert!(matches!(error, Error::Unavailable(_)), "{error}");
+        let started = tokio::time::Instant::now();
+        used.roll_back().await;
+        assert!(started.elapsed() <= ROLLBACK * 2);
+        // Neither an idle connection nor one that was in use at that time is used again.
+        other.release();
+        assert!(connections.idle.lock().unwrap().is_empty());
     }
 }

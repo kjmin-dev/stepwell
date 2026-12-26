@@ -18,14 +18,13 @@ use stepwell_protocol::GraphEntry;
 use stepwell_sqlite::catalog::{self, Entry};
 use stepwell_sqlite::schema::{self, Kind};
 use stepwell_sqlite::{
-    Stored, granted, identity, interrupted_push, read_pool, transact, transact_absent, view,
+    Stored, granted, identity, incarnation, interrupted_push, read_pool, transact, transact_absent,
+    view,
 };
 use tokio::sync::{Semaphore, oneshot};
 
 use super::{Machine, Result, StorageError, context, now};
 
-/// Databases that stay open at the same time.
-const MAX_OPEN: usize = 512;
 /// Time after which an unused database is closed.
 const IDLE: Millis = 60_000;
 /// Transactions that run at the same time. Most of their time is spent on waiting for the disk.
@@ -62,6 +61,8 @@ struct Change {
 /// What a unit has to do after a restart.
 #[derive(Default)]
 pub struct Woken {
+    /// The incarnation of a graph.
+    pub incarnation: Option<Millis>,
     /// Attempts that nobody has started.
     pub offers: Vec<Dispatch>,
     /// The time of the timer.
@@ -70,9 +71,19 @@ pub struct Woken {
     pub push: Option<Millis>,
 }
 
+impl Woken {
+    /// Whether the database will probably be needed soon.
+    fn is_busy(&self) -> bool {
+        let is_due_soon = self.wake_at.is_some_and(|at| at < now() + IDLE);
+        is_due_soon || self.push.is_some() || !self.offers.is_empty()
+    }
+}
+
 /// The data directory.
 pub struct Files {
     directory: PathBuf,
+    /// Databases that stay open at the same time.
+    most_open: usize,
     open: Mutex<HashMap<UnitId, Arc<Open>>>,
     permits: Semaphore,
     catalog: Mutex<Connection>,
@@ -147,7 +158,7 @@ impl Files {
     /// # Errors
     ///
     /// Fails if another server uses the directory, or if it cannot be read and written.
-    pub fn open(directory: &Path) -> Result<Arc<Self>> {
+    pub fn open(directory: &Path, most_open: usize) -> Result<Arc<Self>> {
         let failed = |what: &str, error: std::io::Error| {
             StorageError::Failed(format!("cannot {what} {}: {error}", directory.display()))
         };
@@ -172,6 +183,7 @@ impl Files {
             .map_err(|error| failed("start a thread for", error))?;
         Ok(Arc::new(Self {
             directory: directory.to_owned(),
+            most_open,
             open: Mutex::default(),
             permits: Semaphore::new(PARALLEL),
             catalog: Mutex::new(catalog),
@@ -200,16 +212,14 @@ impl Files {
 
     fn slot(&self, id: &UnitId) -> Arc<Open> {
         let mut open = lock(&self.open);
-        if open.len() >= MAX_OPEN && !open.contains_key(id) {
-            let oldest = open
-                .iter()
+        let oldest = if open.len() >= self.most_open && !open.contains_key(id) {
+            open.iter()
                 .filter(|(_, slot)| Arc::strong_count(slot) == 1)
                 .min_by_key(|(_, slot)| slot.used_at.load(Ordering::Relaxed))
-                .map(|(id, _)| id.clone());
-            if let Some(oldest) = oldest {
-                open.remove(&oldest);
-            }
-        }
+                .map(|(id, slot)| (id.clone(), slot.clone()))
+        } else {
+            None
+        };
         let slot = open.entry(id.clone()).or_insert_with(|| {
             Arc::new(Open {
                 database: Mutex::new(None),
@@ -217,7 +227,32 @@ impl Files {
             })
         });
         slot.used_at.store(now(), Ordering::Relaxed);
-        slot.clone()
+        let slot = slot.clone();
+        drop(open);
+        if let Some((id, slot)) = oldest {
+            self.close_unused(&id, &slot);
+        }
+        slot
+    }
+
+    /// Closes a database that nobody uses. This writes its log back, so other databases must not
+    /// wait for it. If somebody needs this one in the meantime, it is opened again afterwards.
+    fn close_unused(&self, id: &UnitId, slot: &Arc<Open>) {
+        *lock(&slot.database) = None;
+        let mut open = lock(&self.open);
+        // One is held by the map, and one by the caller.
+        if Arc::strong_count(slot) == 2 {
+            open.remove(id);
+        }
+    }
+
+    /// Closes the database of a unit unless somebody uses it.
+    fn close_now(&self, id: &UnitId) {
+        let slot = lock(&self.open).get(id).cloned();
+        // One is held by the map, and one by this function.
+        if let Some(slot) = slot.filter(|slot| Arc::strong_count(slot) == 2) {
+            self.close_unused(id, &slot);
+        }
     }
 
     /// Runs a function with the database of a unit. Without `create`, a unit without a file gives
@@ -347,12 +382,14 @@ impl Files {
     /// What a unit has to do after a restart, or nothing if it has no rows.
     pub async fn wake(self: &Arc<Self>, id: UnitId) -> Result<Option<Woken>> {
         self.blocking(move |files| {
+            let was_open = lock(&files.open).contains_key(&id);
             let woken = files.with(&id, false, |database| {
                 if identity(database, id.kind)?.is_none() {
                     return Ok(None);
                 }
                 Ok(Some(match id.kind {
                     UnitKind::Graph => Woken {
+                        incarnation: incarnation(database)?,
                         offers: granted(database)?,
                         wake_at: Graph::wake_at(database)?,
                         push: interrupted_push(database)?,
@@ -363,7 +400,11 @@ impl Files {
                     },
                 }))
             })?;
-            Ok(woken.flatten())
+            let woken = woken.flatten();
+            if !was_open && !woken.as_ref().is_some_and(Woken::is_busy) {
+                files.close_now(&id);
+            }
+            Ok(woken)
         })
         .await
     }
@@ -401,9 +442,17 @@ impl Files {
     /// Closes databases that nobody has used for a while.
     pub fn close_idle(&self) {
         let limit = now() - IDLE;
-        lock(&self.open).retain(|_, slot| {
-            Arc::strong_count(slot) > 1 || slot.used_at.load(Ordering::Relaxed) > limit
-        });
+        let is_idle = |slot: &Arc<Open>| {
+            Arc::strong_count(slot) == 1 && slot.used_at.load(Ordering::Relaxed) <= limit
+        };
+        let idle: Vec<_> = lock(&self.open)
+            .iter()
+            .filter(|(_, slot)| is_idle(slot))
+            .map(|(id, slot)| (id.clone(), slot.clone()))
+            .collect();
+        for (id, slot) in idle {
+            self.close_unused(&id, &slot);
+        }
     }
 
     async fn change(
@@ -474,10 +523,17 @@ impl Files {
             .await
     }
 
-    /// Stores when a unit has to be checked next.
-    pub async fn set_check(&self, id: UnitId, check_at: Millis) -> Result<()> {
-        self.change(false, move |db| Ok(catalog::set_check(db, &id, check_at)?))
-            .await
+    /// Stores when a unit that exists has to be checked next.
+    pub async fn set_check(
+        &self,
+        id: UnitId,
+        incarnation: Option<Millis>,
+        check_at: Millis,
+    ) -> Result<()> {
+        self.change(false, move |db| {
+            Ok(catalog::set_check(db, &id, incarnation, check_at)?)
+        })
+        .await
     }
 
     async fn catalog<T: Send + 'static>(
@@ -497,18 +553,17 @@ impl Files {
         .await
     }
 
-    /// All units.
+    /// All units, in the order of their next check.
     pub async fn all(self: &Arc<Self>) -> Result<Vec<UnitId>> {
         self.catalog(|db| Ok(catalog::all(db)?)).await
     }
 
     /// All pools.
     pub async fn all_pools(self: &Arc<Self>) -> Result<Vec<UnitId>> {
-        let units = self.all().await?;
-        Ok(units
-            .into_iter()
-            .filter(|unit| unit.kind == UnitKind::Pool)
-            .collect())
+        let mut units = self.all().await?;
+        units.retain(|unit| unit.kind == UnitKind::Pool);
+        units.sort_unstable();
+        Ok(units)
     }
 
     /// Graphs of a namespace after the given ID.
@@ -518,6 +573,8 @@ impl Files {
         after: String,
         limit: u32,
     ) -> Result<Vec<GraphEntry>> {
+        // Graphs whose submission was confirmed may still be on their way to the catalog.
+        self.change(true, |_| Ok(())).await?;
         self.catalog(move |db| {
             let entries = catalog::graphs(db, &namespace, &after, limit)?.into_iter();
             Ok(entries

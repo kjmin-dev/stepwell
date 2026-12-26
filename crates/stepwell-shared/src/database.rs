@@ -307,16 +307,12 @@ impl Shared {
             no: self.number(id),
             now: 0,
         };
-        match self.run(&mut open, id, events, context).await {
+        match self.run(&mut open, id, events, context, !rollback).await {
             Ok(committed) => {
                 if rollback {
                     open.connection.roll_back().await;
                     self.set_number(id, None);
                     return Ok(committed);
-                }
-                let statements = Vec::from([Statement::Commit]);
-                if let Err(error) = open.connection.run(&statements).await {
-                    return Err(self.failed(open.connection, error).await);
                 }
                 open.connection.release();
                 self.set_number(id, open.no);
@@ -340,14 +336,15 @@ impl Shared {
         for _ in 0..3 {
             if open.no.is_none() {
                 begin.push(Self::find(id));
-                let answers = open.connection.run(&begin).await?;
-                begin.clear();
-                open.no = answers.last().and_then(|rows| first_int(rows));
-            }
-            let Some(no) = open.no else {
+                // Without a row there is nothing to lock, and this is the time of the transaction.
                 begin.push(Statement::Clock);
                 let answers = open.connection.run(&begin).await?;
-                open.now = self.learn_clock(answers.last().map_or(&[], |rows| rows));
+                let clock = begin.len() - 1;
+                begin.clear();
+                open.now = self.learn_clock(&answers[clock]);
+                open.no = first_int(&answers[clock - 1]);
+            }
+            let Some(no) = open.no else {
                 return Ok(U::Rows::default());
             };
             let Table { name, parent, .. } = U::PARENT;
@@ -374,12 +371,15 @@ impl Shared {
         ))
     }
 
+    /// Runs a transaction. The commit is sent together with the last changes, so an error can mean
+    /// that it is unknown whether they were stored.
     async fn run<U: Database>(
         &self,
         open: &mut Open<'_>,
         id: &UnitId,
         events: &[U::Event],
         context: &(dyn Fn(Millis) -> Context + Sync),
+        commit: bool,
     ) -> Result<Committed<U>> {
         // The first rows usually do not depend on the time, so they are read together with it.
         let mut unit = U::new(id.clone(), events.to_vec(), context(self.now()));
@@ -416,29 +416,27 @@ impl Shared {
                     notes,
                 } => {
                     let mut statements = self.write::<U>(open, &changes).await?;
-                    let Some(no) = open.no else {
-                        open.connection.run(&statements).await?;
-                        return Ok(Committed {
-                            commands,
-                            replies,
-                            notes,
-                            wake_at: None,
-                        });
-                    };
-                    let mut writes = Writes::default();
-                    for command in &commands {
-                        U::write_command(command, open.now, &mut writes);
+                    let mut timer = None;
+                    if let Some(no) = open.no {
+                        let mut writes = Writes::default();
+                        for command in &commands {
+                            U::write_command(command, open.now, &mut writes);
+                        }
+                        statements.extend(writes.into_statements(no));
+                        let Table { name, parent, .. } = U::PARENT;
+                        statements.push(Statement::sql(U::WAKE, vec![no.into()]));
+                        statements.push(Statement::sql(U::WAKE_SELF, vec![no.into()]));
+                        timer = Some(statements.len());
+                        statements.push(Statement::sql(
+                            format!("SELECT wake_at FROM {name} WHERE {parent} = $1"),
+                            vec![no.into()],
+                        ));
                     }
-                    statements.extend(writes.into_statements(no));
-                    let Table { name, parent, .. } = U::PARENT;
-                    statements.push(Statement::sql(U::WAKE, vec![no.into()]));
-                    statements.push(Statement::sql(U::WAKE_SELF, vec![no.into()]));
-                    statements.push(Statement::sql(
-                        format!("SELECT wake_at FROM {name} WHERE {parent} = $1"),
-                        vec![no.into()],
-                    ));
+                    if commit {
+                        statements.push(Statement::Commit);
+                    }
                     let answers = open.connection.run(&statements).await?;
-                    let wake_at = answers.last().and_then(|rows| first_int(rows));
+                    let wake_at = timer.and_then(|at| first_int(&answers[at]));
                     return Ok(Committed {
                         commands,
                         replies,

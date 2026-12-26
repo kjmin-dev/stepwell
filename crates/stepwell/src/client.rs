@@ -30,12 +30,44 @@ pub(crate) fn encode(text: &str) -> impl fmt::Display + '_ {
 /// Time limit of a request, not counting the time that the engine is asked to wait.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_DELAY: Duration = Duration::from_millis(500);
+/// The engine never asks for a longer pause. A proxy might, for example during maintenance.
 const LONGEST_DELAY: Duration = Duration::from_secs(30);
+/// Longest pause after an empty answer that came too early. Work may arrive in the meantime.
+const LONGEST_IDLE_DELAY: Duration = Duration::from_secs(5);
 
 /// Up to 64 random bits.
 pub(crate) fn random() -> u64 {
     // Only delays and names of executors depend on it. The engine checks the latter.
     getrandom::u64().unwrap_or_default()
+}
+
+/// A random time below this one.
+pub(crate) fn random_part(time: Duration) -> Duration {
+    let millis = u64::try_from(time.as_millis()).unwrap_or(1).max(1);
+    Duration::from_millis(random() % millis)
+}
+
+/// Pauses between requests that ask the engine to wait. If too many requests wait already, the
+/// engine answers at once, and the next request would follow immediately.
+#[derive(Debug)]
+pub(crate) struct IdlePause(Duration);
+
+impl IdlePause {
+    pub fn new() -> Self {
+        Self(FIRST_DELAY)
+    }
+
+    /// The pause after an empty answer that took `waited` although the engine could wait for
+    /// `asked`.
+    pub fn after(&mut self, waited: Duration, asked: Duration) -> Duration {
+        if waited >= asked / 2 {
+            *self = Self::new();
+            return Duration::ZERO;
+        }
+        let half = self.0 / 2;
+        self.0 = (self.0 * 2).min(LONGEST_IDLE_DELAY);
+        half + random_part(half)
+    }
 }
 
 /// Sends requests to the engine and repeats them if that can help.
@@ -139,8 +171,11 @@ fn error_of(response: &Response) -> Error {
     if let Ok(body) = serde_json::from_slice::<ErrorBody>(&response.body) {
         return Error::Api(body.error);
     }
-    // A proxy in front of the engine has answered.
-    let code = ErrorCode::Other(format!("http_{}", response.status));
+    // A proxy in front of the engine has answered. It can have a lower limit for bodies.
+    let code = match response.status {
+        413 => ErrorCode::TooLarge,
+        status => ErrorCode::Other(format!("http_{status}")),
+    };
     let text: String = String::from_utf8_lossy(&response.body)
         .chars()
         .take(200)
@@ -193,7 +228,7 @@ impl<T: Transport> Client<T> {
     }
 
     /// Sends a request once.
-    async fn send_once(&self, request: Request) -> Result<Response, Error> {
+    pub(crate) async fn send_once(&self, request: Request) -> Result<Response, Error> {
         let response = self
             .0
             .transport
@@ -207,7 +242,7 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// Sends a request and repeats it for some time if it fails.
+    /// Sends a request and repeats it for some time if it fails, the last time at the end.
     pub(crate) async fn send(
         &self,
         request: Request,
@@ -226,13 +261,13 @@ impl<T: Transport> Client<T> {
                 }
                 Err(error) => (Error::Transport(error), Duration::ZERO),
             };
-            let millis = u64::try_from(delay.as_millis()).unwrap_or(1).max(1);
-            let pause = wait.max(Duration::from_millis(random() % millis));
-            if !error.is_retryable() || transport.elapsed() + pause >= end {
+            let left = end.saturating_sub(transport.elapsed());
+            if !error.is_retryable() || left.is_zero() {
                 return Err(error);
             }
             tracing::debug!(%error, ?request, "repeating a request");
-            transport.sleep(pause).await;
+            let pause = wait.min(LONGEST_DELAY).max(random_part(delay));
+            transport.sleep(pause.min(left)).await;
             delay = (delay * 2).min(LONGEST_DELAY);
         }
     }
@@ -577,8 +612,10 @@ impl<T: Transport> EventReader<T> {
     ///
     /// `not_found` if the graph does not exist.
     pub async fn next(&mut self) -> Result<Vec<Event>, Error> {
+        let wait = Duration::from_secs(30);
+        let mut idle = IdlePause::new();
         loop {
-            let wait = Duration::from_secs(30);
+            let sent = self.client.0.transport.elapsed();
             let mut list = self.client.events(&self.graph, self.seq, wait).await?;
             if self.incarnation != list.incarnation {
                 // After a restore from a backup, the numbers start again.
@@ -592,6 +629,12 @@ impl<T: Transport> EventReader<T> {
             if let Some(last) = list.events.last() {
                 self.seq = last.seq;
                 return Ok(list.events);
+            }
+            let transport = &self.client.0.transport;
+            let waited = transport.elapsed().saturating_sub(sent);
+            let pause = idle.after(waited, wait);
+            if !pause.is_zero() {
+                transport.sleep(pause).await;
             }
         }
     }

@@ -35,7 +35,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 mysql_async.workspace = true
 stepwell = { workspace = true, features = ["http"] }
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["io-util", "process", "test-util"] }
 tokio-postgres.workspace = true
 
 [lints]

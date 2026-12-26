@@ -1,18 +1,19 @@
 //! The order in which a transaction loads rows and handles events and follow-ups.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use super::types::{Change, Code, Command, Event, Load, Note, Reject, Reply, Rows, Submission};
 use super::work::Work;
 use crate::constants::{
-    PAGE_BYTES, PUSH_EVENTS, PUSH_TIMEOUT, REPORT_DELAY, REPORT_REPEAT, TIMER_ROWS, WAITING_CAP,
+    PAGE_BYTES, PUSH_EVENTS, PUSH_TIMEOUT, REPORT_DELAY, REPORT_REPEAT, WAITING_CAP,
 };
+use crate::hash::{self, Hash};
 use crate::message::{Gone, GraphRef, Report};
 use crate::model::{
-    AttemptState, Bytes, EventRow, GraphRow, GraphState, Millis, Outcome, TaskState,
+    AttemptState, Bytes, EventRow, GraphRow, GraphState, Millis, Outcome, TaskRow, TaskState,
 };
 use crate::transaction::{Context, Step, Unit, UnitId};
-use crate::{Name, event, hash, retry};
+use crate::{Name, event, retry};
 
 /// Tasks that are resolved with one load.
 const RESOLVE_BATCH: usize = 500;
@@ -31,6 +32,10 @@ pub struct Graph {
     finished: Vec<u32>,
     /// Tasks whose last dependency has finished.
     resolve: VecDeque<u32>,
+    /// Tasks whose stored result is still valid, with the hash of their inputs.
+    reusable: Vec<(u32, Hash)>,
+    /// Bytes of the results that were reused.
+    reused_bytes: usize,
     /// Pools that need a report now.
     reports: BTreeSet<Name>,
     /// Events of this transaction.
@@ -44,6 +49,8 @@ enum Stage {
     Events(Vec<Event>),
     Dependents(Vec<u32>),
     Resolve(Vec<u32>),
+    Reuse(Vec<(u32, Hash)>),
+    Settle,
     Finish { reports: Vec<Name> },
 }
 
@@ -68,6 +75,8 @@ impl Unit for Graph {
             stage: Stage::Begin,
             finished: Vec::new(),
             resolve: VecDeque::new(),
+            reusable: Vec::new(),
+            reused_bytes: 0,
             reports: BTreeSet::new(),
             events: Vec::new(),
             closed: false,
@@ -92,6 +101,8 @@ impl Unit for Graph {
             }
             Stage::Dependents(parents) => self.unblock(&parents),
             Stage::Resolve(tasks) => self.resolve_all(&tasks, &rows),
+            Stage::Reuse(tasks) => self.reuse(&tasks, &rows),
+            Stage::Settle => self.settle(&rows),
             Stage::Finish { reports } => self.finish_transaction(&reports, &rows),
         }
         let loads = self.follow_ups();
@@ -134,11 +145,12 @@ impl Graph {
                 }
                 Event::Cancel => loads.push(Load::Unfinished),
                 Event::Recover => loads.push(Load::Everything),
-                Event::Start(caller) | Event::Heartbeat(caller) | Event::Complete(caller, _) => {
+                Event::Start(caller) | Event::Heartbeat(caller, _) | Event::Complete(caller, _) => {
                     let load = Load::Attempt {
                         task: caller.task.clone(),
                         attempt: caller.attempt,
                         body: matches!(event, Event::Start(_)),
+                        checkpoint: matches!(event, Event::Heartbeat(_, Some(_))),
                         dependents: matches!(event, Event::Complete(..)),
                     };
                     if !loads.contains(&load) {
@@ -161,7 +173,7 @@ impl Graph {
                 }
                 Event::Timer => loads.push(Load::Due {
                     now: self.now(),
-                    limit: TIMER_ROWS,
+                    limit: self.context.timer_rows,
                 }),
                 Event::Delete
                 | Event::Ack { .. }
@@ -187,6 +199,18 @@ impl Graph {
                 self.stage = Stage::Dependents(parents.clone());
                 return vec![Load::Dependents(parents)];
             }
+            // These events treat a graph that has settled differently from an active one, so they
+            // wait for the follow-ups of the events before them.
+            let must_settle = matches!(self.waiting.front(), Some(Event::Cancel | Event::Delete));
+            if must_settle {
+                if let Some(loads) = self.next_resolve() {
+                    return loads;
+                }
+                if self.has_no_open_tasks() {
+                    self.stage = Stage::Settle;
+                    return vec![Load::Counts];
+                }
+            }
             if !self.waiting.is_empty() {
                 let loads = self.next_events(Vec::new());
                 if loads.is_empty() {
@@ -204,27 +228,8 @@ impl Graph {
                 }
                 return loads;
             }
-            if !self.resolve.is_empty() {
-                if self.work.written < self.context.follow_up_rows {
-                    let count = self
-                        .resolve
-                        .len()
-                        .min(RESOLVE_BATCH)
-                        .min(self.context.follow_up_rows);
-                    let mut tasks: Vec<u32> = self.resolve.drain(..count).collect();
-                    // The timer and a finished dependency can both name a task.
-                    tasks.sort_unstable();
-                    tasks.dedup();
-                    let results = tasks
-                        .iter()
-                        .copied()
-                        .filter(|no| self.work.task(*no).is_some_and(|t| t.result_hash.is_some()))
-                        .collect();
-                    self.stage = Stage::Resolve(tasks.clone());
-                    return vec![Load::Resolve { tasks, results }];
-                }
-                // The timer continues, because these tasks were stored with `wake_at = now`.
-                self.resolve.clear();
+            if let Some(loads) = self.next_resolve() {
+                return loads;
             }
             if self.closed {
                 return Vec::new();
@@ -239,13 +244,54 @@ impl Graph {
         }
     }
 
+    /// Reads the results that can be reused, or takes the next tasks to resolve, unless the
+    /// transaction has changed enough rows or reused enough bytes.
+    fn next_resolve(&mut self) -> Option<Vec<Load>> {
+        if !self.reusable.is_empty() {
+            let tasks = std::mem::take(&mut self.reusable);
+            let limit = self.context.follow_up_bytes;
+            let load = Load::Results {
+                tasks: tasks.iter().map(|(no, _)| *no).collect(),
+                bytes: limit.saturating_sub(self.reused_bytes),
+            };
+            self.stage = Stage::Reuse(tasks);
+            return Some(vec![load]);
+        }
+        if self.work.written >= self.context.follow_up_rows
+            || self.reused_bytes >= self.context.follow_up_bytes
+        {
+            // The timer continues, because these tasks were stored with `wake_at = now`.
+            self.resolve.clear();
+        }
+        if self.resolve.is_empty() {
+            return None;
+        }
+        let count = self
+            .resolve
+            .len()
+            .min(RESOLVE_BATCH)
+            .min(self.context.follow_up_rows);
+        let mut tasks: Vec<u32> = self.resolve.drain(..count).collect();
+        // The timer and a finished dependency can both name a task.
+        tasks.sort_unstable();
+        tasks.dedup();
+        self.stage = Stage::Resolve(tasks.clone());
+        Some(vec![Load::Resolve(tasks)])
+    }
+
+    /// Whether the graph is active although all of its tasks have finished.
+    fn has_no_open_tasks(&self) -> bool {
+        let graph = self.work.graph();
+        graph.is_some_and(|graph| graph.state == GraphState::Active && graph.open_tasks == 0)
+    }
+
     fn final_loads(&mut self) -> Vec<Load> {
         let mut loads = Vec::new();
         let reports: Vec<Name> = std::mem::take(&mut self.reports).into_iter().collect();
+        if self.has_no_open_tasks() {
+            loads.push(Load::Counts);
+        }
         if let Some(graph) = self.work.graph() {
-            if graph.state == GraphState::Active && graph.open_tasks == 0 {
-                loads.push(Load::Counts);
-            }
             if graph.state == GraphState::Deleting
                 && self.work.links().all(|link| link.acked_seq == link.seq)
             {
@@ -270,23 +316,30 @@ impl Graph {
         graph.sink.is_some() && graph.feed_wake_at.is_some_and(|at| at <= self.now())
     }
 
+    /// Ends an active graph without open tasks.
+    fn settle(&mut self, rows: &Rows) {
+        let mut counts = [0; 9];
+        for (state, count) in &rows.state_counts {
+            counts[*state as usize] = *count;
+        }
+        let now = self.now();
+        let row = self.work.graph_mut();
+        let revision = row.revision;
+        row.state = GraphState::Settled;
+        row.settled_at = Some(now);
+        self.append("graph.settled", None, event::graph(revision, Some(&counts)));
+        self.notes.push(Note::Settled { revision });
+    }
+
     /// Settles or erases the graph, builds the reports and pushes events.
     fn finish_transaction(&mut self, reports: &[Name], rows: &Rows) {
+        if self.has_no_open_tasks() {
+            self.settle(rows);
+        }
         let Some(graph) = self.work.graph() else {
             return;
         };
-        if graph.state == GraphState::Active && graph.open_tasks == 0 {
-            let mut counts = [0; 9];
-            for (state, count) in &rows.state_counts {
-                counts[*state as usize] = *count;
-            }
-            let (revision, now) = (graph.revision, self.now());
-            let row = self.work.graph_mut();
-            row.state = GraphState::Settled;
-            row.settled_at = Some(now);
-            self.append("graph.settled", None, event::graph(revision, Some(&counts)));
-            self.notes.push(Note::Settled { revision });
-        } else if graph.state == GraphState::Deleting
+        if graph.state == GraphState::Deleting
             && self.work.links().all(|link| link.acked_seq == link.seq)
             && rows.live_slots == 0
         {
@@ -389,7 +442,7 @@ impl Graph {
             Event::Delete => self.delete(),
             Event::Ack { incarnation, seq } => self.acknowledge(incarnation, seq),
             Event::Start(caller) => self.start(&caller, rows),
-            Event::Heartbeat(caller) => self.heartbeat(&caller),
+            Event::Heartbeat(caller, save) => self.heartbeat(&caller, save),
             Event::Complete(caller, report) => Ok(self.complete(&caller, report)),
             Event::Grant(grant) => {
                 self.accept_grant(grant);
@@ -512,6 +565,7 @@ impl Graph {
         let row = self.work.graph_mut();
         row.state = GraphState::Deleting;
         row.feed_wake_at = None;
+        self.notes.push(Note::Deleting);
         let pools: Vec<Name> = self.work.links().map(|link| link.pool_id.clone()).collect();
         for pool in pools {
             self.touch_now(&pool);
@@ -573,10 +627,18 @@ impl Graph {
         let expired = matches!(graph.state, GraphState::Settled | GraphState::Canceled)
             && graph.feed_wake_at.is_none()
             && graph.wake_at().is_some_and(|at| at <= now);
+        // Other events of this transaction may have loaded due tasks without their attempts. They
+        // stay due, so the next timer event, which follows at once, handles them.
+        let has_attempt = |task: &TaskRow| {
+            !matches!(task.state, TaskState::Granted | TaskState::Running)
+                || task
+                    .last_attempt
+                    .is_some_and(|no| self.work.attempt(task.task_no, no).is_some())
+        };
         let due: Vec<u32> = self
             .work
             .tasks()
-            .filter(|task| task.wake_at.is_some_and(|at| at <= now))
+            .filter(|task| task.wake_at.is_some_and(|at| at <= now) && has_attempt(task))
             .map(|task| task.task_no)
             .collect();
         for no in due {
@@ -841,18 +903,34 @@ impl Graph {
                 deps.iter()
                     .map(|dep| (dep.key.as_str(), dep.state, dep.digest)),
             );
-            let reuse = match (
-                row.result_hash,
-                row.result_digest,
-                self.work.results.get(no),
-            ) {
-                (Some(hash), Some(digest), Some(result)) if hash == inputs => {
-                    Some(event::succeeded(result, &digest, true, None))
-                }
-                _ => None,
-            };
+            if row.result_hash == Some(inputs) {
+                self.reusable.push((*no, inputs));
+                continue;
+            }
             self.work.task_mut(*no).inputs_hash = Some(inputs);
-            match reuse {
+            self.become_ready(*no);
+        }
+    }
+
+    /// Finishes tasks with their stored results until the bytes of this transaction are used up.
+    fn reuse(&mut self, tasks: &[(u32, Hash)], rows: &Rows) {
+        let results: HashMap<u32, &Bytes> = rows
+            .results
+            .iter()
+            .map(|(no, result)| (*no, result))
+            .collect();
+        for (no, inputs) in tasks {
+            if self.reused_bytes >= self.context.follow_up_bytes {
+                // The timer continues here as well.
+                break;
+            }
+            let digest = self.work.task(*no).and_then(|task| task.result_digest);
+            let body = digest.zip(results.get(no)).map(|(digest, result)| {
+                self.reused_bytes += result.len();
+                event::succeeded(result, &digest, true, None)
+            });
+            self.work.task_mut(*no).inputs_hash = Some(*inputs);
+            match body {
                 Some(body) => self.finish(*no, TaskState::Succeeded, "task.succeeded", body),
                 None => self.become_ready(*no),
             }
@@ -870,7 +948,7 @@ fn is_small(event: &Event) -> bool {
     matches!(
         event,
         Event::Start(_)
-            | Event::Heartbeat(_)
+            | Event::Heartbeat(..)
             | Event::Complete(..)
             | Event::Ack { .. }
             | Event::FeedAcked { .. }

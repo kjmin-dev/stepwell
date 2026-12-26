@@ -9,6 +9,7 @@
       "pool": "render-api",
       "class": 2,
       "max_tries": 5,
+      "max_attempts": 50,
       "payload": {
         "page": 1
       }

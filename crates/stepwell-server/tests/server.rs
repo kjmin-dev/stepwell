@@ -228,6 +228,55 @@ async fn waiting_requests_are_answered_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_waits_for_events_notices_every_change() {
+    let server = Server::start(&[]).await;
+    let pool = Pool::new("work", 1);
+    server.admin().configure_pool("work", &pool).await.unwrap();
+    let client = server.client();
+    let long = Duration::from_secs(25);
+    let wait = |id: &'static str, after: i64, time: Duration| {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let result = client.events(id, after, time).await;
+            (result, started.elapsed())
+        })
+    };
+    // The graph has one event after it has settled, and none before.
+    for id in ["finished", "canceled"] {
+        client.submit(id, &wide(1, "work")).await.unwrap();
+    }
+    let (nothing, time) = wait("canceled", 0, Duration::from_secs(1)).await.unwrap();
+    assert_eq!(nothing.unwrap().events.len(), 0);
+    assert!((1.0..3.0).contains(&time.as_secs_f64()), "{time:?}");
+    let readers = [wait("finished", 0, long), wait("canceled", 0, long)];
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.cancel("canceled").await.unwrap();
+    let worker = tokio::spawn(adder(&server, "work", 1).run());
+    for reader in readers {
+        let (list, time) = reader.await.unwrap();
+        assert!(list.unwrap().last_seq > 0);
+        assert!(time < Duration::from_secs(10), "{time:?}");
+    }
+    // A graph that is deleted, and another one that takes its place.
+    let known = client.events("canceled", 0, long).await.unwrap().last_seq;
+    let readers = [wait("canceled", known, long), wait("canceled", known, long)];
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.delete("canceled").await.unwrap();
+    client.submit("canceled", &wide(1, "work")).await.unwrap();
+    for reader in readers {
+        let (list, time) = reader.await.unwrap();
+        // The reader sees either no graph or the first event of the new one.
+        match list {
+            Ok(list) => assert!(list.last_seq > known),
+            Err(error) => assert!(error.is(&ErrorCode::NotFound), "{error}"),
+        }
+        assert!(time < Duration::from_secs(10), "{time:?}");
+    }
+    worker.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_sink_that_fails_gets_the_events_later() {
     let sink = Sink::start().await;
     sink.fail(3);
@@ -247,6 +296,46 @@ async fn a_sink_that_fails_gets_the_events_later() {
     let numbers: Vec<i64> = events.iter().map(|event| event.seq).collect();
     assert_eq!(numbers, [1, 2, 3, 4], "in order, and without gaps");
     worker.abort();
+}
+
+/// The address of a sink that accepts connections and never answers.
+async fn hanging_sink() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut connections = Vec::new();
+        loop {
+            connections.push(listener.accept().await.unwrap());
+        }
+    });
+    url
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sinks_that_hang_do_not_delay_the_others() {
+    let sink = Sink::start().await;
+    let hanging = hanging_sink().await;
+    let names: Vec<String> = (0..5).map(|number| format!("hangs-{number}")).collect();
+    let mut sinks: Vec<(&str, &str)> = names.iter().map(|name| (&**name, &*hanging)).collect();
+    sinks.push(("app", &sink.url));
+    let mut server = Server::start(&sinks).await;
+    let client = server.client();
+    // An empty graph settles at once and has one event.
+    for number in 0..64 {
+        for name in &names {
+            let graph = Graph::new("o").sink(name);
+            let id = format!("{name}-{number}");
+            client.submit(&id, &graph).await.unwrap();
+        }
+    }
+    let started = std::time::Instant::now();
+    let graph = Graph::new("o").sink("app");
+    client.submit("healthy", &graph).await.unwrap();
+    sink.wait_for(1).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // They do not delay the end of the server either.
+    let seconds = server.stop().await;
+    assert!(seconds < 12.0, "stopping took {seconds} seconds");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -297,6 +386,11 @@ async fn requests_are_checked() {
     );
     let error = client.graph("g").await.unwrap_err();
     assert!(error.is(&ErrorCode::NotFound));
+    // The list shows a graph as soon as its submission is confirmed, and never a refused one.
+    client.submit("h", &wide(1, "work")).await.unwrap();
+    let list = server.admin().graphs(None).await.unwrap().graphs;
+    let list: Vec<&str> = list.iter().map(|entry| entry.graph.as_str()).collect();
+    assert_eq!(list, ["h"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

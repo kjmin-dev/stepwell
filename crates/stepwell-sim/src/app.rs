@@ -137,6 +137,21 @@ impl World<'_> {
         }
     }
 
+    /// Cancels the first graph once if its last open task is about to finish.
+    pub fn last_report_sent(&mut self, id: &Name) {
+        if !self.config.cancel_at_end || self.app.graphs[0].id != *id {
+            return;
+        }
+        let graphs = &self.store.memory().graphs;
+        let row = graphs
+            .get(&graph_unit(id))
+            .and_then(|data| data.graph.as_ref());
+        if row.is_some_and(|row| row.open_tasks == 1) {
+            self.config.cancel_at_end = false;
+            self.after(0, Action::App(AppStep::Plan(0, Kind::Cancel)));
+        }
+    }
+
     /// The application continues after all units went back to an earlier state. It repeats the
     /// request that was not answered at that time.
     pub fn app_restored(&mut self) {
@@ -324,6 +339,11 @@ impl World<'_> {
                 100
             } else {
                 1 + u32::try_from(self.rng.below(5)).unwrap_or(0)
+            },
+            max_attempts: if self.config.exact {
+                1_000
+            } else {
+                1 + u32::try_from(self.rng.below(12)).unwrap_or(0)
             },
             after,
             payload: self.payload(),

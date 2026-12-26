@@ -42,7 +42,7 @@ pub struct Claimed {
     pub attempts: Vec<AttemptMessage>,
 }
 
-/// Body of `attempts/start` and `attempts/heartbeat`.
+/// Body of `attempts/start`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttemptRequest {
@@ -54,6 +54,34 @@ pub struct AttemptRequest {
     pub token: String,
     /// Random value that identifies the handling of one message.
     pub executor: String,
+}
+
+/// Body of `attempts/heartbeat`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Heartbeat {
+    /// Key of the task.
+    pub task: String,
+    /// Number of the attempt.
+    pub attempt: u32,
+    /// The run token.
+    pub token: String,
+    /// Random value that identifies the handling of one message.
+    pub executor: String,
+    /// What the next attempt of this generation should know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Checkpoint>,
+}
+
+/// A value that an attempt saves for the next attempt of the same generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkpoint {
+    /// Position among the checkpoints of the generation, from 1. The engine keeps the value with
+    /// the highest number.
+    pub number: u32,
+    /// The value.
+    pub value: Json,
 }
 
 /// Response to `attempts/start`.
@@ -70,6 +98,12 @@ pub struct Started {
     pub tries: u32,
     /// Tries before the task fails.
     pub max_tries: u32,
+    /// Started attempts of the task, including this one.
+    pub attempts: u32,
+    /// Started attempts before the task fails.
+    pub max_attempts: u32,
+    /// The last checkpoint of this generation.
+    pub checkpoint: Option<Checkpoint>,
     /// Time until the lease ends without a heartbeat.
     pub lease_ms: i64,
     /// Interval for heartbeats.

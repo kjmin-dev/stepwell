@@ -67,13 +67,17 @@ impl Drop for Waiting<'_> {
             .waiting
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // One is held by the map, and one by this request.
-        if Arc::strong_count(&self.notify) == 2 {
+        // Give up this reference while the map is locked, so that the last request notices it.
+        let notify = std::mem::take(&mut self.notify);
+        if Arc::strong_count(&notify) == 2 {
+            // The other one is held by the map.
             waiting.remove(&self.route);
         } else {
             // If this request was woken and has not taken anything, another one has to look.
-            self.notify.notify_one();
+            notify.notify_one();
         }
+        drop(notify);
+        drop(waiting);
     }
 }
 
@@ -292,5 +296,23 @@ mod tests {
         let claimed = offers.claim(&name("n"), &name("r"), 9, 0);
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].graph.incarnation, 2);
+    }
+
+    #[test]
+    fn a_route_is_forgotten_when_its_last_requests_end_together() {
+        let offers = Offers::default();
+        for _ in 0..2_000 {
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        let waiting = offers.wait(&name("n"), &name("r"));
+                        barrier.wait();
+                        drop(waiting);
+                    });
+                }
+            });
+            assert_eq!(offers.waiting_routes(), []);
+        }
     }
 }
