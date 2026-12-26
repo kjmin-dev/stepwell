@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use stepwell_core::constants::OFFER_AGE;
 use stepwell_core::graph::TaskSpec;
 use stepwell_core::hash::{Hash, inputs_hash};
 use stepwell_core::memory::{GraphData, Memory, PoolData};
 use stepwell_core::model::{
-    AttemptState, Condition, GraphRow, GraphState, Outcome, PoolRow, PoolState, TaskRow, TaskState,
+    AttemptState, Condition, GraphRow, GraphState, Outcome, PoolRow, PoolSlotRow, PoolState,
+    TaskRow, TaskState,
 };
 use stepwell_core::pool;
 use stepwell_core::{Name, UnitId};
@@ -225,6 +227,7 @@ pub(crate) fn pool(memory: &Memory, unit: &UnitId) -> Result<(), String> {
 
 /// Checks the slots that a transaction of a pool has granted, and those that it left free.
 /// Returns what should be counted.
+#[allow(clippy::too_many_lines, reason = "one check after the other")]
 pub(crate) fn grants(
     before: &PoolRow,
     data: &PoolData,
@@ -248,7 +251,29 @@ pub(crate) fn grants(
             return Err(format!("{} got one of {slots} slots", slot.owner));
         }
     }
+    // Graphs that do not answer while they could accept an offer.
+    let is_unanswered = |slot: &PoolSlotRow| slot.offered && now - slot.granted_at >= OFFER_AGE;
+    let silent: BTreeSet<&Name> = data
+        .slots
+        .values()
+        .filter(|slot| is_unanswered(slot))
+        .map(|slot| &slot.graph_id)
+        .collect();
+    for (no, slot) in data.slots.range(before.next_slot..) {
+        if silent.contains(&slot.graph_id) {
+            return Err(format!(
+                "{} got slot {no}, but does not answer",
+                slot.graph_id
+            ));
+        }
+    }
+    if !silent.is_empty() && granted > 0 {
+        seen.push("passed over a silent graph");
+    }
     let waiting = data.demand.iter().filter(|((graph, class), row)| {
+        if silent.contains(graph) {
+            return false;
+        }
         let offers = data
             .slots
             .values()
@@ -272,7 +297,8 @@ pub(crate) fn grants(
         before.state == PoolState::Probing && pool.state == PoolState::Open && pool.failures >= 10;
     let is_probing = pool.state == PoolState::Probing;
     let old = pool.epoch_slot..before.next_slot.max(pool.epoch_slot);
-    let trials: Vec<_> = data.slots.range(old).map(|(_, slot)| slot).collect();
+    let trials = data.slots.range(old).map(|(_, slot)| slot);
+    let trials: Vec<_> = trials.filter(|slot| !is_unanswered(slot)).collect();
     if granted > 0 && (is_probing || opened) {
         if granted > trials.len().max(1) {
             return Err(format!("{granted} new trials follow {}", trials.len()));
@@ -295,7 +321,11 @@ pub(crate) fn grants(
     let is_closing = events
         .iter()
         .any(|event| matches!(event, pool::Event::Report(report) if report.closed));
-    if used >= pool.working as usize || !data.classes.is_empty() || is_closing {
+    if used >= pool.working as usize || is_closing {
+        return Ok(seen);
+    }
+    // Reserved slots stay free, but never all of them.
+    if !data.classes.is_empty() && used > 0 {
         return Ok(seen);
     }
     if !at_limit.is_empty() && pool.state == PoolState::Open {

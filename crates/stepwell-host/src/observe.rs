@@ -119,12 +119,12 @@ pub fn graph_note(observer: &impl Observer, id: &UnitId, note: &Note) {
             log("graph settled", Some(*revision), None);
         }
         Note::Canceled => log("graph canceled", None, None),
-        Note::Deleting { .. } => {}
+        Note::Deleting { .. } | Note::Started { wait_ms: None, .. } => {}
         Note::Deleted { .. } => log("graph deleted", None, None),
         Note::Started {
             pool,
             class,
-            wait_ms,
+            wait_ms: Some(wait_ms),
         } => {
             let class = class.to_string();
             let labels = [namespace, ("pool", pool), ("class", &class)];

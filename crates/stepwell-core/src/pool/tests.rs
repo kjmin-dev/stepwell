@@ -769,3 +769,74 @@ fn recovery_keeps_only_the_settings() {
     };
     assert_eq!(bench.rows, expected);
 }
+
+#[test]
+fn a_graph_that_does_not_answer_gets_no_further_slots() {
+    let mut bench = Bench::new(10, &[]);
+    bench.wait("live", 2, 1_000);
+    bench.hold("live");
+    bench.wait("silent", 2, 1_000);
+    let mut most = 0;
+    for _ in 0..240 {
+        bench.now += 5_000;
+        if bench.rows.wake_at().is_some_and(|at| at <= bench.now) {
+            bench.run(Event::Timer);
+        }
+        let slot = bench.slots("live")[0];
+        bench.finish("live", slot, Outcome::Succeeded);
+        bench.hold("live");
+        most = most.max(bench.slots("silent").len());
+    }
+    // Every second slot of the first minute, although the owners take turns for longer.
+    assert_eq!(most, 7);
+}
+
+#[test]
+fn a_graph_that_answers_again_gets_slots() {
+    let mut bench = Bench::new(2, &[]);
+    bench.wait("g", 2, 10);
+    bench.now += OFFER_AGE;
+    bench.run(Event::Timer);
+    let late = bench.slots("g");
+    bench.report("g", |report| {
+        report.released = late.iter().map(|slot| (*slot, Outcome::Unused)).collect();
+    });
+    let slots = bench.slots("g");
+    assert!(slots.len() == 2 && slots[0] > late[1], "{slots:?}");
+}
+
+#[test]
+fn an_offer_without_an_answer_is_no_trial() {
+    let mut bench = Bench::new(12, &[]);
+    bench.wait("g", 2, 12);
+    bench.hold("g");
+    bench.wait("silent", 2, 1);
+    bench.trip();
+    bench.report("g", |report| report.waiting = Vec::new());
+    bench.wake();
+    assert_eq!(bench.pool().state, PoolState::Probing);
+    assert_eq!(bench.slots("silent").len(), 1);
+    bench.wait("live", 2, 10);
+    assert_eq!(bench.slots("live"), [0; 0]);
+    let from = bench.now;
+    while bench.slots("live").is_empty() {
+        bench.wake();
+    }
+    assert!(bench.now - from <= PROBE_STEP, "{} ms", bench.now - from);
+}
+
+#[test]
+fn a_throttled_pool_reduces_its_reserved_slots_in_proportion() {
+    let mut bench = Bench::new(15, &[(0, 3), (1, 4)]);
+    bench.wait("bulk", 5, 1_000);
+    assert_eq!(bench.slots("bulk").len(), 15 - 7);
+    while bench.pool().working > 1 {
+        bench.now += REDUCTION_PAUSE;
+        let slot = bench.slots("bulk")[0];
+        bench.finish("bulk", slot, Outcome::Throttled);
+    }
+    for slot in bench.slots("bulk") {
+        bench.finish("bulk", slot, Outcome::Succeeded);
+    }
+    assert_eq!(bench.slots("bulk").len(), 1);
+}

@@ -74,7 +74,7 @@ The standalone server exposes these metrics in Prometheus format. On Cloudflare,
 | `stepwell_graphs_settled_total` | Counter | `namespace` | Settled graphs |
 | `stepwell_tasks_finished_total` | Counter | `namespace`, `pool`, `state` | Finished tasks |
 | `stepwell_attempts_total` | Counter | `namespace`, `pool`, `outcome` | Ended attempts, including `lost` and `unused` |
-| `stepwell_task_wait_seconds` | Histogram | `namespace`, `pool`, `class` | Time from ready to started |
+| `stepwell_task_wait_seconds` | Histogram | `namespace`, `pool`, `class` | Time from ready to started, for the first attempt of a task in each generation |
 | `stepwell_attempt_seconds` | Histogram | `namespace`, `pool` | Time from started to reported |
 | `stepwell_pool_capacity` | Gauge | `namespace`, `pool` | Configured capacity |
 | `stepwell_pool_working` | Gauge | `namespace`, `pool` | Current limit |

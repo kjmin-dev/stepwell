@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::constants::{
-    ACCEPT_MARGIN, FOLLOW_UP_BYTES, FOLLOW_UP_ROWS, MAX_PAYLOAD, RESOLVE_BATCH, SHORT_ATTEMPT,
-    SLOT_MARGIN, START_WINDOW, heartbeat, lease,
+    ACCEPT_MARGIN, FOLLOW_UP_BYTES, FOLLOW_UP_ROWS, LATE_TIMER, MAX_PAYLOAD, RESOLVE_BATCH,
+    SHORT_ATTEMPT, SLOT_MARGIN, START_WINDOW, heartbeat, lease,
 };
 use crate::memory::{Committed, Data, GraphData, transact};
 use crate::message::{Grant, GraphRef, Offer};
@@ -576,18 +576,56 @@ fn a_waiting_task_can_be_canceled_and_amended() {
 }
 
 #[test]
-fn a_waiting_task_without_executors_starts_again() {
+fn a_job_outside_keeps_its_slot_while_there_are_no_executors() {
+    let mut only = spec("a", &[]);
+    only.max_attempts = 1;
+    let mut bench = Bench::new(vec![only]);
+    bench.limit = 3_600_000;
+    let first = bench.begin("a");
+    bench.accepted("a", first, WAIT);
+    let mut offers = Vec::new();
+    for _ in 0..12 {
+        bench.now = Data::<Graph>::wake_at(&bench.data).unwrap();
+        for attempt in dispatched(&bench.run(Event::Timer)) {
+            assert_eq!(attempt, first + 1);
+            offers.push((bench.now - NOW) / 1_000);
+        }
+        // The timer also repeats reports and pushes, which nobody answers here.
+        let link = bench.data.links.get_mut("p").unwrap();
+        (link.acked_seq, link.wake_at) = (link.seq, None);
+        bench.data.graph.as_mut().unwrap().feed_wake_at = None;
+    }
+    assert_eq!(offers[..6], [90, 120, 180, 300, 600, 900]);
+    assert_eq!(bench.state("a"), TaskState::Granted);
+    assert_eq!(bench.outcome(1), None);
+    // An engine that was away for long offers it as well.
     let mut bench = Bench::new(vec![spec("a", &[])]);
     bench.limit = 3_600_000;
     let first = bench.begin("a");
     bench.accepted("a", first, WAIT);
-    bench.now += 90_000;
-    bench.run(Event::Timer);
-    bench.now += START_WINDOW;
-    bench.run(Event::Timer);
-    assert_eq!(bench.state("a"), TaskState::Ready);
-    assert_eq!(bench.outcome(1), Some(Outcome::Unused));
-    assert_eq!(bench.data.task("a").unwrap().tries, 0);
+    bench.now += 90_000 + 2 * START_WINDOW;
+    assert_eq!(dispatched(&bench.run(Event::Timer)), [first + 1]);
+}
+
+#[test]
+fn somebody_looks_after_a_job_before_its_time_is_over() {
+    for (limit, last) in [(LIMIT, 540_000), (3_600_000, 3_300_000), (60_000, 54_000)] {
+        let mut bench = Bench::new(vec![spec("a", &[])]);
+        bench.limit = limit;
+        let first = bench.begin("a");
+        let long = Report::Waiting {
+            check_after_ms: Millis::MAX,
+        };
+        bench.accepted("a", first, long.clone());
+        bench.now = NOW + last;
+        assert_eq!(dispatched(&bench.run(Event::Timer)), [first + 1]);
+        bench.reply(Event::Start(caller("a", first + 1)));
+        // Nobody looks a second time.
+        bench.accepted("a", first + 1, long);
+        bench.now = NOW + limit;
+        assert_eq!(dispatched(&bench.run(Event::Timer)), []);
+        assert_eq!(bench.outcome(1), Some(Outcome::Timeout));
+    }
 }
 
 #[test]
@@ -940,6 +978,69 @@ fn a_task_fails_after_its_last_attempt_of_any_class() {
             format!(r#"{{"class":"{class}","message":"attempt 3 was the last one allowed: no"}}"#);
         assert_eq!(*error, *text);
     }
+}
+
+#[test]
+fn an_attempt_survives_when_the_engine_was_away() {
+    let mut only = spec("a", &[]);
+    (only.max_tries, only.max_attempts) = (1, 2);
+    let mut bench = Bench::new(vec![only]);
+    let attempt = bench.begin("a");
+    // The executor could not extend its lease, and may be about to report.
+    bench.now += LEASE + LATE_TIMER + 1;
+    bench.run(Event::Timer);
+    assert_eq!(bench.attempt("a", attempt), AttemptState::Running);
+    assert_eq!(bench.data.slots[&(name("p"), 1)].released_seq, None);
+    let end = bench.data.task("a").unwrap().wake_at.unwrap();
+    assert_eq!(end, bench.now + LEASE);
+    let mut other = Bench {
+        data: bench.data.clone(),
+        ..bench
+    };
+    bench.accepted("a", attempt, success("1"));
+    assert_eq!(bench.state("a"), TaskState::Succeeded);
+    // If it does not, it has stopped.
+    other.now = end;
+    other.run(Event::Timer);
+    assert_eq!(other.state("a"), TaskState::Failed);
+    assert_eq!(other.outcome(1), Some(Outcome::Lost));
+}
+
+#[test]
+fn an_attempt_whose_time_ended_while_the_engine_was_away_costs_no_try() {
+    let mut only = spec("a", &[]);
+    only.max_tries = 1;
+    let mut bench = Bench::new(vec![only]);
+    let attempt = bench.begin("a");
+    bench.now += LIMIT;
+    bench.run(Event::Timer);
+    assert_eq!(bench.attempt("a", attempt), AttemptState::Lost);
+    assert_eq!(bench.outcome(1), Some(Outcome::Interrupted));
+    assert_eq!(bench.state("a"), TaskState::Ready);
+    assert_eq!(bench.data.task("a").unwrap().tries, 0);
+    // The result can still arrive.
+    bench.accepted("a", attempt, success("1"));
+    assert_eq!(bench.state("a"), TaskState::Succeeded);
+}
+
+#[test]
+fn only_the_first_attempt_tells_how_long_a_task_was_ready() {
+    let mut bench = Bench::new(vec![spec("a", &[])]);
+    let waits = |committed: Committed<Graph>| -> Vec<Option<Millis>> {
+        let notes = committed.notes.into_iter();
+        let waits = notes.filter_map(|note| match note {
+            Note::Started { wait_ms, .. } => Some(wait_ms),
+            _ => None,
+        });
+        waits.collect()
+    };
+    bench.now += 5_000;
+    let first = bench.grant();
+    let start = |attempt| Event::Start(caller("a", attempt));
+    assert_eq!(waits(bench.run(start(first))), [Some(5_000)]);
+    bench.accepted("a", first, failure(Outcome::Interrupted));
+    let second = bench.grant();
+    assert_eq!(waits(bench.run(start(second))), [None]);
 }
 
 #[test]

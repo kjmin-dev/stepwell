@@ -1,5 +1,6 @@
 // Puts one deliberate error at a time into a copy of the core and checks that the simulator or a
-// unit test notices it. docs/testing.md#testing-the-tests explains why.
+// unit test notices it. docs/testing.md#testing-the-tests explains why. With an argument like 2/3,
+// it tries the second third of the errors.
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,8 +34,12 @@ const errors = [
   ["use the checkpoint of an earlier generation", `${graph}/work.rs`, "(*generation == task.generation).then_some(", "(*generation == task.generation || true).then_some("],
   ["give the slot of a waiting task back", `${graph}/attempt.rs`, "self.work.slot_mut(&pool, slot).attempt = Some(next);", "self.work.slot_mut(&pool, slot).attempt = Some(next); self.release(&pool, slot, Outcome::Interrupted);"],
   ["count every look at a job outside as an attempt", `${graph}/attempt.rs`, "if is_first {", "if is_first || true {"],
-  ["forget news that come before the wait", `${graph}/attempt.rs`, "let at = if row.woken {", "let at = if false {"],
+  ["forget news that come before the wait", `${graph}/attempt.rs`, "let at = if is_woken {", "let at = if is_woken && false {"],
   ["start the time of a job outside again", `${graph}/attempt.rs`, "*row.deadline.get_or_insert(now + limit);", "*row.deadline.insert(now + limit);"],
+  ["give a job outside up when no executor looks after it", `${graph}/attempt.rs`, "lease_until: deadline,", "lease_until: deadline.min(at + START_WINDOW),"],
+  ["look after a job only when its time is over", `${graph}/attempt.rs`, "let end = if now < last { last } else { deadline };", "let end = deadline.max(last);"],
+  ["give up attempts whose lease ended while the engine was away", `${graph}/attempt.rs`, "if was_away && !is_over {", "if false && was_away && !is_over {"],
+  ["count a time that ended while the engine was away as a try", `${graph}/attempt.rs`, "let (class, message) = if was_away {", "let (class, message) = if false {"],
   ["ignore max_attempts", `${graph}/attempt.rs`, "if is_final || attempts >= task.max_attempts {", "if is_final {"],
   ["count an interruption as a try", `${graph}/attempt.rs`, "task.tries += u32::from(class.is_try());", "task.tries += u32::from(class.is_try() || class == Outcome::Interrupted);"],
   ["handle a due task without its attempt", `${graph}/machine.rs`, "&& has_attempt(task))", "&& (true || has_attempt(task)))"],
@@ -47,10 +52,23 @@ const errors = [
   ["serve the newest graph of an owner first", pool, "Reverse(self.rows.graphs[graph].incarnation)", "Reverse(-self.rows.graphs[graph].incarnation)"],
   ["add trials before the wait is over", pool, "let has_waited = row.state_until.is_none_or(|at| at <= now);", "let has_waited = true;"],
   ["ignore the trials after the pool has opened", pool, "row.state = PoolState::Open;\n        row.state_until = None;", "row.state = PoolState::Open;\n        row.epoch_slot = row.next_slot;\n        row.state_until = None;"],
+  ["offer more slots to a graph that does not answer", pool, "&& !silent.contains(graph)", ""],
+  ["count an offer without an answer as a trial", pool, "trials.filter(|slot| !is_unanswered(slot, now));", "trials.filter(|_| now > 0);"],
+  ["keep all reserved slots of a throttled pool", pool, "let reserved = reserved * working / capacity;", "let _ = (working, capacity);"],
   ["let every new owner go first", pool, "let turn = row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);", "let turn = -row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);"],
 ];
 
 const root = join(import.meta.dirname, "..");
+const outdated = errors.filter(([, file, before]) => readFileSync(join(root, file), "utf8").split(before).length !== 2);
+if (outdated.length > 0) {
+  for (const [name, file] of outdated) {
+    console.log(`OUTDATED  ${name}: the text to replace does not occur exactly once in ${file}`);
+  }
+  process.exit(1);
+}
+const [part, parts] = (process.argv[2] ?? "1/1").split("/").map(Number);
+if (!(part >= 1 && part <= parts)) throw new Error("the argument has to be like 2/3");
+const chosen = errors.filter((_, index) => index % parts === part - 1);
 const copy = mkdtempSync(join(tmpdir(), "stepwell-mutations-"));
 const target = process.env.CARGO_TARGET_DIR ?? join(root, "target", "mutations");
 const run = (args) =>
@@ -64,16 +82,11 @@ try {
   if (unchanged.status !== 0) {
     console.log(`the simulator fails without any deliberate error:\n${unchanged.stderr}${unchanged.stdout}`);
     process.exitCode = 1;
-    errors.length = 0;
+    chosen.length = 0;
   }
-  for (const [name, file, before, after] of errors) {
+  for (const [name, file, before, after] of chosen) {
     const path = join(copy, file);
     const original = readFileSync(path, "utf8");
-    if (original.split(before).length !== 2) {
-      console.log(`OUTDATED  ${name}: the text to replace does not occur exactly once in ${file}`);
-      missed += 1;
-      continue;
-    }
     writeFileSync(path, original.replace(before, () => after));
     const build = run(["build", "--release", "--quiet", "-p", "stepwell-sim"]);
     if (build.status !== 0) {

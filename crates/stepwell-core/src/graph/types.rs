@@ -448,8 +448,8 @@ pub enum Note {
         pool: Name,
         /// Class of the task.
         class: u8,
-        /// Time since the task became ready.
-        wait_ms: Millis,
+        /// Time since the task became ready, for its first attempt in this generation.
+        wait_ms: Option<Millis>,
     },
     /// A task has finished.
     Finished {

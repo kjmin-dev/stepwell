@@ -54,7 +54,23 @@ jobs:
           install_args: node
       - uses: Swatinem/rust-cache@v2
       - run: mise run simulate
-      - run: mise run mutations
+
+  mutations:
+    name: Deliberate errors (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/4, 2/4, 3/4, 4/4]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: node
+      - uses: Swatinem/rust-cache@v2
+      - run: mise run mutations ${{ matrix.part }}
 
   databases:
     name: PostgreSQL and MySQL
