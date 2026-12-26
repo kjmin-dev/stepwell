@@ -194,6 +194,12 @@ fn the_catalog_finds_units_that_are_overdue() {
     assert_eq!(first.kind, UnitKind::Graph);
     let next = catalog::next_check(400_000, Some(900_000));
     assert_eq!(next, 1_200_000);
+    // A task that starts in a year does not hide the others of its graph from the sweep.
+    let year = 365 * catalog::IDLE;
+    assert_eq!(
+        catalog::next_check(400_000, Some(year)),
+        400_000 + catalog::IDLE
+    );
     catalog::set_check(&db, &first, Some(1), next).unwrap();
     assert_eq!(due(2_000 + catalog::GRACE), "p b");
     // An amendment brings the check forward again.

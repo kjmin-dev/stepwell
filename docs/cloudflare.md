@@ -135,7 +135,7 @@ An object has one alarm. An alarm that is too early does no harm, and leaving it
 
 A cron trigger runs once per minute and calls all 16 catalog objects. Each one wakes at most 500 units whose `check_at` has passed, 20 at a time, and stores the new times. If more are due, it continues in the next minute. If a graph is submitted or amended while a sweep waits for its answer, the answer can be outdated, so the graph is checked again after five minutes. [storage-sqlite.md](storage-sqlite.md#catalog-database) describes the entries.
 
-The sweep is independent of alarms on purpose. It repairs a graph whose alarm was lost, whatever the reason. An object that still has the time of an alarm in its storage does not rely on it if the alarm is more than two and a half minutes late, and sets a new one. The runtime can delay an alarm by a minute, and its [retries](https://developers.cloudflare.com/durable-objects/api/alarms/) end after about two minutes.
+The sweep is independent of alarms on purpose. It repairs a graph whose alarm was lost, whatever the reason, [within a day](design.md#recovery). An object that still has the time of an alarm in its storage does not rely on it if the alarm is more than two and a half minutes late, and sets a new one. The runtime can delay an alarm by a minute, and its [retries](https://developers.cloudflare.com/durable-objects/api/alarms/) end after about two minutes.
 
 ## Executors
 
@@ -264,6 +264,7 @@ The Worker that checks requests is replaced within seconds. An active object, ho
 | Changed or removed sink | Active graphs still send events to the old destination |
 | New signing key | Active graphs sign with the old key. Do not remove a key before the time in [operations.md](operations.md#secrets) has passed |
 | Removed signing key | The Worker refuses its tokens at once, but active graphs still sign new attempts with it. Nobody can start these, and they are granted again after five minutes |
+| New [features](protocol.md#engine-information) of a release, such as rates and delays | `/v1/info` lists them at once, but active graphs and pools refuse their fields with `unknown_field`. Use them after this time, or deploy with `immediate` |
 | Rollback | Active objects still run the release that is being rolled back |
 
 If this is too late, for example after a key was exposed or when a release is broken, reset all objects at once:

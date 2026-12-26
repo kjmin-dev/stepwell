@@ -266,7 +266,7 @@ If an external service finishes a request but the connection drops before the re
 
 ## Recovery
 
-Each graph or pool needs only one timer, set to the earliest `wake_at` timestamp among its stored rows. On PostgreSQL and MySQL, that timestamp lives in an indexed column polled by every server instance, so timers cannot be lost independently of the database. On Cloudflare and the SQLite server, timers live outside the graph or pool database and need a fallback in case a timer never fires: both hosts keep a [catalog](storage-sqlite.md#catalog-database) of all graphs and pools, enter each new graph before confirming its submission, and wake every graph or pool whose timer should have fired more than five minutes ago.
+Each graph or pool needs only one timer, set to the earliest `wake_at` timestamp among its stored rows. On PostgreSQL and MySQL, that timestamp lives in an indexed column polled by every server instance, so timers cannot be lost independently of the database. On Cloudflare and the SQLite server, timers live outside the graph or pool database and need a fallback in case a timer never fires: both hosts keep a [catalog](storage-sqlite.md#catalog-database) of all graphs and pools, enter each new graph before confirming its submission, and wake every graph or pool whose timer should have fired more than five minutes ago. The catalog knows the timer from the last check, which is at most a day old, so the repair can take that long.
 
 Three Cloudflare platform behaviors shape the Cloudflare host:
 

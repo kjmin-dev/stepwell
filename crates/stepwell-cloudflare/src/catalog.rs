@@ -202,25 +202,30 @@ impl CatalogUnit {
             let config = &config;
             async move {
                 let message = Message::internal("wake", &unit.namespace, Vec::new());
-                let answer = call_unit(&self.env, config, &unit, &message).await.ok()?;
-                let woken: Woken = serde_json::from_slice(&answer.body).ok()?;
-                Some((unit, woken))
+                let answer = call_unit(&self.env, config, &unit, &message).await.ok();
+                let woken = answer.and_then(|answer| serde_json::from_slice(&answer.body).ok());
+                (unit, woken)
             }
         });
         let mut checks = futures_util::stream::iter(checks).buffer_unordered(PARALLEL);
-        while let Some(check) = checks.next().await {
-            // If a unit does not answer, the next sweep tries it again.
-            let Some((unit, woken)) = check else { continue };
+        while let Some((unit, woken)) = checks.next().await {
+            let woken: Option<Woken> = woken;
+            let Some(woken) = woken else {
+                // Others must not wait because of a unit that does not answer.
+                let next = now() + catalog::GRACE;
+                catalog::set_check(database, &unit, None, next).map_err(failed)?;
+                continue;
+            };
             if woken.exists || unit.kind == UnitKind::Pool {
                 if let Some(incarnation) = woken.deleting {
                     catalog::hide_graph(database, &unit.namespace, &unit.name, incarnation)
                         .map_err(failed)?;
                 }
                 let mut next = catalog::next_check(now(), woken.wake_at);
-                let entered = self.entered.borrow().get(&unit).copied();
-                if entered.is_some_and(|at| at >= started) {
+                if self.entered.borrow().contains_key(&unit) {
                     // The unit may have changed after its answer, for example from settled to
-                    // active, so it is checked soon.
+                    // active, so it is checked soon. The request for this can have arrived here
+                    // shortly before the sweep.
                     next = next.min(now() + catalog::GRACE);
                 }
                 catalog::set_check(database, &unit, woken.incarnation, next).map_err(failed)?;

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use stepwell_core::constants::{
-    DEFAULT_ATTEMPTS, DEFAULT_RETAIN, DEFAULT_TRIES, MAX_CHECKPOINT, MAX_PAYLOAD, MAX_RETRY_AFTER,
+    DEFAULT_ATTEMPTS, DEFAULT_RETAIN, DEFAULT_TRIES, MAX_CHECKPOINT, MAX_PAYLOAD, MAX_POOLS,
+    MAX_RETRY_AFTER,
 };
 use stepwell_core::graph::{
     Amendment, Caller, Dependency, Event, Known, Report, Save, Submission, TaskSpec,
@@ -180,8 +181,17 @@ fn known(field: &str, known: &wire::KnownResult) -> Result<Known, ApiError> {
     })
 }
 
-fn pools_of(tasks: &[TaskSpec]) -> BTreeSet<Name> {
-    tasks.iter().map(|task| task.pool.clone()).collect()
+/// The pools that have to exist. The host asks each of them, so there must not be too many.
+fn pools_of(tasks: &[TaskSpec]) -> Result<BTreeSet<Name>, ApiError> {
+    let pools: BTreeSet<Name> = tasks.iter().map(|task| task.pool.clone()).collect();
+    if pools.len() > MAX_POOLS {
+        let count = pools.len();
+        return Err(ApiError::new(
+            ErrorCode::InvalidGraph,
+            format!("the graph would have {count} different pools; the limit is {MAX_POOLS}"),
+        ));
+    }
+    Ok(pools)
 }
 
 /// The parameters of a query string. Every parameter has to be read once.
@@ -393,7 +403,7 @@ impl Call {
             Endpoint::Submit(graph) => {
                 let request: wire::Submission = decode(body)?;
                 let tasks = tasks("tasks", request.tasks)?;
-                let pools = pools_of(&tasks);
+                let pools = pools_of(&tasks)?;
                 let sink = request
                     .sink
                     .as_deref()
@@ -414,7 +424,7 @@ impl Call {
             Endpoint::Amend(graph) => {
                 let request: wire::Amendment = decode(body)?;
                 let put = tasks("put", request.put)?;
-                let pools = pools_of(&put);
+                let pools = pools_of(&put)?;
                 let event = Event::Amend(Amendment {
                     base_revision: request.base_revision,
                     put,
