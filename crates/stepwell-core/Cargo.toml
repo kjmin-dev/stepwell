@@ -1,0 +1,12 @@
+[package]
+name = "stepwell-core"
+description = "Pure state machines for durable task graphs and shared concurrency pools."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

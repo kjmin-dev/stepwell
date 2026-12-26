@@ -1,0 +1,162 @@
+# Operations
+
+This document is for operators running the engine. It covers credentials, monitoring, sizing, upgrades, and backups for both hosts. Settings are described in [cloudflare.md](cloudflare.md#configuration) and [server.md](server.md#configuration). Nothing here is implemented yet.
+
+## API tokens
+
+`stepwell-server token --namespace press --scope client` prints a new token and its configuration entry:
+
+```
+token:  swt_Zk3v…            (43 characters after the prefix; shown only once)
+entry:  { "name": "press-client-1", "namespace": "press", "scope": "client", "sha256": "5e88…" }
+```
+
+The token consists of `swt_` followed by 32 random bytes in Base64url without padding. The engine stores only the SHA-256 hash of the full token. A fast hash is sufficient because the token is random and cannot be guessed.
+
+On the standalone server, the entry belongs in `tokens`, where it is written as an inline table: `{ name = "press-client-1", … }`. The command prints both forms. On Cloudflare, the `STEPWELL_TOKENS` secret holds a JSON array of these entries. The command works without a running server, so it can be used for both hosts.
+
+To replace a token, add the new entry, switch the application, and remove the old entry. `name` appears in logs and has no other meaning.
+
+A namespace needs no setup. It exists as soon as a token names it.
+
+## Secrets
+
+The engine needs at least one signing key for [run tokens](core.md#run-tokens). `stepwell-server key` prints 32 random bytes in Base64. Each key has a positive number, and `current` selects the key for new attempts. On Cloudflare, the `STEPWELL_KEYS` secret has the form:
+
+```json
+{ "current": 2, "keys": { "1": "q83v…", "2": "ASNF…" } }
+```
+
+To replace a key:
+
+1. Add the new key, then deploy or reload every instance.
+2. Set `current` to the new key, then deploy or reload again. Two steps are needed because instances update at different times.
+3. Remove the old key after the longest `max_attempt_ms` of all pools plus one hour. Attempts signed with it can no longer report afterwards, not even a late result.
+
+If a key is exposed, remove it immediately. Running attempts then lose their lease and are retried.
+
+## Security
+
+- API tokens and run tokens are credentials. They never appear in logs, and error messages do not echo them.
+- An API token gives access to one namespace. Nothing in one namespace is visible from another, and requests for a name in another namespace return `not_found`.
+- A run token allows its holder to read the payload and inputs of one attempt and report its outcome. The holder also needs an API token with the `executor` scope.
+- Payloads and results are stored as received. Applications should store references instead of personal data or secrets, or encrypt sensitive data themselves.
+- The engine sends requests only to configured sinks. Clients choose a sink by name and cannot supply an address.
+- The standalone server's public address must sit behind TLS. The address for metrics and health checks must not be public.
+- Namespaces separate applications belonging to one operator. They are not designed to isolate customers who do not trust each other, because all namespaces share the engine's capacity.
+
+## Logs
+
+Both hosts write one JSON object per log line or entry with `time`, `level`, `message`, and whichever of these fields apply: `namespace`, `graph`, `incarnation`, `pool`, `task`, `attempt`, `code`, `duration_ms`, `token_name`, and `request_id`.
+
+| Level | Contents |
+|---|---|
+| `error` | Conditions that need operator attention: a violated invariant, an invalid configuration, or unreachable storage |
+| `warn` | A pool was tripped or stopped, a sink fails repeatedly, or a sweep found a lost timer |
+| `info` | A graph was submitted, amended, settled, canceled, or deleted; a pool was configured; the server started or stopped |
+| `debug` | Every transition with its event and commands |
+
+Payloads, results, and tokens are not logged at any level. The engine reads `request_id` from the `X-Request-Id` header, or generates one, and returns it in the response.
+
+## Metrics
+
+The standalone server exposes these metrics in Prometheus format. On Cloudflare, if the `METRICS` binding exists, the host writes the same values to a [Workers Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/) dataset using the metric name as the index.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `stepwell_requests_total` | Counter | `endpoint`, `status` | Requests to the public protocol |
+| `stepwell_request_seconds` | Histogram | `endpoint` | Request duration, excluding long-poll wait time |
+| `stepwell_transaction_seconds` | Histogram | `unit`, `event` | Transition duration, including commit |
+| `stepwell_transaction_retries_total` | Counter | `unit` | Transactions retried after a deadlock or lost connection |
+| `stepwell_graphs_settled_total` | Counter | `namespace` | Settled graphs |
+| `stepwell_tasks_finished_total` | Counter | `namespace`, `pool`, `state` | Finished tasks |
+| `stepwell_attempts_total` | Counter | `namespace`, `pool`, `outcome` | Ended attempts, including `lost` and `unused` |
+| `stepwell_task_wait_seconds` | Histogram | `namespace`, `pool`, `class` | Time from ready to started |
+| `stepwell_attempt_seconds` | Histogram | `namespace`, `pool` | Time from started to reported |
+| `stepwell_pool_capacity` | Gauge | `namespace`, `pool` | Configured capacity |
+| `stepwell_pool_working` | Gauge | `namespace`, `pool` | Current limit |
+| `stepwell_pool_used` | Gauge | `namespace`, `pool` | Slots in use |
+| `stepwell_pool_waiting` | Gauge | `namespace`, `pool`, `class` | Waiting tasks, up to 1,000 per graph |
+| `stepwell_pool_state` | Gauge | `namespace`, `pool` | 0 open, 1 tripped, 2 probing, 3 stopped |
+| `stepwell_event_age_seconds` | Gauge | `namespace`, `sink` | Age of the oldest unacknowledged event |
+| `stepwell_push_failures_total` | Counter | `namespace`, `sink` | Failed event deliveries |
+| `stepwell_timer_delay_seconds` | Histogram | `unit` | Time between `wake_at` and when the timer runs |
+| `stepwell_sweep_repairs_total` | Counter | `unit` | Units that were due but had not been woken |
+| `stepwell_commands_dropped_total` | Counter | | Commands that did not fit in the queue |
+
+Graph and task names are never used as labels. Gauges are read from storage at most every ten seconds, so every instance reports the same values. Queries across instances take the maximum of a gauge and the sum of a counter.
+
+### Alerts
+
+| Condition | Likely cause | Action |
+|---|---|---|
+| `stepwell_pool_state` is 3 | An executor reported `operator`: expired credentials or an empty balance | Fix the account, then resume the pool |
+| `stepwell_pool_state` is 1 or 2 for 15 minutes | The external service is down | Check the service; the pool recovers on its own |
+| `stepwell_pool_waiting` is above 0 and `stepwell_pool_used` is 0 for 5 minutes while state is 0 | Pool capacity is 0, or units cannot reach each other | Check the pool configuration and logs |
+| Outcome `unused` grows faster than 1 per minute | No executor on the route, or too few | Start executors or lower the capacity |
+| Outcome `lost` is above 1% of attempts | Executors crash or miss heartbeats | Check the executors |
+| `stepwell_event_age_seconds` is above 600 | The application is not accepting events | Check the application and its signature verification |
+| The 99th percentile of `stepwell_timer_delay_seconds` is above 10 s | Storage is too slow, or too few instances are running | See [Sizing](#sizing) |
+| `stepwell_sweep_repairs_total` grows | Alarms are being lost | Report a bug |
+
+## Troubleshooting
+
+**A graph does not finish.** Read `GET /v1/graphs/{graph}` and check the number of tasks in each state:
+
+| Tasks in | Look at |
+|---|---|
+| `ready` | The pool: its state, `working`, `used`, and whether more urgent classes are using all slots |
+| `granted` | The executors on the route; they are not starting attempts |
+| `running` | The task's `history`. Long attempts are normal up to `max_attempt_ms` |
+| `retry_wait` | The task's `history` for the error classes |
+| `blocked` only | A bug. Report it with the output of `GET …/tasks` |
+
+**A graph is not deleted.** Its last events have not been acknowledged. Compare `last_seq` and `acked_seq`.
+
+**The external service still reports too many requests.** The pool capacity is higher than the account allows, or something outside stepwell is using the same account. The pool lowers its limit on its own, but it always recovers to `capacity`.
+
+## Sizing
+
+A finished task takes three transactions in its graph and one in its pool. The limits are:
+
+| Part | Cloudflare | SQLite | PostgreSQL or MySQL |
+|---|---|---|---|
+| One graph | One object, handling about [1,000 requests per second](https://developers.cloudflare.com/durable-objects/platform/limits/) | One file, limited by commit time | One row lock |
+| One pool | The same | The same | The same; all graphs using the pool wait on this lock |
+| All together | None that matters | The disk | The database |
+
+- If a single pool finishes more than 200 tasks per second, split it into several pools, each with part of the capacity.
+- Every report loads the demand of all graphs waiting on the pool. Up to 1,000 waiting graphs per pool are expected to work without trouble; the [performance test](testing.md#performance) checks this.
+- With a shared database, two instances are enough for availability. More instances help only when server CPU or connection count is the limit.
+- A graph uses about 750 bytes per task, plus payloads and results beyond a few hundred bytes. It is deleted `retain_ms` after it has settled or was canceled, once all of its events are acknowledged.
+
+## Upgrades
+
+1. Read the changelog to check whether the release includes a migration.
+2. On a shared database, run `stepwell-server migrate`. Running instances keep working during the migration.
+3. Deploy the engine. Old and new instances may run at the same time.
+4. Upgrade applications and executors when convenient.
+
+Releases must not be skipped when the old and new versions run at the same time. With downtime, the server can be stopped, migrated across several releases, and started again.
+
+To roll back, deploy the previous release. The migration stays in place. Rolling back by more than one release requires a backup.
+
+## Backups
+
+**Cloudflare** stores multiple copies of each object's data, and the engine has no backup feature of its own. Durable Objects provide [recovery to a point in time](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api) for a single object, which does not suit an engine whose objects depend on each other.
+
+**PostgreSQL and MySQL:** use the database's own backups. A restored database must come from a single point in time, which standard backup methods guarantee.
+
+**SQLite files:** take a snapshot of the volume holding the entire data directory at a single instant, or stop the server and copy the directory. Copying files while the server is running produces an unusable backup because different files come from different times.
+
+### Restoring a backup
+
+After a restore, the engine has no record of anything that happened after the backup. Some tasks run again, and some events arrive again with different sequence numbers.
+
+1. Stop all instances and all executors.
+2. Restore the data.
+3. Run `stepwell-server recover`. This assigns every graph a new [incarnation](core.md#identity), rejecting messages and tokens from before the restore, and clears all pool slots.
+4. Start the engine, then start the executors.
+5. Submissions and amendments made after the backup are missing. The application compares its graphs with `GET /v1/graphs/{graph}` and sends the missing requests again.
+
+Applications that follow the rule for [processing events](protocol.md#processing-events-exactly-once) recognize repeated events by graph, task, and generation.

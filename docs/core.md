@@ -1,0 +1,464 @@
+# Core
+
+This document specifies the state machines in `stepwell-core`: what they read, which transitions they make, and which messages graphs and pools exchange. [design.md](design.md) explains the reasoning and defines the terms. Nothing here is implemented yet.
+
+The rules here are complete. If an implementation needs a decision not covered here, treat it as a gap and fix this document first.
+
+## Interface
+
+A graph and a pool are separate state machines with the same shape:
+
+```rust
+pub fn plan(event: &Event) -> Load;
+pub fn apply(rows: Rows, event: Event, context: &Context) -> Step;
+
+pub struct Context {
+    pub now: Millis,       // milliseconds since the Unix epoch, from the host
+    pub random: u64,       // fresh for every transaction
+    pub token_key: u32,    // number of the secret that signs new run tokens
+}
+
+pub struct Step {
+    pub changes: Vec<Change>,    // rows to insert, update or delete
+    pub commands: Vec<Command>,  // work for the host after the commit
+    pub next: Vec<Event>,        // follow-up events for this unit
+    pub reply: Option<Reply>,    // answer to the caller of the first event
+}
+```
+
+`Graph` and `Pool` each have their own `Event`, `Load`, `Rows`, `Change`, `Command`, and `Reply` types. A `Load` is an enum with one variant per row set in [What each event loads](storage.md#what-each-event-loads), and a `Change` names one row and the columns that change. Neither contains SQL.
+
+`apply` is deterministic: the same rows, event, and context produce the same step. When it needs several random numbers, it derives them from `random` with SplitMix64.
+
+Hosts do not call `plan` and `apply` themselves. They use `Transaction`, which runs the first event and all follow-ups and tells the host what to do next:
+
+```rust
+impl<U: Unit> Transaction<U> {
+    pub fn new(event: U::Event, context: Context) -> Self;
+    /// Pass the rows of the last `Load`, or `None` at the start and after a `Write`.
+    pub fn advance(&mut self, rows: Option<U::Rows>) -> Action<U>;
+}
+
+pub enum Action<U: Unit> {
+    Load(U::Load),
+    Write(Vec<U::Change>),
+    Commit { commands: Vec<U::Command>, reply: Option<U::Reply> },
+}
+```
+
+`Transaction` performs no I/O, so the same loop works in a synchronous Durable Object transaction and with an asynchronous database driver.
+
+### Follow-up events
+
+A transition often affects rows that were not loaded, such as the dependents of a finished task. The core then returns a follow-up event for the host to run in the same transaction:
+
+1. Follow-ups run in the order they were returned.
+2. Once the transaction has changed 1,000 rows, remaining `Resolve` events are deferred to the next transaction. Nothing is lost, because every task waiting for `Resolve` is already stored with `wake_at = now`.
+3. `Settle` runs once after all other follow-ups.
+4. `BuildReport` runs last, once for each pool that needs a report sent now, so the report matches the rows about to be committed.
+
+### Commands
+
+| Command | From | The host |
+|---|---|---|
+| `SendReport(report)` | Graph | Delivers a [report](#report) to the pool |
+| `SendGrant(grant)` | Pool | Delivers a [grant](#grant) to the graph |
+| `Dispatch(attempt)` | Graph | Offers the attempt to executors on its route. Repeating it for the same attempt is harmless |
+| `Undispatch(attempt)` | Graph | Withdraws an offer, if the host can. Cloudflare Queues cannot, which is safe because `Start` is refused |
+| `PushEvents(batch)` | Graph | Sends events to the sink, then returns `FeedAcked` or `FeedFailed` |
+
+A host may drop any command at any time, for example when its queue is full. The corresponding row has a `wake_at`, so the timer repeats the command.
+
+## Constants
+
+These values are part of the engine and cannot be configured.
+
+| Name | Value | Used for |
+|---|---|---|
+| `START_WINDOW` | 5 min | Time for an executor to start a granted attempt |
+| `DISPATCH_REPEATS` | 30 s, 90 s, 210 s after the grant | Repeating the dispatch of an attempt that has not started |
+| `LEASE` | 60 s | Time without a heartbeat after which a started attempt is lost |
+| `HEARTBEAT` | 20 s | Interval that executors are told to use |
+| `REPORT_REPEAT` | 10 s | Repeating a report that the pool has not confirmed |
+| `REPORT_DELAY` | 10 s | Maximum delay for a report that only confirms accepted slots |
+| `OFFER_REPEAT` | 30 s | Repeating a grant that the graph has not confirmed |
+| `SLOT_MARGIN` | 2 min | Extra lifetime of a slot in the pool |
+| `ACCEPT_MARGIN` | 1 min | How much of that margin must remain when a graph accepts a slot |
+| `MAX_ATTEMPTS` | 1,000 | Started attempts in one generation |
+| `WAITING_CAP` | 1,000 | Maximum waiting tasks reported for a class |
+| `FOLLOW_UP_ROWS` | 1,000 | Changed rows after which follow-ups move to the next transaction |
+| `PUSH_TIMEOUT` | 60 s | Repeating an unanswered push of events |
+
+The margins cover delayed messages and clock skew. A slot is safe as long as the clocks of two units differ by less than one minute.
+
+## Graph
+
+### Identity
+
+A graph is identified by its namespace, its ID, and its **incarnation**. The incarnation is the time when the graph was created, in milliseconds, or the time of the last [recovery from a backup](operations.md#restoring-a-backup) if later. It increases whenever the same ID starts over, so messages and run tokens from an earlier graph with the same ID are recognized and rejected.
+
+Within a graph:
+
+- A task has a permanent number, `task_no`, assigned in submission order. Ready tasks in the same class are served in `task_no` order. A number is never reused, even when a task is removed and added again.
+- An attempt has a number unique within the graph, taken from `graph.next_attempt`.
+- The **generation** of a task is the revision of the graph that last made the task run. It increases with every such amendment, though it can skip numbers. Because revisions are never repeated, the combination of graph, task key, and generation is unique even if a key is removed and added again.
+
+### Events
+
+| Event | Source |
+|---|---|
+| `Submit`, `Amend`, `Cancel`, `Delete` | [Client API](protocol.md#client-api) |
+| `AckEvents` | Client API |
+| `Start`, `Heartbeat`, `Complete`, `Inputs` | [Executor API](protocol.md#executor-api) |
+| `Grant` | A pool |
+| `FeedAcked`, `FeedFailed` | The host, after a push |
+| `Timer` | The host, when the earliest `wake_at` has passed |
+| `Resolve(task)`, `Settle`, `BuildReport(pool)` | Follow-ups |
+| `Recover` | The operator, after restoring a backup |
+
+### Shared steps
+
+The transitions below refer to these steps by name.
+
+**touch(pool, now or later).** Records a change for the pool and increases `pool_link.seq` by one. *Now* adds a `BuildReport` for this transaction. *Later* sets `pool_link.wake_at` to `now + REPORT_DELAY` unless it is already set. Two changes can wait: accepting a slot, because the pool already counts it as used, and a `ready` task that finishes without needing one.
+
+**release(slot, outcome).** Does nothing if the slot is already released. Otherwise runs touch(pool, now), stores `released_seq = pool_link.seq` and the outcome in the slot, and clears its `wake_at`. The row stays until the pool confirms that sequence number.
+
+**supersede(task).** Ends the current attempt, if there is one, because its result is no longer wanted:
+
+- An attempt that has not started becomes `superseded`. Its slot is released as `unused`, and the attempt is withdrawn with `Undispatch`.
+- A started attempt becomes `superseded`, but its executor may still be working. The slot stays in use with `wake_at = lease_until` and is released when the executor reports or the lease ends, whichever comes first.
+
+**become ready(task).** Sets the state to `ready`, clears `wake_at`, sets `ready_at` to `now` if it is null, and runs touch(pool, now).
+
+**finish(task, state).** Runs once for each generation of a task:
+
+1. If the task was `ready`, touch(pool, later).
+2. Store the state, clear `wake_at`, decrease `graph.open_tasks`, and append the task's event.
+3. For each `blocked` dependent, decrease `deps_left`. If it reaches zero, set `wake_at = now` and return `Resolve` for it.
+
+**retry or fail(task, class).** Runs when the current started attempt ends without a result:
+
+1. For `transient`, `permanent`, and `lost`, increase `tries`.
+2. If the class is `permanent`, if the class is counted and `tries` has reached `max_tries`, or if `attempts` has reached `MAX_ATTEMPTS`, finish the task as `failed` with this class and message.
+3. Otherwise, if the class is `operator`, the task becomes ready again.
+4. Otherwise, the state becomes `retry_wait` with `wake_at = now + delay`. The delay is the larger of `retry_after_ms` and a random duration between zero and `min(60 s, 1 s × 2^(attempts − 1))`.
+
+### Submit and amend
+
+A submission is an amendment of an empty graph with revision 0. Both follow the same steps, and a request that fails in steps 1 to 3 changes nothing.
+
+1. **Check for deletion.** If the graph is `deleting`, a submission replies `graph_deleting` and an amendment replies `not_found`.
+2. **Recognize a repeated request.** The `revision` table stores the request hash for each revision. If `base_revision + 1` exists and matches this request's hash, reply with the current revision and `replayed: true`. If it exists with a different hash, or if `base_revision` is higher than the current revision, reply `revision_conflict`. For a submission, `base_revision` is 0 and the error is `graph_exists`. Otherwise, if the graph is `canceled`, reply `graph_canceled`.
+3. **Validate the resulting graph.** Every removed or rerun key exists, no key appears twice in `put` or in both `put` and `remove`, every dependency exists, there is no cycle, and the [limits](protocol.md#limits) hold. The host has already checked that the pools and the sink exist.
+4. **Remove tasks.** For each removed task, supersede the current attempt, touch the pool if the task was `ready`, and delete the task's rows in `task`, `task_body`, `edge`, and `attempt`.
+5. **Store new and changed tasks.** A new task gets the next `task_no`. If a `ready` task changes its pool or class, touch both pools now. An attempt that is already granted or running keeps the slot it has.
+6. **Find the affected tasks.** These are all new tasks, all tasks whose `spec_hash` changed, all tasks in `rerun`, and every task that depends on any of them directly or indirectly.
+7. **Reset the affected tasks.** For each affected task, supersede the current attempt and touch the pool if the task was `ready`. Then set `state = blocked`, `generation` to the new revision, `tries = 0`, and `attempts = 0`, and clear `ready_at`, `wake_at`, and `inputs_hash`. For tasks in `rerun`, also clear `result_hash`.
+8. **Count dependencies.** For each affected task, set `deps_left` to the number of unfinished dependencies. If it is zero, set `wake_at = now` and return `Resolve` in `task_no` order.
+9. Increase `revision`, store the request hash, set the graph to `active`, clear `settled_at`, and recompute `open_tasks`.
+
+An amendment that affects no tasks, such as a priority change on a settled graph, still ends with a new `graph.settled` event. The application can therefore wait for that event after every amendment.
+
+### Resolve
+
+`Resolve` runs when a task's last dependency finishes, loading the state and result digest of each dependency.
+
+| Condition | Result |
+|---|---|
+| The task is no longer `blocked`, or `deps_left` is not zero | Nothing |
+| A dependency with the condition `succeeded` did not succeed | finish(`skipped`). The event names the first such dependency in key order |
+| `inputs_hash` equals `result_hash` | finish(`succeeded`) with the stored result and `reused: true` |
+| Otherwise | Store `inputs_hash`; the task becomes ready |
+
+A task is skipped only after all of its dependencies have finished, so the outcome does not depend on the order in which they finish.
+
+### Settle
+
+If the graph is `active` and `open_tasks` is zero, the state becomes `settled`, `settled_at` is set, and `graph.settled` is appended.
+
+If the graph is `deleting`, no slot is in use, and every `pool_link` has `acked_seq = seq`, delete all rows of the graph.
+
+### Build a report
+
+`BuildReport(pool)` counts the `ready` tasks of each class, up to `WAITING_CAP`, reads the slots of that pool, and returns `SendReport` with the current `seq`. It sets `pool_link.wake_at = now + REPORT_REPEAT`, so the report is repeated until the pool confirms it.
+
+### Accept a grant
+
+A [grant](#grant) lists the slots that a pool offers to the graph.
+
+1. If the graph does not exist, or if the incarnation in the grant is older, reply [`Gone`](#gone) and stop.
+2. If the grant's `acked_seq` is higher than the stored value, update `acked_seq` and delete released slots with `released_seq ≤ acked_seq`. If `acked_seq` now equals `seq`, clear `pool_link.wake_at`.
+3. Process the offers in slot-number order. Ignore any offer whose slot number is not higher than `pool_link.last_slot`; otherwise update `pool_link.last_slot` to that number. Because pools number slots in increasing order, this filters out duplicate and late offers, including offers for slots that were used and forgotten long ago.
+4. Release the slot as `unused` if the graph is not `active`, if no task for this pool and class is `ready`, or if `now + START_WINDOW + max_attempt_ms + ACCEPT_MARGIN` is later than the slot's expiry.
+5. Otherwise, pick the `ready` task in that pool and class with the lowest `task_no`. Create a `granted` attempt with `lease_until = now + START_WINDOW`, store the slot, set the task to `granted` with `wake_at = now + 30 s`, run touch(pool, later), and return `Dispatch`.
+
+### Start, heartbeat and complete
+
+The host verifies the [run token](#run-tokens) before creating any of these events. An attempt that no longer exists because its task was removed or the graph was deleted is treated as over.
+
+**Start:**
+
+| Attempt | Result |
+|---|---|
+| `granted`, before `lease_until` | The attempt and the task become `running`. Store `executor` and `started_at`, set `deadline = now + max_attempt_ms` and `lease_until = min(now + LEASE, deadline)`, set the task's `wake_at` to `lease_until`, increase `attempts`, and return `Undispatch` |
+| `running` with the same executor, before `lease_until` | Nothing changes. The reply is the same, with the remaining times |
+| `running` with another executor | `already_started` |
+| Anything else | `attempt_over` |
+
+**Heartbeat:** if the attempt is `running`, belongs to this executor, and has not reached `lease_until`, set `lease_until = min(now + LEASE, deadline)` and the task's `wake_at` to the same time. Otherwise, reply `attempt_over`. A superseded attempt gets this reply, which is how executors learn to stop.
+
+**Inputs:** if the attempt is `running`, return one page of the task's dependencies in key order, with their states, results, and errors. Otherwise, reply `attempt_over`. Dependencies cannot change while the attempt is running, because any amendment that affects them also supersedes the attempt.
+
+**Complete:**
+
+| Attempt | Report | Result |
+|---|---|---|
+| Not started, or started by another executor | Any | `not_started` |
+| `succeeded` | Success | `accepted: true`, nothing changes |
+| `failed` | Failure | `accepted: true`, nothing changes |
+| `running` or `lost`, in the current generation, and the task is not finished | Success | Accept, as described below |
+| `running` and current | Failure | The attempt becomes `failed`, the slot is released with the class, and retry or fail runs |
+| Anything else | Any | `accepted: false` with a reason. If the attempt still holds a slot, release it with the reported outcome |
+
+Accepting a success stores the result, its digest, and `result_hash = inputs_hash`. If another attempt of the task is current, it is superseded. The accepted attempt becomes `succeeded`, its slot is released if it still holds one, and the task is finished as `succeeded`.
+
+The reasons for a refusal are `task_finished`, `superseded` (a newer generation exists), `graph_canceled`, and `attempt_over` (a failure of an attempt that is no longer current).
+
+### Timer
+
+The timer handles all rows whose `wake_at` has passed, at most 1,000 per transaction.
+
+| Row | Action |
+|---|---|
+| Task `blocked` | `Resolve` |
+| Task `granted`, before `lease_until` | `Dispatch` again and set `wake_at` to the next time in `DISPATCH_REPEATS`, or to `lease_until` after the last one |
+| Task `granted`, `lease_until` reached | The attempt becomes `lost`, the slot is released as `unused`, `Undispatch` is returned, and the task becomes ready. No try is counted |
+| Task `running`, `lease_until` reached | The attempt becomes `lost`, the slot is released as `lost`, and retry or fail runs with `lost` |
+| Task `retry_wait` | The task becomes ready |
+| Slot of a superseded attempt | Release it as `lost` |
+| `pool_link` | `BuildReport` |
+| `feed_wake_at` of the graph | `PushEvents`; see [Event feed](#event-feed) |
+| Graph `settled` or `canceled`, all events acknowledged, `settled_at + retain_ms` reached | The same as [Delete](#cancel-and-delete) |
+
+### Cancel and delete
+
+**Cancel** changes an `active` graph only. Every unfinished task is superseded and becomes `canceled` in one transaction. The graph becomes `canceled`, `settled_at` is set, and one `graph.canceled` event is appended. Canceled tasks have no events of their own.
+
+**Delete** is refused with `graph_active` while the graph is `active`. Otherwise, the graph becomes `deleting`, `feed_wake_at` is cleared, and every pool is touched now. `Settle` erases the rows once all slots are released and all pools have confirmed the final report. Until then, the graph appears deleted to clients, and submitting the same ID returns `graph_deleting`.
+
+### Event feed
+
+Events are numbered from 1 in each graph. An event stays in the table until it is acknowledged.
+
+- Appending an event to a graph with a sink sets `feed_wake_at = now` if it is null.
+- When the feed is due and unacknowledged events exist, return `PushEvents` with the first 100 events or 1 MiB, whichever is less, and set `feed_wake_at = now + PUSH_TIMEOUT`. Only one batch is in flight at a time.
+- `FeedAcked(seq)` deletes the events up to `seq`, sets `feed_tries` to zero, and sets `feed_wake_at` to `now` if more events are waiting, or clears it otherwise.
+- `FeedFailed` increases `feed_tries` and sets `feed_wake_at` to `now` plus `min(5 min, 1 s × 2^feed_tries)`, multiplied by a random factor between 0.5 and 1.
+
+A graph without a sink never pushes. `AckEvents` from the client has the same effect as `FeedAcked`.
+
+### Recover
+
+`Recover` runs once for each graph after a backup is restored. It sets the incarnation to `now`, marks every `granted` or `running` attempt as `lost`, makes the tasks of those attempts ready without counting a try, deletes all slots, and sets `seq = 1`, `acked_seq = 0`, and `last_slot = 0` in every `pool_link`, making each link due immediately. Unacknowledged events are pushed again under the new incarnation.
+
+## Pool
+
+### Events
+
+| Event | Source |
+|---|---|
+| `Configure`, `Stop`, `Resume` | [Pool API](protocol.md#pool-api) |
+| `Report` | A graph |
+| `Gone` | A graph, in reply to a grant |
+| `Timer` | The host |
+| `Recover` | The operator, after restoring a backup |
+
+Every event ends with [Allocate](#allocate). Each graph that receives a new offer gets a `SendGrant` with all of its open offers.
+
+### Apply a report
+
+1. If the report's incarnation is older than the stored one, ignore the report. If it is newer, delete all rows from the older incarnation.
+2. If `seq` is not higher than the stored value, change nothing. Still send the reply below, because the previous one may have been lost.
+3. For each released slot still recorded for this graph, delete the slot and apply its [outcome](#outcomes). Unknown slots were already handled.
+4. For each held slot, clear `offered` and `wake_at`. Delete slots of this graph that are neither offered nor held.
+5. Replace the graph's demand. `since` keeps its value while a class has waiting tasks and is set to `now` when waiting tasks appear.
+6. Run Allocate and reply with a grant for this graph.
+7. If the report is marked `closed`, delete all rows of the graph.
+
+### Allocate
+
+The pool's state determines how many slots may be handed out. `used` is the number of existing slots, whether offered or held.
+
+| State | Free slots |
+|---|---|
+| `open` | `working − used` |
+| `probing` | One, if `working − used` is at least one and no slot numbered `epoch_slot` or higher exists. Otherwise none |
+| `tripped`, `stopped` | None |
+
+Then, for each class from 0 to 9:
+
+1. Compute the number of slots that must stay free: the sum of `max(0, reserved − used in that class)` across all more urgent classes. Skip this step while `probing`.
+2. While more slots are free than must stay free, choose a graph. A graph qualifies if its waiting tasks in this class outnumber its open offers in this class. Take the owner with the lowest `turn`, then the graph with the oldest `since`, then the lowest graph ID in byte order.
+3. Create a slot numbered `next_slot` with `offered = 1`, `wake_at = now + OFFER_REPEAT`, and `expires_at = now + START_WINDOW + max_attempt_ms + SLOT_MARGIN`. Set the owner's `turn` to `next_turn`, and increment `next_slot` and `next_turn`.
+
+`owner_turn` has one row per owner with waiting tasks. A newly waiting owner gets `next_turn`, placing it at the end of the line, and its row is deleted once it has no tasks waiting. New owners can therefore never delay an owner that is already waiting.
+
+### Outcomes
+
+Outcomes adjust how many slots the pool hands out. State changes apply only to slots numbered `epoch_slot` or higher. Whenever the pool's state changes, `epoch_slot` is set to `next_slot`, so outcomes from attempts granted before the change cannot stop a pool that was just resumed.
+
+| Outcome | Capacity | State |
+|---|---|---|
+| `succeeded` | | `failures = 0`. `probing` becomes `open` |
+| `transient` | | `probing` becomes `open` with `failures = 0`; otherwise nothing |
+| `throttled` | If the last reduction was at least 5 s ago, `working = max(1, floor(working × 0.7))`, but never more than `capacity`. Set `recover_at = now + 30 s` in either case | As for `succeeded` |
+| `unavailable` | | `failures` increases. At 10, or while `probing`, the pool becomes `tripped` until `now + min(5 min, 30 s × 2^(failures − 10))` |
+| `permanent` | | As for `succeeded` |
+| `operator` | | The pool becomes `stopped` |
+| `lost`, `unused` | | Nothing. While `probing`, another trial slot can be granted |
+
+While a pool is `stopped`, outcomes do not change its state.
+
+### Pool timer
+
+| Condition | Action |
+|---|---|
+| A slot has reached `expires_at` | Delete it |
+| An offered slot has reached `wake_at` | Send the grant again and set `wake_at = now + OFFER_REPEAT` |
+| `tripped` and `state_until` reached | The pool becomes `probing` |
+| `recover_at` reached | Increase `working` by `ceil(capacity / 20)`, up to `capacity`. Set `recover_at = now + 30 s`, or clear it if `capacity` is reached |
+
+### Configure, stop and resume
+
+**Configure** stores the settings. A lower capacity applies at once: `working` is reduced to it, and no new slots are handed out until enough are returned. A higher capacity applies at once unless the pool is recovering from throttling, in which case `working` continues to rise in steps. A new `max_attempt_ms` or `route` applies to slots granted afterwards.
+
+**Stop** makes the pool `stopped`. **Resume** makes it `open` with `failures = 0`. Neither changes `working`.
+
+**Recover** deletes all slots, demand, graphs, and turns. Graphs report again when they recover.
+
+## Internal messages
+
+Graphs and pools exchange three JSON messages. Each message carries the full current state rather than a delta, so the next message repairs a lost one and duplicate messages have no effect. Times are absolute, in milliseconds since the Unix epoch.
+
+These messages are not part of the public protocol. A release understands the messages of the previous release, and a new field stays optional for one release.
+
+### Report
+
+From a graph to a pool:
+
+```json
+{
+  "v": 1,
+  "graph": { "namespace": "press", "id": "book-9", "incarnation": 1798243200000 },
+  "pool": "render-api",
+  "owner": "user-42",
+  "seq": 18,
+  "waiting": { "2": 140 },
+  "held": [71, 72],
+  "released": [{ "slot": 70, "outcome": "succeeded" }],
+  "closed": false
+}
+```
+
+`waiting` counts the `ready` tasks in each class, up to 1,000. `held` lists all slots in use, and `released` lists all slots whose release the pool has not yet confirmed. `closed` is true if the graph is being deleted and holds no slots from this pool.
+
+### Grant
+
+From a pool to a graph:
+
+```json
+{
+  "v": 1,
+  "graph": { "namespace": "press", "id": "book-9", "incarnation": 1798243200000 },
+  "pool": "render-api",
+  "acked_seq": 18,
+  "route": "render-workers",
+  "max_attempt_ms": 600000,
+  "offers": [{ "slot": 73, "class": 2, "expires_at": 1798244220000 }]
+}
+```
+
+`acked_seq` is the sequence number of the last report that the pool applied. `offers` lists every slot that the graph has not confirmed yet.
+
+### Gone
+
+Sent in reply to a grant when the target graph does not exist or has a newer incarnation. The pool deletes all rows for that graph up to the incarnation in the message.
+
+```json
+{ "v": 1, "graph": { "namespace": "press", "id": "book-9", "incarnation": 1798243200000 } }
+```
+
+### Typical exchange
+
+```
+executor          graph                              pool
+   │  complete      │                                  │
+   ├───────────────▶│ task 1 done, slot 70 released    │
+   │                ├─ report 18: released 70 ────────▶│ slot 70 free
+   │                │◀──────── grant: acked 18, 73 ────┤ slot 73 offered
+   │◀── dispatch ───┤ task 2 gets slot 73              │
+   │  start         │                                  │
+   ├───────────────▶│                                  │
+   │                ├─ report 19: held 73 ────────────▶│ offer confirmed
+```
+
+Report 19 may wait up to ten seconds. If another task finishes in the meantime, one report covers both changes, so a busy graph sends about one report for each finished task.
+
+## Byte formats
+
+Hashes and run tokens use a single encoding for field lists. Each field is written as its byte length (a 32-bit big-endian integer) followed by its content. A missing value is written as length `0xFFFFFFFF` with no content. Integers are 64-bit big-endian, and text is UTF-8.
+
+### Hashes
+
+All hashes in the table are SHA-256 over a field list. The digest of a result is the SHA-256 of its exact bytes, or the value that the executor supplied. Every stored value has 33 bytes: the version `0x01`, then the digest.
+
+| Hash | Fields in order |
+|---|---|
+| `spec_hash` | `stepwell.spec.1`, kind, payload bytes, then for each dependency in key order: key, condition code |
+| `inputs_hash` | `stepwell.inputs.1`, the 33 bytes of `spec_hash`, then for each dependency in key order: key, state code, result digest or missing |
+| Request hash of a submission | `stepwell.submit.1`, owner, sink or missing, `retain_ms`, then for each task in order: key, pool, class, `max_tries`, `spec_hash` |
+| Request hash of an amendment | `stepwell.amend.1`, `base_revision`, then for each task in `put`: `put`, key, pool, class, `max_tries`, `spec_hash`; for each key in `remove`: `remove`, key; for each key in `rerun`: `rerun`, key |
+
+Codes, classes, and counts are integer fields. The codes are listed in [storage.md](storage.md#encoding). Key order is byte order. A dependency's digest is present only if the dependency succeeded.
+
+Payload bytes are hashed verbatim as received. Two payloads that differ only in whitespace produce different hashes, which can cause an unnecessary run but never an incorrect reuse.
+
+### Run tokens
+
+A run token proves that the caller received a specific attempt. It is computed when needed and never stored.
+
+```
+swr_<key number>_<incarnation>_<base64url without padding of HMAC-SHA256(key, fields)>
+fields: stepwell.run.1, namespace, graph ID, incarnation, task key, attempt
+```
+
+An executor request names the namespace, the graph, the task, and the attempt, and the token itself carries the incarnation. The host can therefore verify a token without reading storage. It passes the incarnation along with the event, and the graph treats any attempt from another incarnation as over.
+
+The signing key is one of the engine's [secrets](operations.md#secrets). `attempt.token_key` records its key number, so repeated dispatches produce the same token even after a new key is added.
+
+### Test vectors
+
+An implementation has to reproduce these values. Stored hashes are shown in hexadecimal, including the version byte.
+
+The field list of the first row, before hashing:
+
+```
+0000000f7374657077656c6c2e737065632e31 0000000672656e646572 0000000a7b2270616765223a317d
+```
+
+| Value | Input | Result |
+|---|---|---|
+| `spec_hash` A | Kind `render`, payload `{"page":1}`, no dependencies | `017d54ddb94e9d0b191a2ecc7e793fde3fc8357a80449c46c69f3f2e52194d983e` |
+| `spec_hash` B | Kind `bind`, payload `{"format":"pdf"}`, depends on `page-1/render` with the condition `settled` | `0187afc7f10aa2fe26fcc24c16cd6dcefe5b21f6683cd2b9745706e130f2089e09` |
+| Result digest | `{"ref":"pages/1.png"}` | `0101a4693341b47c4e8fdfe45b14fc9374e132fd7066fdfca1f227967883aba276` |
+| `inputs_hash` of B | `page-1/render` succeeded with the digest above | `017e2e560818da3ad6c9fe97a346b402b663eaa685931a9747538528d0e7979479` |
+| `inputs_hash` of B | `page-1/render` failed | `014baeaeed7438e91608bbd58a155383630c5c5bfecdaa0252965446c1efa371e4` |
+| Submission | Owner `user-42`, sink `app`, `retain_ms` 604800000, then task A `page-1/render` in pool `render-api` and task B `book` in pool `cpu`, both with class 2 and `max_tries` 5 | `012ed1cb62c1531b5f05ef09c65e4146feb1e1c86bb882b6c68fa67be71eec6e79` |
+| Amendment | `base_revision` 1, `put` of task A with class 0, `rerun` of `book` | `013b3c09bac8953c8948bef1e828cc5cfad2c208eca75b5a848c82ba0d55f46c1b` |
+
+The run token for namespace `press`, graph `book-9`, incarnation 1798243200000, task `page-1/render`, and attempt 311, signed with key 1, whose 32 bytes are `00 01 02 … 1f`:
+
+```
+swr_1_1798243200000_3OQHUtV2n0o8CIYBPQDETDm4LmhQelxvOy6C7h5ytDA
+```

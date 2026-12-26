@@ -1,0 +1,33 @@
+min_version = "2026.10.0"
+
+# Rust is pinned in rust-toolchain.toml, which rustup reads for every cargo command.
+[tools]
+node = "26.13.1"
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
+
+[tasks.fmt]
+description = "Format Rust sources"
+run = "cargo fmt --all"
+
+[tasks."check:docs"]
+description = "Verify relative Markdown links and heading anchors"
+run = "node scripts/docs-links.mjs"
+
+[tasks."check:workflows"]
+description = "Validate GitHub Actions workflows with actionlint"
+run = "actionlint"
+
+[tasks."check:rust"]
+description = "Format-check, lint, test and document every crate, and build the wasm32 crates"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+  "cargo test --workspace --all-features --locked",
+  "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked",
+  "cargo check -p stepwell -p stepwell-cloudflare --target wasm32-unknown-unknown --locked",
+]
+
+[tasks.check]
+description = "Run every check enforced in CI"
+depends = ["check:docs", "check:workflows", "check:rust"]

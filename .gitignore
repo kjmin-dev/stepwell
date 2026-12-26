@@ -1,0 +1,4 @@
+/target/
+/.mise/
+/mise.local.toml
+.DS_Store
