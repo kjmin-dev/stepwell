@@ -50,6 +50,7 @@ fn types() -> BTreeMap<&'static str, Check> {
         ("events.response", check::<EventList>),
         ("graph.response", check::<GraphView>),
         ("graphs.response", check::<GraphList>),
+        ("heartbeat.request", check::<Heartbeat>),
         ("heartbeat.response", check::<Lease>),
         ("info.response", check::<Info>),
         ("inputs.response", check::<Inputs>),

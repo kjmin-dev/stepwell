@@ -68,10 +68,13 @@ CREATE INDEX task_ready ON task (pool_id, class, task_no) WHERE state = 1;
 CREATE INDEX task_wake ON task (wake_at) WHERE wake_at IS NOT NULL;
 
 CREATE TABLE task_body (
-  task_no INTEGER PRIMARY KEY,
-  payload BLOB    NOT NULL,
-  result  BLOB,
-  error   TEXT
+  task_no               INTEGER PRIMARY KEY,
+  payload               BLOB    NOT NULL,
+  result                BLOB,
+  error                 TEXT,
+  checkpoint            BLOB,
+  checkpoint_generation INTEGER,
+  checkpoint_no         INTEGER
 ) STRICT;
 
 CREATE TABLE edge (

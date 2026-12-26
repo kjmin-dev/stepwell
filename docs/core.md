@@ -203,7 +203,9 @@ The host verifies the [run token](#run-tokens) before creating any of these even
 | `running` with another executor | `already_started` |
 | Anything else | `attempt_over` |
 
-**Heartbeat:** if the attempt is `running`, belongs to this executor, and has not reached `lease_until`, set `lease_until = min(now + LEASE, deadline)` and the task's `wake_at` to the same time. Otherwise, reply `attempt_over`. A superseded attempt gets this reply, which is how executors learn to stop.
+The reply contains the task's checkpoint if its generation is the current one.
+
+**Heartbeat:** if the attempt is `running`, belongs to this executor, and has not reached `lease_until`, set `lease_until = min(now + LEASE, deadline)` and the task's `wake_at` to the same time. Otherwise, reply `attempt_over`. A superseded attempt gets this reply, which is how executors learn to stop. If the heartbeat was accepted and carries a checkpoint, store it unless the task has a checkpoint of this generation with the same or a higher number.
 
 **Reading inputs** changes nothing, so it is a query and not an event. It needs the same token and the same `executor` as `Complete`. If the attempt is `running`, return one page of the task's dependencies in key order, with their states, results, and errors. Otherwise, reply `attempt_over`. Dependencies cannot change while the attempt is running, because any amendment that affects them also supersedes the attempt.
 
@@ -217,6 +219,8 @@ The host verifies the [run token](#run-tokens) before creating any of these even
 | `running` or `lost`, in the current generation, and the task is not finished | Success | Accept, as described below |
 | `running` and current | Failure | The attempt becomes `failed`, the slot is released with the class, and retry or fail runs |
 | Anything else | Any | `accepted: false` with a reason. If the attempt still holds a slot, release it with the reported outcome |
+
+Finishing a task as `succeeded` or `failed` here deletes its checkpoint.
 
 Accepting a success stores the result, its digest, and `result_hash = inputs_hash`. If another attempt of the task is current, it is superseded. The accepted attempt becomes `succeeded`, its slot is released if it still holds one, and the task is finished as `succeeded`.
 

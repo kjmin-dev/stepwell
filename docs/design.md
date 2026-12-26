@@ -48,6 +48,7 @@ It is built for workloads where:
 | Task | A unit of work with a key, a `kind`, and an opaque payload that the engine never inspects |
 | Generation | The revision of the graph that last made the task run. It increases each time an amendment forces the task to run again |
 | Incarnation | The time at which a graph was created. It tells apart graphs that used the same ID one after the other |
+| Checkpoint | A small value that an attempt saves for the next attempt of the same generation |
 | Attempt | One execution of a task, authorized by a secret run token; some failed or unstarted attempts do not count as a try |
 | Lease | The deadline by which a started attempt must send a heartbeat or report its outcome |
 | Pool | A shared resource with a concurrency limit |
@@ -253,7 +254,7 @@ Two limits end a task that never succeeds:
 | Events match committed transitions and arrive in order within each graph | Events are delivered at most once |
 | Pool capacity limits hold while executors meet their [obligations](protocol.md#obligations-of-an-executor) | Capacity limits hold for executors that violate those obligations |
 
-If an external service finishes a request but the connection drops before the response arrives, the next attempt will repeat the call. If the service recognizes repeated requests by a key, executors should derive that key from the graph, its incarnation, the task, and the generation, which all attempts of a generation share. The SDK does this with [`idempotency_key`](sdk.md#executor).
+If an external service finishes a request but the connection drops before the response arrives, the next attempt will repeat the call. If the service recognizes repeated requests by a key, executors should derive that key from the graph, its incarnation, the task, and the generation, which all attempts of a generation share. The SDK does this with [`idempotency_key`](sdk.md#executor). For a long job at an external service, an executor saves the job's number as a [checkpoint](protocol.md#attempt-requests), and the next attempt waits for the same job.
 
 ## Recovery
 

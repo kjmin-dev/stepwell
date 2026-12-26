@@ -22,6 +22,8 @@ const errors = [
   ["forget that a graph waits after a retry", `${graph}/machine.rs`, "row.ready_at.get_or_insert(now);\n        let pool = row.pool_id.clone();\n        self.touch_now(&pool);", "row.ready_at.get_or_insert(now);"],
   ["count an attempt that nobody started", `${graph}/attempt.rs`, "self.work.delete_attempt(no, number);\n            self.become_ready(no);", "self.work.delete_attempt(no, number);\n            self.work.task_mut(no).tries += 1;\n            self.become_ready(no);"],
   ["keep attempts that nobody started", `${graph}/attempt.rs`, "self.work.delete_attempt(no, number);", "self.work.attempt_mut(no, number).state = AttemptState::Lost;"],
+  ["bring back an older checkpoint", `${graph}/attempt.rs`, "save.filter(|save| save.number > last)", "save.filter(|save| save.number > last || true)"],
+  ["use the checkpoint of an earlier generation", `${graph}/work.rs`, "(*generation == task.generation).then_some(", "(*generation == task.generation || true).then_some("],
   ["ignore max_attempts", `${graph}/attempt.rs`, "if is_final || attempts >= task.max_attempts {", "if is_final {"],
   ["count an interruption as a try", `${graph}/attempt.rs`, "task.tries += u32::from(class.is_try());", "task.tries += u32::from(class.is_try() || class == Outcome::Interrupted);"],
   ["keep released slots during a recovery", `${graph}/work.rs`, "self.first.push(Change::DeleteAllSlots);", ""],

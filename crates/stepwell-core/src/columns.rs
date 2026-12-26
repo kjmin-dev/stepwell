@@ -4,8 +4,8 @@
 use crate::graph::DepRow;
 use crate::hash::Hash;
 use crate::model::{
-    AttemptRow, AttemptState, Condition, EdgeRow, EventRow, GraphRow, GraphSlotRow, GraphState,
-    LinkRow, Outcome, PoolRow, PoolState, TaskRow, TaskState,
+    AttemptRow, AttemptState, Checkpoint, Condition, EdgeRow, EventRow, GraphRow, GraphSlotRow,
+    GraphState, LinkRow, Outcome, PoolRow, PoolState, TaskRow, TaskState,
 };
 use crate::{Bytes, Name};
 
@@ -229,6 +229,23 @@ pub fn task(row: &dyn Row) -> Read<TaskRow> {
         result_hash: optional_hash(row, 17, "task.result_hash")?,
         result_digest: optional_hash(row, 18, "task.result_digest")?,
     })
+}
+
+/// Converts the columns `checkpoint`, `checkpoint_generation` and `checkpoint_no`, which start at
+/// this position.
+///
+/// # Errors
+///
+/// Returns the name of a column whose value is invalid.
+pub fn checkpoint(row: &dyn Row, at: usize) -> Read<Option<Checkpoint>> {
+    let Some(value) = row.blob(at) else {
+        return Ok(None);
+    };
+    Ok(Some(Checkpoint {
+        value,
+        generation: number(row, at + 1, "task_body.checkpoint_generation")?,
+        number: number(row, at + 2, "task_body.checkpoint_no")?,
+    }))
 }
 
 /// Converts the columns [`ATTEMPT`].

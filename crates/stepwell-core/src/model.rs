@@ -293,6 +293,19 @@ pub struct BodyRow {
     pub result: Option<Bytes>,
     /// The JSON object of the last error.
     pub error: Option<Arc<str>>,
+    /// What unfinished attempts have saved.
+    pub checkpoint: Option<Checkpoint>,
+}
+
+/// A value that an attempt saves for the next attempt of the same generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// Generation that it belongs to.
+    pub generation: u32,
+    /// Position among the checkpoints of the generation. A lower number is older.
+    pub number: u32,
+    /// The exact JSON bytes.
+    pub value: Bytes,
 }
 
 /// A dependency between two tasks.

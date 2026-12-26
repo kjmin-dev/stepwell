@@ -46,6 +46,7 @@ After each step, the simulator checks the [invariants](design.md#invariants) and
 - A `granted` or `running` task has a current attempt in the same state, a slot in use, and a timer.
 - A slot in use belongs to a current attempt or has a `wake_at`.
 - `tries` and `attempts` of a task agree with its attempts and stay within `max_tries` and `max_attempts`.
+- An executor that starts an attempt gets the newest checkpoint of its generation that the engine has confirmed.
 - A `blocked` task without open dependencies has a `wake_at`, as does any unconfirmed pool link.
 - The number of executors actively working according to their own clocks never exceeds the highest capacity that the pool has had, because attempts that are already running may continue after a reduction. The simulator measures this directly on the simulated executors rather than deriving it from engine rows.
 - A pool grants no slots beyond its current limit. A `probing` pool at most doubles its trials, and only after all of them were held and a minute has passed. If it could add trials, it does so or has a timer.
@@ -73,6 +74,8 @@ In half of the runs, executors compute their results from the payload and inputs
 | Accept a grant of any age | Unit test |
 | Ignore the incarnation in the pool | Unit test |
 | Ignore `max_attempts` | Simulation |
+| Bring back an older checkpoint | Simulation |
+| Use the checkpoint of an earlier generation | Simulation |
 | Count an interruption as a try | Simulation |
 
 ### Reproducing a failure

@@ -121,6 +121,7 @@ The integer codes below are permanent, and retired codes are never reused.
 
 ### Columns that need an explanation
 
+- `task_body.checkpoint` holds what an attempt has saved for the next one. It is valid only if `checkpoint_generation` equals `task.generation`, so an amendment does not have to touch it. `checkpoint_no` orders the checkpoints of a generation.
 - `task` holds only scheduling columns, while payloads, results, and errors live in `task_body` so reading tasks for scheduling never touches large blobs.
 - `task.result_hash` records the `inputs_hash` that produced the stored result. When a later generation becomes ready with a matching `inputs_hash`, the engine reuses that result immediately without granting an attempt. A forced rerun sets this column to null, preventing reuse.
 - `graph.incarnation` distinguishes graphs that reuse the same ID. See [Identity](core.md#identity).

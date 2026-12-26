@@ -10,8 +10,8 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use futures_util::future::{Either, select};
 use stepwell_protocol::{
-    AttemptMessage, AttemptRequest, Complete, Completed, ErrorCode, Failed, Inputs, Lease, Outcome,
-    Started, Succeeded,
+    AttemptMessage, AttemptRequest, Checkpoint, Complete, Completed, ErrorCode, Failed, Heartbeat,
+    Inputs, Lease, Outcome, Started, Succeeded,
 };
 
 use crate::attempt::Signal;
@@ -23,6 +23,8 @@ use crate::{Attempt, Client, Error, Failure, MaybeSend, MaybeSync, Success, Tran
 const GRACE: Duration = Duration::from_secs(5);
 /// Time for which a report is repeated.
 const REPORT_FOR: Duration = Duration::from_mins(10);
+/// Time for which saving a checkpoint is repeated. The lease ends the attempt if this takes longer.
+const SAVE_FOR: Duration = Duration::from_mins(5);
 /// Time for which the start of an attempt is repeated.
 const START_FOR: Duration = Duration::from_secs(20);
 
@@ -70,6 +72,7 @@ where
 /// Reads inputs without knowing the type of the transport.
 pub(crate) trait Port: MaybeSend + MaybeSync {
     fn inputs(&self, cursor: Option<String>) -> BoxFuture<'_, Result<Inputs, Error>>;
+    fn save(&self, checkpoint: Checkpoint) -> BoxFuture<'_, Result<(), Error>>;
 }
 
 /// The requests of one attempt.
@@ -146,6 +149,28 @@ impl<T: Transport> Session<T> {
 }
 
 impl<T: Transport> Port for Session<T> {
+    fn save(&self, checkpoint: Checkpoint) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            let AttemptRequest {
+                task,
+                attempt,
+                token,
+                executor,
+            } = self.body();
+            let body = Heartbeat {
+                task,
+                attempt,
+                token,
+                executor,
+                checkpoint: Some(checkpoint),
+            };
+            let path = self.path("heartbeat");
+            let mut request = self.client.request("POST", path, Some(&body))?;
+            request.timeout = Duration::from_secs(10);
+            self.client.send(request, SAVE_FOR).await.map(drop)
+        })
+    }
+
     fn inputs(&self, cursor: Option<String>) -> BoxFuture<'_, Result<Inputs, Error>> {
         Box::pin(async move {
             let cursor =

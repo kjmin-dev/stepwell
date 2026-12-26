@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use stepwell_core::constants::{
-    DEFAULT_ATTEMPTS, DEFAULT_RETAIN, DEFAULT_TRIES, MAX_PAYLOAD, MAX_RETRY_AFTER,
+    DEFAULT_ATTEMPTS, DEFAULT_RETAIN, DEFAULT_TRIES, MAX_CHECKPOINT, MAX_PAYLOAD, MAX_RETRY_AFTER,
 };
-use stepwell_core::graph::{Amendment, Caller, Dependency, Event, Report, Submission, TaskSpec};
+use stepwell_core::graph::{
+    Amendment, Caller, Dependency, Event, Report, Save, Submission, TaskSpec,
+};
 use stepwell_core::hash::Hash;
 use stepwell_core::model::{Bytes, Condition, Millis, Outcome, TaskState};
 use stepwell_core::pool::{self, Settings};
@@ -292,6 +294,29 @@ fn report(outcome: wire::Outcome) -> Result<Report, ApiError> {
     }
 }
 
+fn checkpoint(checkpoint: &wire::Checkpoint) -> Result<Save, ApiError> {
+    let value = checkpoint.value.get();
+    if value.len() > MAX_CHECKPOINT {
+        return Err(ApiError::new(
+            ErrorCode::TooLarge,
+            format!(
+                "the checkpoint has {} bytes; the limit is {MAX_CHECKPOINT}",
+                value.len()
+            ),
+        ));
+    }
+    let numbers = 1..=i32::MAX.unsigned_abs();
+    if !numbers.contains(&checkpoint.number) {
+        return Err(ApiError::invalid(
+            "the number of a checkpoint has to be between 1 and 2147483647",
+        ));
+    }
+    Ok(Save {
+        number: checkpoint.number,
+        value: Bytes::from(value.as_bytes()),
+    })
+}
+
 impl Call {
     /// Checks a request.
     ///
@@ -444,9 +469,16 @@ impl Call {
                 event(graph, Event::Start(caller))
             }
             Endpoint::Heartbeat(graph) => {
-                let request: wire::AttemptRequest = decode(body)?;
-                let caller = caller(keys, namespace, &graph, &Claimed::from(&request))?;
-                event(graph, Event::Heartbeat(caller))
+                let request: wire::Heartbeat = decode(body)?;
+                let claimed = Claimed {
+                    task: &request.task,
+                    attempt: request.attempt,
+                    executor: &request.executor,
+                    token: &request.token,
+                };
+                let caller = caller(keys, namespace, &graph, &claimed)?;
+                let save = request.checkpoint.as_ref().map(checkpoint).transpose()?;
+                event(graph, Event::Heartbeat(caller, save))
             }
             Endpoint::Complete(graph) => {
                 let request: wire::Complete = decode(body)?;
