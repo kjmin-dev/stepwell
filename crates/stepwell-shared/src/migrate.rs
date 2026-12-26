@@ -1,6 +1,6 @@
 //! Creating and checking the schema.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use stepwell_core::columns::Row as _;
 
@@ -22,6 +22,10 @@ const MYSQL: &[&str] = &[
 ];
 /// Key of the lock that keeps two migrations apart.
 const LOCK: i64 = 74_007_401;
+/// How long a change of a table tries to get its lock.
+const LOCK_WAIT: Duration = Duration::from_mins(10);
+/// Time in which the running servers catch up before it tries again.
+const LOCK_PAUSE: Duration = Duration::from_secs(5);
 
 fn steps(schema: &str) -> impl Iterator<Item = String> {
     let lines = schema.lines().filter(|line| !line.starts_with("--"));
@@ -112,23 +116,7 @@ pub async fn migrate(options: &Options) -> Result<u32> {
                 count += 1;
                 continue;
             }
-            if is_postgres {
-                connection.raw("BEGIN").await?;
-                connection.raw_slow(&sql).await?;
-                connection.raw(&record).await?;
-                connection.raw("COMMIT").await?;
-            } else {
-                // MySQL commits after every change of the schema. The statements do nothing if
-                // their change exists already, except for new columns, which it adds all at once.
-                let is_done = match new_column(&sql) {
-                    Some((table, column)) => has_column(connection, table, column).await?,
-                    None => false,
-                };
-                if !is_done {
-                    connection.raw_slow(&sql).await?;
-                }
-                connection.raw(&record).await?;
-            }
+            change_schema(connection, &sql, &record).await?;
             count += 1;
         }
         let known = first_int(&connection.raw("SELECT schema_version FROM meta").await?);
@@ -160,6 +148,65 @@ async fn exists(connection: &mut Connection, table: &str) -> Result<bool> {
          WHERE table_schema = {schema} AND table_name = '{table}'"
     );
     Ok(first_int(&connection.raw(&sql).await?).unwrap_or(0) > 0)
+}
+
+/// Runs a step and records it.
+///
+/// A change of a table waits until no transaction uses the table, and all later statements wait
+/// behind it, also those of running servers. A backup can take hours. The step therefore gives up
+/// after a short time, lets the others go on, and tries again.
+async fn change_schema(connection: &mut Connection, sql: &str, record: &str) -> Result<()> {
+    let is_postgres = connection.is_postgres();
+    let changes_table = sql.starts_with("ALTER TABLE");
+    let wait = match (is_postgres, changes_table) {
+        (true, true) => "SET LOCAL lock_timeout = '2s'",
+        (true, false) => "SET LOCAL lock_timeout = 0",
+        (false, true) => "SET SESSION lock_wait_timeout = 2",
+        (false, false) => "SET SESSION lock_wait_timeout = DEFAULT",
+    };
+    let started = Instant::now();
+    loop {
+        let result = if is_postgres {
+            async {
+                connection.raw("BEGIN").await?;
+                connection.raw(wait).await?;
+                connection.raw_slow(sql).await?;
+                connection.raw(record).await?;
+                connection.raw("COMMIT").await.map(drop)
+            }
+            .await
+        } else {
+            async {
+                connection.raw(wait).await?;
+                // MySQL commits after every change of the schema. The statements do nothing if
+                // their change exists already, except for new columns, which it adds all at once.
+                let is_done = match new_column(sql) {
+                    Some((table, column)) => has_column(connection, table, column).await?,
+                    None => false,
+                };
+                if !is_done {
+                    connection.raw_slow(sql).await?;
+                }
+                connection.raw(record).await.map(drop)
+            }
+            .await
+        };
+        match result {
+            Err(Error::Conflict(_)) if changes_table && started.elapsed() < LOCK_WAIT => {
+                if is_postgres {
+                    connection.raw("ROLLBACK").await?;
+                }
+                tokio::time::sleep(LOCK_PAUSE).await;
+            }
+            Err(Error::Conflict(message)) if changes_table => {
+                return Err(Error::Unavailable(format!(
+                    "a long transaction, for example a backup, uses a table that has to change; \
+                     run the migration again when it has ended: {message}"
+                )));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// The table and the first column that a step adds.

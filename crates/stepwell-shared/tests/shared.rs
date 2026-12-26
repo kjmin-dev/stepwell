@@ -1,6 +1,7 @@
 //! Tests on real databases. `STEPWELL_TEST_DATABASES` contains their addresses, separated by
 //! commas and without the name of a database. `scripts/databases.yaml` starts them in containers.
 
+use mysql_async::prelude::Queryable;
 use stepwell_core::constants::{MAX_PAYLOAD, PAGE_BYTES};
 use stepwell_core::graph::{self, Graph, TaskSpec};
 use stepwell_core::memory::{Committed, GraphData, PoolData};
@@ -183,6 +184,82 @@ async fn a_migration_can_be_repeated_and_run_twice_at_once() {
     }
 }
 
+/// Removes everything that the second version has added.
+async fn downgrade(options: &Options) {
+    for sql in [
+        "ALTER TABLE pool DROP COLUMN rate_slots, DROP COLUMN rate_ms, DROP COLUMN rate_until",
+        "DROP TABLE pool_rate",
+        "ALTER TABLE task DROP COLUMN delay_ms",
+        "DELETE FROM migration WHERE version = 2",
+        "UPDATE meta SET schema_version = 1",
+    ] {
+        execute(&options.url, sql).await;
+    }
+}
+
+/// Reads tables in a transaction that stays open, like a backup.
+enum LongRead {
+    Postgres(tokio_postgres::Client),
+    Mysql(mysql_async::Conn),
+}
+
+impl LongRead {
+    async fn begin(options: &Options) -> Self {
+        let sql = "BEGIN; SELECT count(*) FROM pool; SELECT count(*) FROM task";
+        if options.url.starts_with("mysql") {
+            let mut connection = mysql_async::Conn::from_url(&options.url).await.unwrap();
+            for sql in sql.split("; ") {
+                connection.query_drop(sql).await.unwrap();
+            }
+            return Self::Mysql(connection);
+        }
+        let connected = tokio_postgres::connect(&options.url, tokio_postgres::NoTls).await;
+        let (client, connection) = connected.unwrap();
+        tokio::spawn(connection);
+        client.batch_execute(sql).await.unwrap();
+        Self::Postgres(client)
+    }
+
+    async fn end(self) {
+        match self {
+            Self::Postgres(client) => client.batch_execute("COMMIT").await.unwrap(),
+            Self::Mysql(mut connection) => connection.query_drop("COMMIT").await.unwrap(),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_migration_that_waits_for_a_backup_does_not_stop_the_servers() {
+    let run = async |server: String| {
+        let options = create(&server).await;
+        migrate(&options).await.unwrap();
+        let id = UnitId::pool(name("n"), name("p"));
+        let shared = Shared::new(&options).unwrap();
+        let event = [pool::Event::Resume];
+        shared.transact::<Pool>(&id, &event, 1, 1).await.unwrap();
+        downgrade(&options).await;
+        let backup = LongRead::begin(&options).await;
+        let migrating = {
+            let options = options.clone();
+            tokio::spawn(async move { migrate(&options).await })
+        };
+        // The change of the first table waits, and other statements wait behind it.
+        for _ in 0..4 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let started = std::time::Instant::now();
+            execute(&options.url, "SELECT count(*) FROM task").await;
+            let waited = started.elapsed();
+            assert!(waited.as_secs() < 4, "{server}: {waited:?}");
+        }
+        assert!(!migrating.is_finished(), "{server}");
+        backup.end().await;
+        assert_eq!(migrating.await.unwrap().unwrap(), 3, "{server}");
+        shared.check().await.unwrap();
+        drop_database(&options).await;
+    };
+    futures_util::future::join_all(servers().into_iter().map(run)).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_of_the_first_version_is_upgraded_with_its_rows() {
     for server in servers() {
@@ -203,17 +280,7 @@ async fn a_database_of_the_first_version_is_upgraded_with_its_rows() {
         let event = configure(None);
         shared.transact::<Pool>(&id, &event, 1, 1).await.unwrap();
         let before = shared.pool(&id).await.unwrap();
-        // Everything that the second version has added.
-        let first = [
-            "ALTER TABLE pool DROP COLUMN rate_slots, DROP COLUMN rate_ms, DROP COLUMN rate_until",
-            "DROP TABLE pool_rate",
-            "ALTER TABLE task DROP COLUMN delay_ms",
-            "DELETE FROM migration WHERE version = 2",
-            "UPDATE meta SET schema_version = 1",
-        ];
-        for sql in first {
-            execute(&options.url, sql).await;
-        }
+        downgrade(&options).await;
         let shared = Shared::new(&options).unwrap();
         let error = shared.check().await.unwrap_err();
         assert!(matches!(&error, Error::Unsuitable(text) if text.contains("migrate")));
