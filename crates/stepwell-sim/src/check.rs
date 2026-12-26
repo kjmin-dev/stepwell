@@ -4,8 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use stepwell_core::graph::TaskSpec;
 use stepwell_core::hash::{Hash, inputs_hash};
-use stepwell_core::memory::{GraphData, Memory};
-use stepwell_core::model::{AttemptState, Condition, GraphRow, GraphState, TaskState};
+use stepwell_core::memory::{GraphData, Memory, PoolData};
+use stepwell_core::model::{
+    AttemptState, Condition, GraphRow, GraphState, PoolRow, PoolState, TaskState,
+};
+use stepwell_core::pool;
 use stepwell_core::{Name, UnitId};
 
 use crate::app::Feed;
@@ -166,6 +169,65 @@ pub(crate) fn pool(memory: &Memory, unit: &UnitId) -> Result<(), String> {
         return Err("two owners have the same turn".into());
     }
     Ok(())
+}
+
+/// Checks the slots that a transaction of a pool has granted. Returns what should be counted.
+pub(crate) fn grants(
+    before: &PoolRow,
+    data: &PoolData,
+    events: &[pool::Event],
+    now: i64,
+) -> Result<Option<&'static str>, String> {
+    let pool = data.pool.as_ref().ok_or("rows without a pool")?;
+    let granted = data.slots.range(before.next_slot..).count();
+    let used = data.slots.len();
+    if granted > 0 && used > pool.working as usize {
+        return Err(format!("{used} slots are in use of {}", pool.working));
+    }
+    // Only success resets the failures, so this pool has opened because its trials went on.
+    let opened =
+        before.state == PoolState::Probing && pool.state == PoolState::Open && pool.failures >= 10;
+    if pool.state != PoolState::Probing && !opened {
+        return Ok(None);
+    }
+    let old = pool.epoch_slot..before.next_slot.max(pool.epoch_slot);
+    let mut old = data.slots.range(old);
+    let trials = old.clone().count();
+    if granted > 0 {
+        if granted > trials.max(1) {
+            return Err(format!("{granted} new trials follow {trials}"));
+        }
+        if old.any(|(_, slot)| slot.offered || now - slot.granted_at < 60_000) {
+            return Err("new trials came before the others were held for a minute".into());
+        }
+        return Ok(match (opened, trials) {
+            (true, _) => Some("opened by trials"),
+            (false, 0) => None,
+            (false, _) => Some("more trials"),
+        });
+    }
+    // The offers of a closed graph disappear only after the slots were handed out.
+    let is_closing = events
+        .iter()
+        .any(|event| matches!(event, pool::Event::Report(report) if report.closed));
+    let is_waiting = data.demand.iter().any(|((graph, class), row)| {
+        let offers = data
+            .slots
+            .values()
+            .filter(|slot| slot.offered && slot.graph_id == *graph && slot.class == *class);
+        row.waiting as usize > offers.count()
+    });
+    if !opened
+        && !is_closing
+        && is_waiting
+        && data.classes.is_empty()
+        && used < pool.working as usize
+        && pool.state_until.is_none()
+        && old.all(|(_, slot)| !slot.offered)
+    {
+        return Err("the pool has no timer for more trials".into());
+    }
+    Ok(None)
 }
 
 /// Whether nothing is left to do.

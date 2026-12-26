@@ -22,7 +22,9 @@ const errors = [
   ["forget that a graph waits after a retry", `${graph}/machine.rs`, "row.ready_at.get_or_insert(now);\n        let pool = row.pool_id.clone();\n        self.touch_now(&pool);", "row.ready_at.get_or_insert(now);"],
   ["count an attempt that nobody started", `${graph}/attempt.rs`, "self.release(&pool, slot, Outcome::Unused);\n            self.become_ready(no);", "self.release(&pool, slot, Outcome::Unused);\n            self.work.task_mut(no).tries += 1;\n            self.become_ready(no);"],
   ["keep released slots during a recovery", `${graph}/work.rs`, "self.first.push(Change::DeleteAllSlots);", ""],
-  ["grant more than the limit", pool, "PoolState::Open => pool.working.saturating_sub(used),", "PoolState::Open => (pool.working + 1).saturating_sub(used),"],
+  ["grant more than the limit", pool, "let free = row.working.saturating_sub(used);", "let free = (row.working + 1).saturating_sub(used);"],
+  ["add trials before the wait is over", pool, "let has_waited = row.state_until.is_none_or(|at| at <= now);", "let has_waited = true;"],
+  ["ignore the trials after the pool has opened", pool, "row.state = PoolState::Open;\n        row.state_until = None;", "row.state = PoolState::Open;\n        row.epoch_slot = row.next_slot;\n        row.state_until = None;"],
   ["let every new owner go first", pool, "let turn = row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);", "let turn = -row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);"],
 ];
 

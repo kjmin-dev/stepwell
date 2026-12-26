@@ -49,6 +49,8 @@ pub const COVERAGE: &[&str] = &[
     "finished: succeeded",
     "gone",
     "late success",
+    "more trials",
+    "opened by trials",
     "over: heartbeat",
     "over: start",
     "pool: open",

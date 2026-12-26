@@ -294,13 +294,18 @@ impl<'a> World<'a> {
 
     fn set_up(&mut self) {
         for no in 0..self.config.pools {
-            let capacity = 1 + u32::try_from(self.rng.below(4)).unwrap_or(0);
+            let limit = if self.config.long { 40 } else { 4 };
+            let capacity = 1 + u32::try_from(self.rng.below(limit)).unwrap_or(0);
             let reserved = if capacity > 1 && self.rng.chance(40) {
                 vec![(0, 1)]
             } else {
                 Vec::new()
             };
-            let max_attempt_ms = *self.rng.pick(&[30_000, 120_000, 600_000]);
+            let max_attempt_ms = if self.config.long {
+                1_800_000
+            } else {
+                *self.rng.pick(&[30_000, 120_000, 600_000])
+            };
             let settings = Settings {
                 route: pool_name(no),
                 capacity,
@@ -541,11 +546,24 @@ impl<'a> World<'a> {
                     Message::Pool(event) => Some(event),
                     Message::Graph(_) => None,
                 });
-                let committed = self.store.pool(unit, events.collect(), context, rollback);
+                let events: Vec<pool::Event> = events.collect();
+                let before = self.store.memory().pools.get(unit);
+                let before = before.and_then(|data| data.pool.clone());
+                let committed = self.store.pool(unit, events.clone(), context, rollback);
                 self.note_pool(&committed.notes);
-                if let Err(message) = check::pool(self.store.memory(), unit) {
-                    self.fail(format!("{unit}: {message}"));
-                    return;
+                let now = self.now;
+                let memory = self.store.memory();
+                let checked = check::pool(memory, unit).and_then(|()| match &before {
+                    Some(before) => check::grants(before, &memory.pools[unit], &events, now),
+                    None => Ok(None),
+                });
+                match checked {
+                    Ok(Some(what)) => self.count(what),
+                    Ok(None) => {}
+                    Err(message) => {
+                        self.fail(format!("{unit}: {message}"));
+                        return;
+                    }
                 }
                 if !self.crashes() {
                     for pool::Command::SendGrant(grant) in committed.commands {
