@@ -108,7 +108,7 @@ stepwell-server migrate --config stepwell.toml
 
 Because MySQL commits DDL implicitly, each migration step performs a single schema change and checks whether that change is already present before executing. A step that adds several columns to a table adds all of them at once, so the first one tells whether it ran. Re-running the command after an interruption resumes cleanly from the unfinished step.
 
-Migration steps must not block the running engine: indexes are built with `CONCURRENTLY` on PostgreSQL and `ALGORITHM = INPLACE, LOCK = NONE` on MySQL, and new columns are always nullable.
+Migration steps must not block the running engine: indexes are built with `CONCURRENTLY` on PostgreSQL and `ALGORITHM = INPLACE, LOCK = NONE` on MySQL, and new columns are always nullable. A change of a table still has to wait until no transaction uses the table, and all later statements on it wait behind the change. If a backup runs at that time, this could stop the engine for hours. A change therefore gives up after two seconds, lets the running servers go on for five, and tries again. After ten minutes, the command ends with an error and can be repeated.
 
 **Rolling upgrade:** run the migration command first, then replace server instances one by one. Under the [migration rules](storage.md#rules-for-migrations), the outgoing release continues operating on the migrated schema while instances roll.
 
