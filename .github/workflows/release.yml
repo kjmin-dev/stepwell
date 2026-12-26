@@ -146,3 +146,11 @@ jobs:
           (cd files && sha256sum -- *.tar.gz > SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" \
             --notes-file CHANGELOG.md files/*
+
+  crates:
+    # Last, because a published version cannot be taken back.
+    needs: release
+    uses: ./.github/workflows/crates.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit

@@ -26,7 +26,9 @@ If the simulator finds a failure, it prints a seed. Mention the seed and the com
 ## Releases
 
 1. Set the version in `Cargo.toml`, in the example of `GET /v1/info`, and in the image names of [docs/server.md](docs/server.md#containers), and describe the changes in the [changelog](CHANGELOG.md).
-2. After the merge, push the tag `v<version>`. [release.yml](.github/workflows/release.yml) builds the executables, the container image, and the Cloudflare archive, and creates a draft of the release.
-3. Publish the crates with `cargo publish --workspace --locked`, and then the draft.
+2. After the merge, push the tag `v<version>`. [release.yml](.github/workflows/release.yml) builds the executables, the container image, and the Cloudflare archive, and creates a draft of the release. Then it publishes the crates.
+3. Publish the draft.
+
+The crates need the secret `CARGO_REGISTRY_TOKEN` in the environment `crates-io` of the repository, a token of crates.io with the scopes `publish-new` and `publish-update`. If only this step fails, run the workflow [Publish crates](.github/workflows/crates.yml) again with the tag. It uploads only what is missing.
 
 Contributions are published under the [MIT license](LICENSE).
