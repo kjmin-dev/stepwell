@@ -94,7 +94,7 @@ Graph and task names are never used as labels. Gauges are read from storage at m
 |---|---|---|
 | `stepwell_pool_state` is 3 | An executor reported `operator`: expired credentials or an empty balance | Fix the account, then resume the pool |
 | `stepwell_pool_state` is 1 or 2 for 15 minutes | The external service is down | Check the service; the pool recovers on its own |
-| `stepwell_pool_waiting` is above 0 and `stepwell_pool_used` is 0 for 5 minutes while state is 0 | Pool capacity is 0, or units cannot reach each other | Check the pool configuration and logs |
+| `stepwell_pool_waiting` is above 0 and `stepwell_pool_used` is 0 for 5 minutes while state is 0 | Pool capacity is 0, the pool has used up a [rate](core.md#rate) with a long period, or units cannot reach each other | Check the pool configuration and logs |
 | Outcome `unused` grows faster than 1 per minute | No executor on the route, or too few | Start executors or lower the capacity |
 | Outcome `lost` is above 1% of attempts | Executors crash or miss heartbeats. A lost attempt is counted when its lease ends, one or three minutes later | Check the executors |
 | Outcome `timeout` grows | Attempts need more time than `max_attempt_ms` | Raise it, or split the work into smaller tasks |
