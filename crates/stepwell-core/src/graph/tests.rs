@@ -27,6 +27,7 @@ fn spec(key: &str, after: &[(&str, Condition)]) -> TaskSpec {
         pool: name("p"),
         class: 2,
         max_tries: 2,
+        max_attempts: 1_000,
         after: after
             .iter()
             .map(|(key, on)| Dependency {
@@ -261,6 +262,8 @@ fn limits_of_a_task_are_checked() {
         ),
         (|task| task.max_tries = 0, Code::InvalidRequest),
         (|task| task.max_tries = 101, Code::InvalidRequest),
+        (|task| task.max_attempts = 0, Code::InvalidRequest),
+        (|task| task.max_attempts = 1_001, Code::InvalidRequest),
         (
             |task| task.payload = vec![b'1'; 65_537].into(),
             Code::TooLarge,
@@ -502,13 +505,20 @@ fn an_attempt_that_nobody_starts_costs_no_try() {
     }
     bench.now = NOW + START_WINDOW;
     bench.run(Event::Timer);
-    assert_eq!(bench.attempt("a", attempt), AttemptState::Lost);
     assert_eq!(bench.state("a"), TaskState::Ready);
     assert_eq!(bench.data.task("a").unwrap().tries, 0);
     assert_eq!(bench.outcome(1), Some(Outcome::Unused));
-    // It never started, so nobody can report a result.
-    let report = Event::Complete(caller("a", attempt), success("1"));
-    assert_eq!(bench.code(report), Code::NotStarted);
+    // It never started, so nobody can report a result, and nothing is left of it.
+    assert!(bench.data.attempts.is_empty());
+    let report = success("1");
+    assert_eq!(
+        bench.complete("a", attempt, report),
+        Err(Reason::Superseded)
+    );
+    assert_eq!(
+        bench.code(Event::Start(caller("a", attempt))),
+        Code::AttemptOver
+    );
 }
 
 #[test]
@@ -596,6 +606,8 @@ fn error_classes_decide_about_tries_and_the_next_state() {
         (Outcome::Unavailable, 0, TaskState::RetryWait),
         (Outcome::Operator, 0, TaskState::Ready),
         (Outcome::Permanent, 1, TaskState::Failed),
+        (Outcome::Interrupted, 0, TaskState::Ready),
+        (Outcome::Timeout, 1, TaskState::RetryWait),
     ] {
         let mut bench = Bench::new(vec![spec("a", &[])]);
         let attempt = bench.begin("a");
@@ -631,16 +643,50 @@ fn a_task_fails_after_its_last_try() {
 }
 
 #[test]
-fn a_task_fails_after_1000_attempts_of_any_class() {
-    let mut bench = Bench::new(vec![spec("a", &[])]);
-    for _ in 0..999 {
-        let attempt = bench.begin("a");
-        bench.accepted("a", attempt, failure(Outcome::Operator));
+fn a_task_fails_after_its_last_attempt_of_any_class() {
+    for class in [
+        Outcome::Unavailable,
+        Outcome::Throttled,
+        Outcome::Operator,
+        Outcome::Interrupted,
+    ] {
+        let mut task = spec("a", &[]);
+        task.max_attempts = 3;
+        let mut bench = Bench::new(vec![task]);
+        for number in 1..=3 {
+            assert_ne!(bench.state("a"), TaskState::Failed, "{class} {number}");
+            if bench.state("a") == TaskState::RetryWait {
+                bench.now += 600_000;
+                bench.run(Event::Timer);
+            }
+            let attempt = bench.begin("a");
+            bench.accepted("a", attempt, failure(class));
+        }
+        assert_eq!(bench.state("a"), TaskState::Failed);
+        let task = bench.data.task("a").unwrap();
+        assert_eq!((task.attempts, task.tries), (3, 0));
+        let error = bench.data.bodies[&task.task_no].error.clone().unwrap();
+        let text =
+            format!(r#"{{"class":"{class}","message":"attempt 3 was the last one allowed: no"}}"#);
+        assert_eq!(*error, *text);
     }
-    assert_eq!(bench.state("a"), TaskState::Ready);
+}
+
+#[test]
+fn an_attempt_that_reaches_its_time_limit_is_told_apart_from_a_lost_one() {
+    let mut bench = Bench::new(vec![spec("a", &[])]);
     let attempt = bench.begin("a");
-    bench.accepted("a", attempt, failure(Outcome::Operator));
-    assert_eq!(bench.state("a"), TaskState::Failed);
+    while bench.now < NOW + 570_000 {
+        bench.now += 30_000;
+        bench.reply(Event::Heartbeat(caller("a", attempt)));
+    }
+    bench.now = NOW + 600_000;
+    bench.run(Event::Timer);
+    assert_eq!(bench.attempt("a", attempt), AttemptState::Lost);
+    let row = bench.data.attempts.values().next().unwrap();
+    assert_eq!(row.error_class, Some(Outcome::Timeout));
+    assert_eq!(bench.outcome(1), Some(Outcome::Timeout));
+    assert_eq!(bench.data.task("a").unwrap().tries, 1);
 }
 
 #[test]

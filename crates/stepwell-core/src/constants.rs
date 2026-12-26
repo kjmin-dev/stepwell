@@ -20,8 +20,6 @@ pub const OFFER_REPEAT: Millis = 30_000;
 pub const SLOT_MARGIN: Millis = 2 * 60_000;
 /// Part of [`SLOT_MARGIN`] that must be left when a graph accepts a slot.
 pub const ACCEPT_MARGIN: Millis = 60_000;
-/// Started attempts in one generation after which a task fails.
-pub const MAX_ATTEMPTS: u32 = 1_000;
 /// Highest number of waiting tasks that is reported for a class.
 pub const WAITING_CAP: u32 = 1_000;
 /// Changed rows after which the remaining tasks are resolved in the next transaction.
@@ -61,5 +59,9 @@ pub const DEFAULT_RETAIN: Millis = 7 * 86_400_000;
 pub const DEFAULT_TRIES: u32 = 5;
 /// Highest value of `max_tries`.
 pub const MAX_TRIES: u32 = 100;
+/// Default of `max_attempts`, unless `max_tries` is higher.
+pub const DEFAULT_ATTEMPTS: u32 = 50;
+/// Highest value of `max_attempts`.
+pub const MAX_ATTEMPTS: u32 = 1_000;
 /// Longest delay that an executor can request.
 pub const MAX_RETRY_AFTER: Millis = 3_600_000;

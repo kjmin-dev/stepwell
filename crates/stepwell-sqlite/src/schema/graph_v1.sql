@@ -32,6 +32,7 @@ CREATE TABLE task (
   pool_id       TEXT    NOT NULL,
   class         INTEGER NOT NULL,
   max_tries     INTEGER NOT NULL,
+  max_attempts  INTEGER NOT NULL,
   spec_hash     BLOB    NOT NULL,
   generation    INTEGER NOT NULL,
   state         INTEGER NOT NULL,

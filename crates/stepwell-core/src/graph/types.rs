@@ -33,6 +33,8 @@ pub struct TaskSpec {
     pub class: u8,
     /// Tries before the task fails.
     pub max_tries: u32,
+    /// Started attempts before the task fails.
+    pub max_attempts: u32,
     /// Dependencies in any order.
     pub after: Vec<Dependency>,
     /// The exact JSON bytes.
@@ -298,6 +300,8 @@ pub enum Change {
     InsertAttempt(AttemptRow),
     /// Update the columns of an attempt that can change.
     UpdateAttempt(AttemptRow),
+    /// Delete an attempt that was never started: the number of its task, and its own.
+    DeleteAttempt(u32, u32),
     /// Insert a slot.
     InsertSlot(GraphSlotRow),
     /// Update `wake_at`, `outcome` and `released_seq` of a slot.
@@ -496,6 +500,10 @@ pub struct Started {
     pub tries: u32,
     /// Tries before the task fails.
     pub max_tries: u32,
+    /// Started attempts, including this one.
+    pub attempts: u32,
+    /// Started attempts before the task fails.
+    pub max_attempts: u32,
     /// The lease.
     pub lease: Lease,
 }

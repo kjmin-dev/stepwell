@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS task (
   pool_id       varchar(128)  NOT NULL,
   class         smallint      NOT NULL,
   max_tries     smallint      NOT NULL,
+  max_attempts  smallint      NOT NULL,
   spec_hash     varbinary(33) NOT NULL,
   generation    int           NOT NULL,
   state         smallint      NOT NULL,

@@ -15,10 +15,10 @@ pub const GRAPH: &str = "namespace, graph_id, incarnation, owner, sink, state, r
     created_at, settled_at, retain_ms";
 /// Columns of [`task`] in the table `task t`.
 pub const TASK: &str = "t.task_no, t.task_key, t.kind, t.pool_id, t.class, t.max_tries, \
-    t.spec_hash, t.generation, t.state, t.deps_left, t.tries, t.attempts, t.last_attempt, \
+    t.max_attempts, t.spec_hash, t.generation, t.state, t.deps_left, t.tries, t.attempts, t.last_attempt, \
     t.ready_at, t.wake_at, t.inputs_hash, t.result_hash, t.result_digest";
 /// Number of columns in [`TASK`].
-pub const TASK_COLUMNS: usize = 18;
+pub const TASK_COLUMNS: usize = 19;
 /// Columns of [`attempt`] in the table `attempt a`.
 pub const ATTEMPT: &str = "a.task_no, a.attempt, a.generation, a.state, a.token_key, \
     a.pool_id, a.slot_no, a.executor, a.granted_at, a.started_at, a.lease_until, a.deadline, \
@@ -215,18 +215,19 @@ pub fn task(row: &dyn Row) -> Read<TaskRow> {
         pool_id: name(row, 3, "task.pool_id")?,
         class: class(row, 4)?,
         max_tries: number(row, 5, "task.max_tries")?,
-        spec_hash: hash(row, 6, "task.spec_hash")?,
-        generation: number(row, 7, "task.generation")?,
-        state: TaskState::from_code(int(row, 8, "task.state")?).ok_or("task.state")?,
-        deps_left: number(row, 9, "task.deps_left")?,
-        tries: number(row, 10, "task.tries")?,
-        attempts: number(row, 11, "task.attempts")?,
-        last_attempt: optional_number(row, 12, "task.last_attempt")?,
-        ready_at: row.int(13),
-        wake_at: row.int(14),
-        inputs_hash: optional_hash(row, 15, "task.inputs_hash")?,
-        result_hash: optional_hash(row, 16, "task.result_hash")?,
-        result_digest: optional_hash(row, 17, "task.result_digest")?,
+        max_attempts: number(row, 6, "task.max_attempts")?,
+        spec_hash: hash(row, 7, "task.spec_hash")?,
+        generation: number(row, 8, "task.generation")?,
+        state: TaskState::from_code(int(row, 9, "task.state")?).ok_or("task.state")?,
+        deps_left: number(row, 10, "task.deps_left")?,
+        tries: number(row, 11, "task.tries")?,
+        attempts: number(row, 12, "task.attempts")?,
+        last_attempt: optional_number(row, 13, "task.last_attempt")?,
+        ready_at: row.int(14),
+        wake_at: row.int(15),
+        inputs_hash: optional_hash(row, 16, "task.inputs_hash")?,
+        result_hash: optional_hash(row, 17, "task.result_hash")?,
+        result_digest: optional_hash(row, 18, "task.result_digest")?,
     })
 }
 

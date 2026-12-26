@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
-use stepwell_core::constants::{DEFAULT_RETAIN, DEFAULT_TRIES, MAX_PAYLOAD, MAX_RETRY_AFTER};
+use stepwell_core::constants::{
+    DEFAULT_ATTEMPTS, DEFAULT_RETAIN, DEFAULT_TRIES, MAX_PAYLOAD, MAX_RETRY_AFTER,
+};
 use stepwell_core::graph::{Amendment, Caller, Dependency, Event, Report, Submission, TaskSpec};
 use stepwell_core::hash::Hash;
 use stepwell_core::model::{Bytes, Condition, Millis, Outcome, TaskState};
@@ -139,12 +141,14 @@ fn tasks(field: &str, list: Vec<wire::TaskDefinition>) -> Result<Vec<TaskSpec>, 
                 let key = name(field("key"), &dependency.key)?;
                 after.push(Dependency { key, on });
             }
+            let max_tries = task.max_tries.unwrap_or(DEFAULT_TRIES);
             Ok(TaskSpec {
                 key: name(at("key"), &task.key)?,
                 kind: name(at("kind"), &task.kind)?,
                 pool: name(at("pool"), &task.pool)?,
                 class: task.class,
-                max_tries: task.max_tries.unwrap_or(DEFAULT_TRIES),
+                max_tries,
+                max_attempts: task.max_attempts.unwrap_or(DEFAULT_ATTEMPTS.max(max_tries)),
                 after,
                 payload: Bytes::from(payload.as_bytes()),
             })
@@ -271,7 +275,8 @@ fn report(outcome: wire::Outcome) -> Result<Report, ApiError> {
             });
             let class = class.ok_or_else(|| {
                 ApiError::invalid(
-                    "class has to be transient, throttled, unavailable, permanent, or operator",
+                    "class has to be transient, throttled, unavailable, permanent, operator, \
+                     interrupted, or timeout",
                 )
             })?;
             let retry_after_ms = failed.retry_after_ms.unwrap_or(0);

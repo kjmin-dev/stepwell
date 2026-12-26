@@ -351,6 +351,9 @@ impl World<'_> {
                 Outcome::Unavailable,
                 Outcome::Unavailable,
                 Outcome::Operator,
+                Outcome::Interrupted,
+                Outcome::Interrupted,
+                Outcome::Timeout,
             ])
         } else {
             return self.success(id);

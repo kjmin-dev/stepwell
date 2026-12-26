@@ -4,9 +4,7 @@ use super::machine::Graph;
 use super::types::{
     Caller, Code, Command, Dispatch, Lease, Note, Reason, Reject, Reply, Report, Rows, Started,
 };
-use crate::constants::{
-    ACCEPT_MARGIN, DISPATCH_REPEATS, LEASE, MAX_ATTEMPTS, MAX_RETRY_AFTER, START_WINDOW,
-};
+use crate::constants::{ACCEPT_MARGIN, DISPATCH_REPEATS, LEASE, MAX_RETRY_AFTER, START_WINDOW};
 use crate::event::{self, Timing};
 use crate::hash::Hash;
 use crate::message::{Grant, Offer};
@@ -210,6 +208,8 @@ impl Graph {
                 .map_or(0, |(_, count)| *count),
             tries: task.tries,
             max_tries: task.max_tries,
+            attempts: task.attempts,
+            max_attempts: task.max_attempts,
             lease: self.lease(no, attempt),
         })
     }
@@ -354,29 +354,31 @@ impl Graph {
 
     /// The current started attempt ended without a result.
     fn retry_or_fail(&mut self, no: u32, class: Outcome, message: &str, retry_after: Millis) {
-        let counted = matches!(
-            class,
-            Outcome::Transient | Outcome::Permanent | Outcome::Lost
-        );
         let task = self.work.task_mut(no);
-        task.tries += u32::from(counted);
+        task.tries += u32::from(class.is_try());
         let (attempts, last) = (task.attempts, task.last_attempt);
-        if class == Outcome::Permanent
-            || (counted && task.tries >= task.max_tries)
-            || attempts >= MAX_ATTEMPTS
-        {
-            let error = event::error(class, message);
+        let is_final =
+            class == Outcome::Permanent || (class.is_try() && task.tries >= task.max_tries);
+        if is_final || attempts >= task.max_attempts {
+            let error = if is_final {
+                event::error(class, message)
+            } else {
+                let message = format!("attempt {attempts} was the last one allowed: {message}");
+                event::error(class, &message)
+            };
             self.work.set_error(no, error.clone());
             let started = last
                 .and_then(|a| self.work.attempt(no, a))
                 .and_then(|attempt| attempt.started_at);
             let body = event::failed(&error, Some(self.timing(no, started)));
             self.finish(no, TaskState::Failed, "task.failed", body);
-        } else if class == Outcome::Operator {
+            return;
+        }
+        let after = retry_after.clamp(0, MAX_RETRY_AFTER);
+        let delay = retry::task_delay(class, attempts, after, self.context.draw());
+        if class == Outcome::Operator || delay == 0 {
             self.become_ready(no);
         } else {
-            let after = retry_after.clamp(0, MAX_RETRY_AFTER);
-            let delay = retry::task_delay(attempts, after, self.context.draw());
             let at = self.now() + delay;
             let task = self.work.task_mut(no);
             task.state = TaskState::RetryWait;
@@ -406,6 +408,7 @@ impl Graph {
             .attempt(no, number)
             .expect("the current attempt was loaded");
         let (granted_at, lease) = (attempt.granted_at, attempt.lease_until);
+        let limit = attempt.deadline.zip(attempt.started_at);
         let (pool, slot) = (attempt.pool_id.clone(), attempt.slot_no);
         if now < lease {
             if state == TaskState::Granted {
@@ -420,23 +423,32 @@ impl Graph {
             }
             return;
         }
-        let row = self.work.attempt_mut(no, number);
-        row.state = AttemptState::Lost;
-        row.ended_at = Some(now);
         if state == TaskState::Granted {
             self.undispatch(&pool, slot, number);
             self.release(&pool, slot, Outcome::Unused);
+            // Nothing refers to it any more. Without executors, there would be a new one every
+            // few minutes.
+            self.work.delete_attempt(no, number);
             self.become_ready(no);
-        } else {
-            self.work.attempt_mut(no, number).error_class = Some(Outcome::Lost);
-            self.release(&pool, slot, Outcome::Lost);
-            self.retry_or_fail(
-                no,
-                Outcome::Lost,
-                "the executor stopped sending heartbeats",
-                0,
-            );
+            return;
         }
+        let (class, message) = match limit {
+            Some((deadline, started)) if now >= deadline => {
+                let seconds = (deadline - started) / 1_000;
+                let text = format!("the attempt did not finish within {seconds} s");
+                (Outcome::Timeout, text)
+            }
+            _ => {
+                let text = "the executor stopped sending heartbeats";
+                (Outcome::Lost, text.to_owned())
+            }
+        };
+        let row = self.work.attempt_mut(no, number);
+        row.state = AttemptState::Lost;
+        row.ended_at = Some(now);
+        row.error_class = Some(class);
+        self.release(&pool, slot, class);
+        self.retry_or_fail(no, class, &message, 0);
     }
 }
 

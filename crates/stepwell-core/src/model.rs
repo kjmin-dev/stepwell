@@ -140,11 +140,11 @@ codes! {
 }
 
 codes! {
-    /// How the use of a slot ended. All but the first and the last one are also error classes.
+    /// How the use of a slot ended. All but `succeeded` and `unused` are also error classes.
     Outcome {
         /// The attempt succeeded.
         Succeeded = 0, "succeeded";
-        /// A timeout or a similar temporary error.
+        /// A broken connection or a similar temporary error.
         Transient = 1, "transient";
         /// The external service asked to slow down.
         Throttled = 2, "throttled";
@@ -158,6 +158,20 @@ codes! {
         Lost = 6, "lost";
         /// No executor started.
         Unused = 7, "unused";
+        /// The executor had to stop, for example because it is replaced.
+        Interrupted = 8, "interrupted";
+        /// The attempt has reached its time limit.
+        Timeout = 9, "timeout";
+    }
+}
+
+impl Outcome {
+    /// Whether an attempt that ended like this counts toward `max_tries`.
+    pub const fn is_try(self) -> bool {
+        matches!(
+            self,
+            Self::Transient | Self::Permanent | Self::Lost | Self::Timeout
+        )
     }
 }
 
@@ -242,6 +256,8 @@ pub struct TaskRow {
     pub class: u8,
     /// Tries before the task fails.
     pub max_tries: u32,
+    /// Started attempts before the task fails.
+    pub max_attempts: u32,
     /// Hash of the definition.
     pub spec_hash: Hash,
     /// Revision that last made the task run.

@@ -70,6 +70,10 @@ pub struct Started {
     pub tries: u32,
     /// Tries before the task fails.
     pub max_tries: u32,
+    /// Started attempts of the task, including this one.
+    pub attempts: u32,
+    /// Started attempts before the task fails.
+    pub max_attempts: u32,
     /// Time until the lease ends without a heartbeat.
     pub lease_ms: i64,
     /// Interval for heartbeats.

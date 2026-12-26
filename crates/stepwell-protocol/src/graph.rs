@@ -45,6 +45,9 @@ pub struct TaskDefinition {
     /// Tries before the task fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tries: Option<u32>,
+    /// Started attempts before the task fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
     /// Dependencies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<Dependency>,
@@ -280,6 +283,8 @@ pub struct TaskView {
     pub class: u8,
     /// Tries before the task fails.
     pub max_tries: u32,
+    /// Started attempts before the task fails.
+    pub max_attempts: u32,
     /// State of the task.
     pub state: TaskState,
     /// Revision that last made the task run.
@@ -360,6 +365,7 @@ pub struct TaskDetail {
     pub pool: String,
     pub class: u8,
     pub max_tries: u32,
+    pub max_attempts: u32,
     pub state: TaskState,
     pub generation: u32,
     pub tries: u32,

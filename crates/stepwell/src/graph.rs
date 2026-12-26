@@ -72,6 +72,7 @@ impl Task {
             pool: pool.into(),
             class: 5,
             max_tries: None,
+            max_attempts: None,
             after: Vec::new(),
             payload: Json::null(),
         })
@@ -88,6 +89,15 @@ impl Task {
     #[must_use]
     pub fn max_tries(mut self, tries: u32) -> Self {
         self.0.max_tries = Some(tries);
+        self
+    }
+
+    /// Started attempts before the task fails, whatever the reason. 50 by default. Attempts that
+    /// fail because the external service is busy or down do not count as a try, so this is what
+    /// limits the cost of a request that never works.
+    #[must_use]
+    pub fn max_attempts(mut self, attempts: u32) -> Self {
+        self.0.max_attempts = Some(attempts);
         self
     }
 

@@ -6,7 +6,7 @@ use stepwell_core::graph::TaskSpec;
 use stepwell_core::hash::{Hash, inputs_hash};
 use stepwell_core::memory::{GraphData, Memory, PoolData};
 use stepwell_core::model::{
-    AttemptState, Condition, GraphRow, GraphState, PoolRow, PoolState, TaskState,
+    AttemptState, Condition, GraphRow, GraphState, Outcome, PoolRow, PoolState, TaskState,
 };
 use stepwell_core::pool;
 use stepwell_core::{Name, UnitId};
@@ -57,6 +57,31 @@ pub(crate) fn graph(memory: &Memory, unit: &UnitId) -> Result<(), String> {
             if task.inputs_hash != Some(inputs_hash(&task.spec_hash, deps)) {
                 return Err(format!("{key} is {state} with the hash of other inputs"));
             }
+        }
+        // A recovery runs tasks again whose attempts are unknown.
+        let is_recovered = graph.incarnation != graph.created_at;
+        let (mut started, mut tries) = (0, 0);
+        for row in data
+            .attempts
+            .range((task.task_no, 0)..=(task.task_no, u32::MAX))
+            .map(|(_, row)| row)
+            .filter(|row| row.generation == task.generation)
+        {
+            started += u32::from(row.started_at.is_some());
+            tries += u32::from(row.error_class.is_some_and(Outcome::is_try));
+            if row.state == AttemptState::Lost && row.started_at.is_none() && !is_recovered {
+                return Err(format!("{key} keeps an attempt that nobody has started"));
+            }
+        }
+        if (task.attempts, task.tries) != (started, tries) {
+            return Err(format!(
+                "{key} counts {} attempts and {} tries, but has {started} and {tries}",
+                task.attempts, task.tries
+            ));
+        }
+        let is_exceeded = task.attempts > task.max_attempts || task.tries > task.max_tries;
+        if is_exceeded && !is_recovered && graph.revision == task.generation {
+            return Err(format!("{key} was started more often than allowed"));
         }
         let needs_timer = match state {
             TaskState::Blocked => task.deps_left == 0,
