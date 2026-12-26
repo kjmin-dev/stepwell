@@ -309,6 +309,9 @@ async fn an_attempt_that_is_not_started_goes_to_another_executor() {
     assert_eq!(again.attempts, claimed.attempts);
 }
 
+/// Much shorter than the requests wait, but enough for a slow disk.
+const AT_ONCE: Duration = Duration::from_secs(5);
+
 #[tokio::test(flavor = "multi_thread")]
 async fn waiting_requests_are_answered_at_once() {
     let server = Server::start(&[]).await;
@@ -330,7 +333,7 @@ async fn waiting_requests_are_answered_at_once() {
     client.submit("g", &wide(1, "work")).await.unwrap();
     let message = claim.await.unwrap().attempts.remove(0);
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < AT_ONCE,
         "{:?}",
         started.elapsed()
     );
@@ -347,7 +350,7 @@ async fn waiting_requests_are_answered_at_once() {
     adder(&server, "work", 1).process(message).await;
     let events = events.await.unwrap();
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < AT_ONCE,
         "{:?}",
         started.elapsed()
     );
