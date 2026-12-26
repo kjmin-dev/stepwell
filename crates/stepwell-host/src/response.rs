@@ -402,6 +402,7 @@ pub fn pool(status: &Status, now: Millis) -> Response {
                     slots: *slots,
                 })
                 .collect(),
+            max_per_owner: row.max_per_owner,
             state: match row.state {
                 PoolState::Open => wire::PoolState::Open,
                 PoolState::Tripped => wire::PoolState::Tripped,
@@ -487,6 +488,7 @@ mod tests {
             capacity: 1,
             max_attempt_ms: 1_000,
             reserved: Vec::new(),
+            max_per_owner: None,
         };
         let mut rows = pool::Rows::default();
         let id = UnitId::pool(name("n"), name("p"));

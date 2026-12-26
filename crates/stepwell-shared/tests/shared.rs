@@ -195,6 +195,7 @@ async fn instances_do_not_disturb_each_other() {
                     capacity: number + 1,
                     max_attempt_ms: 60_000,
                     reserved: Vec::new(),
+                    max_per_owner: Some(number + 1),
                 };
                 let event = [pool::Event::Configure(settings)];
                 let shared = &instances[number as usize % 2];

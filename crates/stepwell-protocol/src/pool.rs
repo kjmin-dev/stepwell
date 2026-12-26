@@ -27,6 +27,9 @@ pub struct PoolSettings {
     /// Slots that are kept free for a class.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reserved: Vec<Reserved>,
+    /// Highest number of slots that one owner may have at the same time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_owner: Option<u32>,
 }
 
 /// State of a pool.
@@ -63,6 +66,8 @@ pub struct PoolView {
     pub max_attempt_ms: i64,
     /// Slots that are kept free for a class.
     pub reserved: Vec<Reserved>,
+    /// Highest number of slots that one owner may have at the same time.
+    pub max_per_owner: Option<u32>,
     /// State of the pool.
     pub state: PoolState,
     /// Time until a tripped pool tries again.

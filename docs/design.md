@@ -195,11 +195,14 @@ The pool responds by granting slots to the graph, and the graph decides which re
 
 ### Which graph gets the next slot
 
-When a pool allocates capacity, it applies three rules:
+When a pool allocates capacity, it applies four rules:
 
 1. **Priority class.** Demand in the most urgent priority class is served ahead of less urgent classes.
 2. **Fair sharing.** Within a class, owners take turns, so one large graph cannot starve other owners. An owner goes to the end of the line after each grant, and a new owner starts there too. Among multiple graphs belonging to an owner, the one with the oldest waiting demand is served first.
 3. **Reserved slots.** A class can reserve slots. Less urgent classes cannot use them, while more urgent ones can, ensuring urgent work starts immediately even when bulk work saturates the rest of the pool.
+4. **Limit per owner.** A pool can limit how many slots one owner has at the same time, in all classes and graphs together.
+
+Fair sharing decides who gets the next free slot, but it cannot free a slot. An owner that is alone in a pool gets every slot, and if its tasks take 30 minutes, the next owner waits that long. `max_per_owner` prevents this. It is a hard limit, not a preference: while only owners that have reached it are waiting, the remaining slots stay free. The difference between `capacity` and `max_per_owner` is what a new owner finds free when another one keeps the pool busy.
 
 Within a graph, ready tasks of the same class receive slots in submission order.
 
@@ -269,7 +272,7 @@ Applications and executors upgrade independently of the engine because the proto
 The simulator checks six safety properties after every step:
 
 1. A generation of a task accepts at most one result.
-2. Unexpired slots never exceed a pool's capacity.
+2. Unexpired slots never exceed a pool's capacity, and no owner is granted more than the pool's limit per owner.
 3. Every task that has succeeded, failed, or been skipped has exactly one event for its generation, and event sequence numbers have no gaps.
 4. Applying the same incoming event twice produces the same state as applying it once.
 5. Every pending outbound message has a stored row that will regenerate it on timer expiry.

@@ -216,7 +216,7 @@ fn a_pool_loads_only_the_graphs_that_matter() {
     let db = explain(Kind::Pool);
     db.db
         .execute_batch(
-            "INSERT INTO pool VALUES (1, 'n', 'p', 'r', 1, 1, 1000, 0, NULL, 0, NULL, NULL, 1, 1, 1);
+            "INSERT INTO pool VALUES (1, 'n', 'p', 'r', 1, 1, 1000, NULL, 0, NULL, 0, NULL, NULL, 1, 1, 1);
              INSERT INTO pool_graph VALUES ('idle', 1, 1), ('sender', 1, 1), ('waits', 1, 1);
              INSERT INTO demand VALUES ('waits', 0, 'o', 1, 1);",
         )

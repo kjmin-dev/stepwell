@@ -296,10 +296,10 @@ The pool's state determines how many slots may be handed out. `used` is the numb
 Then, for each class from 0 to 9:
 
 1. Compute the number of slots that must stay free: the sum of `max(0, reserved − used in that class)` across all more urgent classes. For the first trial of a `probing` pool, this number is 0.
-2. While more slots are free than must stay free, choose a graph. A graph qualifies if its waiting tasks in this class outnumber its open offers in this class. Take the owner with the lowest `turn`, then the graph with the oldest `since`, then the lowest graph ID in byte order.
+2. While more slots are free than must stay free, choose a graph. A graph qualifies if its waiting tasks in this class outnumber its open offers in this class, and if its owner has fewer than `max_per_owner` slots, whether offered or held, in all classes and graphs together. Take the owner with the lowest `turn`, then the graph with the oldest `since`, then the lowest graph ID in byte order.
 3. Create a slot numbered `next_slot` with `offered = 1`, `wake_at = now + OFFER_REPEAT`, and `expires_at = now + START_WINDOW + max_attempt_ms + SLOT_MARGIN`. Set the owner's `turn` to `next_turn`, and increment `next_slot` and `next_turn`.
 
-`owner_turn` has one row per owner with waiting tasks. A newly waiting owner gets `next_turn`, placing it at the end of the line, and its row is deleted once it has no tasks waiting. New owners can therefore never delay an owner that is already waiting.
+`owner_turn` has one row per owner with waiting tasks. A newly waiting owner gets `next_turn`, placing it at the end of the line, and its row is deleted once it has no tasks waiting. New owners can therefore never delay an owner that is already waiting. An owner that has reached `max_per_owner` keeps its `turn` while it is passed over, so it is among the first to get a slot once it may have one again.
 
 ### Outcomes
 
@@ -352,7 +352,7 @@ A trial that nobody started or whose executor disappeared proves nothing. It sto
 
 ### Configure, stop and resume
 
-**Configure** stores the settings. A lower capacity applies at once: `working` is reduced to it, and no new slots are handed out until enough are returned. A higher capacity applies at once unless the pool is recovering from throttling, in which case `working` continues to rise in steps. A new `max_attempt_ms` or `route` applies to slots granted afterwards.
+**Configure** stores the settings. A lower capacity applies at once: `working` is reduced to it, and no new slots are handed out until enough are returned. A higher capacity applies at once unless the pool is recovering from throttling, in which case `working` continues to rise in steps. A new `max_attempt_ms` or `route` applies to slots granted afterwards. So does a new `max_per_owner`: if it is lower, attempts that are already running continue, and their owner gets no new slots until it has fewer than that.
 
 **Stop** makes the pool `stopped`. **Resume** makes it `open` with `failures = 0`. Neither changes `working`.
 

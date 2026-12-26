@@ -129,6 +129,7 @@ The integer codes below are permanent, and retired codes are never reused.
 - `graph_slot.released_seq` is null while the slot is in use. Once released, it holds the sequence number of the first report containing that release, and the row is deleted when the pool confirms that report.
 - `graph_slot.wake_at` is set only for a slot whose attempt was superseded while running.
 - `pool.working` is the current limit, which drops below `capacity` after throttling. `pool.epoch_slot` separates attempts from before and after the last change to `pool.state`, except that the [trials](core.md#probing) of a `probing` pool still count once it is `open`.
+- `pool.max_per_owner` is null if owners have no limit.
 - `pool.state_until` is the end of the pause while a pool is `tripped`, and the earliest time for more trials while it is `probing`.
 - `task.ready_at` records when the current generation first became ready and is the baseline for queue wait times reported in events.
 - `attempt` rows remain until the graph is deleted, providing a record of the run and letting the engine verify late success reports from earlier attempts.

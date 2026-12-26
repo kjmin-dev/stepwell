@@ -1,0 +1,12 @@
+{
+  "route": "render-workers",
+  "capacity": 15,
+  "max_attempt_ms": 600000,
+  "reserved": [
+    {
+      "class": 0,
+      "slots": 3
+    }
+  ],
+  "max_per_owner": 8
+}

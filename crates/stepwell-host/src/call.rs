@@ -501,6 +501,7 @@ impl Call {
                         .iter()
                         .map(|r| (r.class, r.slots))
                         .collect(),
+                    max_per_owner: request.max_per_owner,
                 };
                 settings.check().map_err(ApiError::invalid)?;
                 Self::Pool(pool, PoolCall::Event(pool::Event::Configure(settings)))
