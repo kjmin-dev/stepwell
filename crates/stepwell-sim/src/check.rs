@@ -61,17 +61,21 @@ pub(crate) fn graph(memory: &Memory, unit: &UnitId) -> Result<(), String> {
         // A recovery runs tasks again whose attempts are unknown.
         let is_recovered = graph.incarnation != graph.created_at;
         let (mut started, mut tries) = (0, 0);
+        let mut goes_on = false;
         for row in data
             .attempts
             .range((task.task_no, 0)..=(task.task_no, u32::MAX))
             .map(|(_, row)| row)
             .filter(|row| row.generation == task.generation)
         {
-            started += u32::from(row.started_at.is_some());
+            // An attempt after one that waited is not another one.
+            started += u32::from(row.started_at.is_some() && !goes_on);
             tries += u32::from(row.error_class.is_some_and(Outcome::is_try));
-            if row.state == AttemptState::Lost && row.started_at.is_none() && !is_recovered {
+            let is_unused = row.state == AttemptState::Lost && row.started_at.is_none();
+            if is_unused && !goes_on && !is_recovered {
                 return Err(format!("{key} keeps an attempt that nobody has started"));
             }
+            goes_on = row.state == AttemptState::Waited;
         }
         if (task.attempts, task.tries) != (started, tries) {
             return Err(format!(
@@ -112,6 +116,9 @@ pub(crate) fn graph(memory: &Memory, unit: &UnitId) -> Result<(), String> {
         }
         if slot.is_none_or(|slot| slot.released_seq.is_some()) {
             return Err(format!("{key} is {state} without a slot"));
+        }
+        if slot.is_some_and(|slot| slot.attempt != Some(attempt.attempt)) {
+            return Err(format!("the slot of {key} belongs to another attempt"));
         }
         if attempt
             .deadline

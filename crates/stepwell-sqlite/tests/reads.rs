@@ -85,7 +85,7 @@ fn collecting() -> Counting {
          UPDATE task SET state = 3, last_attempt = 1 WHERE task_key = 'all';
          UPDATE task_body SET result = zeroblob({RESULT}) WHERE task_no <= {DEPENDENCIES};
          INSERT INTO attempt SELECT task_no, 1, 1, 1, 1, 'p', 1, 'e', 1000, 1000, 99999, 99999,
-           NULL, NULL FROM task WHERE task_key = 'all';
+           NULL, NULL, 0 FROM task WHERE task_key = 'all';
          INSERT INTO event SELECT task_no, 1000, 'task.succeeded', task_key, 1, zeroblob({RESULT})
            FROM task WHERE task_no <= {DEPENDENCIES};"
     ))

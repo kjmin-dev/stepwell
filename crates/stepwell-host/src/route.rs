@@ -17,6 +17,7 @@ pub enum Endpoint {
     ReadGraph(Name),
     ListTasks(Name),
     ReadTask(Name, Name),
+    Wake(Name, Name),
     ReadEvents(Name),
     AckEvents(Name),
     ListGraphs,
@@ -60,6 +61,11 @@ const TABLE: &[(&str, &str, &str, Build)] = &[
         n.next()
             .zip(n.next())
             .map(|(graph, task)| Endpoint::ReadTask(graph, task))
+    }),
+    ("POST", "graphs/*/tasks/*/wake", "wake", |n| {
+        n.next()
+            .zip(n.next())
+            .map(|(graph, task)| Endpoint::Wake(graph, task))
     }),
     ("GET", "graphs/*/events", "read_events", |n| {
         n.next().map(Endpoint::ReadEvents)
@@ -158,6 +164,7 @@ impl Endpoint {
             Self::ReadGraph(_) | Self::ListTasks(_) | Self::ReadTask(..) | Self::ReadEvents(_) => {
                 &[Scope::Client, Scope::Admin]
             }
+            Self::Wake(..) => &[Scope::Client, Scope::Executor],
             Self::Claim(_)
             | Self::Start(_)
             | Self::Inputs(_)

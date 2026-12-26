@@ -397,7 +397,7 @@ impl Files {
                             }
                             None => incarnation(database)?,
                         },
-                        offers: granted(database)?,
+                        offers: granted(database, now())?,
                         wake_at: Graph::wake_at(database)?,
                         push: interrupted_push(database)?,
                     },

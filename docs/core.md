@@ -42,7 +42,7 @@ A `Load` is an enum with one variant for each row set in [What each event loads]
 Events that arrive while a transaction of the same graph or pool is running can share the next one. This makes commits cheaper, because a busy graph then commits once for many small events.
 
 1. Events are handled in the order in which they arrived, and each one gets its own reply. An event that is refused changes nothing and does not affect the others.
-2. `Start`, `Heartbeat`, `Complete`, `AckEvents`, `FeedAcked`, and `FeedFailed` name the rows that they need, so consecutive events of these kinds share one load. Consecutive grants share a load as well. Every other event loads its rows after the changes of the previous ones were stored.
+2. `Start`, `Heartbeat`, `Complete`, `Wake`, `AckEvents`, `FeedAcked`, and `FeedFailed` name the rows that they need, so consecutive events of these kinds share one load. Consecutive grants share a load as well. Every other event loads its rows after the changes of the previous ones were stored.
 3. `Cancel` and `Delete` treat a settled graph differently from an active one. Before one of them, the graph therefore runs [Resolve](#resolve) for the events so far and, if no task is open, [Settle](#settle), as if those events had been in a transaction of their own.
 4. Apart from that, the follow-ups below run once, after all events. A graph therefore sends at most one report to each pool in a transaction.
 
@@ -112,6 +112,7 @@ Within a graph:
 | `Submit`, `Amend`, `Cancel`, `Delete` | [Client API](protocol.md#client-api) |
 | `AckEvents` | Client API |
 | `Start`, `Heartbeat`, `Complete` | [Executor API](protocol.md#executor-api) |
+| `Wake` | [Client or executor API](protocol.md#jobs-outside) |
 | `Grant` | A pool |
 | `FeedAcked`, `FeedFailed` | The host, after a push |
 | `Timer` | The host, when the earliest `wake_at` has passed |
@@ -129,7 +130,7 @@ The transitions below refer to these steps by name.
 
 **supersede(task).** Ends the current attempt, if there is one, because its result is no longer wanted:
 
-- An attempt that has not started becomes `superseded`. Its slot is released as `unused`, and the attempt is withdrawn with `Undispatch`.
+- An attempt that has not started becomes `superseded`. Its slot is released as `unused`, or as `interrupted` if the attempt goes on after a wait, and the attempt is withdrawn with `Undispatch`.
 - A started attempt becomes `superseded`, but its executor may still be working. The slot stays in use with `wake_at = lease_until` and is released when the executor reports or the lease ends, whichever comes first.
 
 **become ready(task).** Sets the state to `ready`, clears `wake_at`, sets `ready_at` to `now` if it is null, and runs touch(pool, now).
@@ -209,7 +210,7 @@ The host verifies the [run token](#run-tokens) before creating any of these even
 
 | Attempt | Result |
 |---|---|
-| `granted`, before `lease_until` | The attempt and the task become `running`. Store `executor` and `started_at`, set `deadline = now + max_attempt_ms` and `lease_until = min(now + lease, deadline)`, run wake by(task, `lease_until`), increase `attempts`, and return `Undispatch` |
+| `granted`, before `lease_until` | The attempt and the task become `running`. Store `executor` and `started_at`, set `deadline = now + max_attempt_ms` and `lease_until = min(now + lease, deadline)`, run wake by(task, `lease_until`), increase `attempts`, and return `Undispatch`. An attempt that [goes on after a wait](#wait-and-wake) keeps its `deadline` and does not increase `attempts` |
 | `running` with the same executor, before `lease_until` | Nothing changes. The reply is the same, with the remaining times |
 | `running` with another executor | `already_started` |
 | Anything else | `attempt_over` |
@@ -227,7 +228,10 @@ The reply contains the task's checkpoint if its generation is the current one.
 | Not started, or started by another executor | Any | `not_started` |
 | `succeeded` | Success | `accepted: true`, nothing changes |
 | `failed` | Failure | `accepted: true`, nothing changes |
+| `waited` | Waiting | `accepted: true`, nothing changes |
+| `waited` | Anything else | `accepted: false`. The slot belongs to the next attempt |
 | `running` or `lost`, in the current generation, and the task is not finished | Success | Accept, as described below |
+| `running` and current | Waiting | [Wait](#wait-and-wake) |
 | `running` and current | Failure | The attempt becomes `failed`, the slot is released with the class, and retry or fail runs |
 | Anything else | Any | `accepted: false` with a reason. If the attempt still holds a slot, release it with the reported outcome |
 
@@ -237,6 +241,27 @@ Accepting a success stores the result, its digest, and `result_hash = inputs_has
 
 The reasons for a refusal are `task_finished`, `superseded` (a newer generation exists), `graph_canceled`, and `attempt_over` (a failure of an attempt that is no longer current).
 
+### Wait and wake
+
+A task can [wait for a job outside](protocol.md#jobs-outside) without an executor.
+
+**Wait** ends the running attempt as `waited` and creates the next one, which goes on in its place:
+
+1. The new attempt is `granted` with the same slot and the same `deadline`. The slot now names this attempt.
+2. `granted_at` is the time at which an executor has to look after the job: `now + check_after_ms`, but not later than the `deadline`, or `now` if the attempt is `woken`. `lease_until` is `granted_at + START_WINDOW`, but not later than the `deadline`.
+3. The task becomes `granted` with `wake_at = granted_at`. The attempt is not dispatched before that. The pool hears nothing, because the slot stays in use.
+
+A `granted` attempt with a `deadline` is therefore one that goes on after a wait.
+
+**Wake** looks at the current attempt of the task:
+
+| Attempt | Result |
+|---|---|
+| `granted`, with `granted_at` in the future | Set `granted_at` to `now`, set `lease_until` again, dispatch the attempt, and reply `true` |
+| `granted` with a `deadline` | Reply `true`. An executor is about to look after the job |
+| `running` | Set `woken` and reply `true`. The executor may be about to report that it waits |
+| Anything else | Reply `false` |
+
 ### Timer
 
 The timer handles all rows whose `wake_at` has passed, at most 1,000 per transaction. Rows that are left stay due, so the host sends the next `Timer` at once. This also applies to a due task that another event of the transaction has loaded without its current attempt.
@@ -244,6 +269,9 @@ The timer handles all rows whose `wake_at` has passed, at most 1,000 per transac
 | Row | Action |
 |---|---|
 | Task `blocked` | [Resolve](#resolve) |
+| Task `granted`, before `granted_at` | Set `wake_at` to `granted_at` |
+| Task `granted` with a `deadline`, `deadline` reached | The same as for a `running` task |
+| Task `granted` with a `deadline`, `lease_until` reached | The slot is released as `unused`, and `Undispatch` is returned. The attempt becomes `lost`, and retry or fail runs with `interrupted` |
 | Task `granted`, before `lease_until` | `Dispatch` again and set `wake_at` to the next time in `DISPATCH_REPEATS`, or to `lease_until` after the last one |
 | Task `granted`, `lease_until` reached | The slot is released as `unused`, `Undispatch` is returned, the attempt is deleted, and the task becomes ready. No try is counted |
 | Task `running`, before `lease_until` | Set `wake_at` to `lease_until` |

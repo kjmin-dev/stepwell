@@ -262,6 +262,14 @@ pub struct GraphView {
     pub events: EventCounts,
 }
 
+/// Response to `POST /v1/graphs/{graph}/tasks/{task}/wake`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "engine"), non_exhaustive)]
+pub struct Woken {
+    /// Whether an executor looks after the job. If not, the task does not wait for one.
+    pub woken: bool,
+}
+
 /// Response to `POST /v1/graphs/{graph}/cancel`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(not(feature = "engine"), non_exhaustive)]
@@ -357,6 +365,8 @@ pub enum AttemptState {
     Lost,
     /// Its result is no longer wanted.
     Superseded,
+    /// Its executor waits for a job outside, and the next attempt looks after it.
+    Waited,
     /// A state that this version does not know.
     #[serde(other)]
     Unknown,

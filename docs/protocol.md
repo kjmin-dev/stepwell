@@ -26,8 +26,8 @@ Each API token belongs to one namespace and has one scope. Graph and pool names 
 
 | Scope | May |
 |---|---|
-| `client` | Submit, amend, cancel, read, and delete graphs; read and acknowledge events |
-| `executor` | Claim, start, extend, and complete attempts, and read their inputs |
+| `client` | Submit, amend, cancel, read, and delete graphs; wake tasks; read and acknowledge events |
+| `executor` | Claim, start, extend, and complete attempts, read their inputs, and wake tasks |
 | `admin` | Configure, stop, resume, and read pools; list and read graphs |
 
 ### Identifiers
@@ -63,6 +63,7 @@ List endpoints accept `limit` and `cursor`. The response contains `next`, the `c
 | `retain_ms` | 0 to 100 years, default 7 days |
 | `retry_after_ms` | 0 to 1 hour; larger values are clamped |
 | `wait_ms` | 0 to 30 seconds |
+| `check_after_ms` | 1 second to 24 hours; other values are clamped |
 | `limit` | 1 to 500, default 100. For `claim`, 1 to 100, default 1 |
 | Pool capacity | 0 to 1,000 |
 | `max_attempt_ms` | 1 second to 24 hours |
@@ -80,6 +81,7 @@ Requests that exceed a limit return `too_large` if a body, payload, result, or c
 | [`GET /v1/graphs/{graph}`](#read-a-graph) | Read the state of a graph |
 | [`GET /v1/graphs/{graph}/tasks`](#read-tasks) | List tasks |
 | [`GET /v1/graphs/{graph}/tasks/{task}`](#read-tasks) | Read one task with its payload and attempts |
+| [`POST /v1/graphs/{graph}/tasks/{task}/wake`](#jobs-outside) | Announce news of a job outside |
 | [`GET /v1/graphs/{graph}/events`](#read-events) | Read events |
 | [`POST /v1/graphs/{graph}/events/ack`](#read-events) | Acknowledge events |
 | `GET /v1/graphs` | List graphs. Requires the `admin` scope |
@@ -422,17 +424,21 @@ A checkpoint is a small JSON value that tells the next attempt where to continue
 - A checkpoint belongs to one generation. It is deleted when the task finishes, and a new generation starts without one.
 - It does not replace the result, and applications do not see it.
 
-**Complete** adds an `outcome` field to the body, set to either:
+**Complete** adds an `outcome` field to the body, set to one of these:
 
 ```json
 { "succeeded": { "result": { "ref": "pages/1-311.png" }, "digest": "sha256:9f86…" } }
 ```
 
-or:
-
 ```json
 { "failed": { "class": "throttled", "message": "429 from render-api", "retry_after_ms": 2000 } }
 ```
+
+```json
+{ "waiting": { "check_after_ms": 60000 } }
+```
+
+The last one is for [jobs outside](#jobs-outside).
 
 `digest` is optional and identifies the content the task produced, formatted as `sha256:` followed by 64 lowercase hexadecimal digits. If a later run produces the same digest, dependent tasks keep their results. Without a digest, the engine uses the SHA-256 of the `result` bytes.
 
@@ -448,6 +454,24 @@ The response says whether the report was accepted. A repeated report gets the sa
 | `superseded` | An amendment started a new generation |
 | `graph_canceled` | The graph was canceled |
 | `attempt_over` | The attempt failed after the engine had already given up on it |
+
+### Jobs outside
+
+Some services take a job, work on it for minutes or hours, and report later. An executor does not have to wait for them:
+
+1. It begins the job and saves its number as a [checkpoint](#attempt-requests).
+2. It completes the attempt with `waiting` and can work on something else. The attempt ends in the state `waited`.
+3. After `check_after_ms`, the engine dispatches another attempt. An executor starts it, finds the number in the checkpoint, and asks the service for the result. Then it reports the result, or `waiting` once more.
+
+If the service can call a webhook, its receiver sends this request, and the engine dispatches the next attempt at once:
+
+`POST /v1/graphs/{graph}/tasks/{task}/wake` takes no body and needs the scope `client` or `executor`. It returns `{ "woken": true }`, or `false` if the task does not wait for a job. It can be repeated, and it is not lost if it arrives before the attempt has been completed. It carries no result, so a request that comes too early or too often only makes an executor look once more.
+
+- The task keeps its slot in the pool all the time, because the job still uses the service. Its state is `granted` until the next attempt starts.
+- All attempts of a job share the time limit `max_attempt_ms`, which starts with the first one. After that, the task fails with `timeout` or is tried again, and the checkpoint is still there.
+- Together, they count as one attempt for `max_attempts` and in the `timing` of the event, and waiting never costs a try.
+- If the graph is canceled or the task runs again because of an amendment, the slot becomes free at once. The engine cannot stop the job. An application that needs this stops it at the service.
+- Each look costs about as much as a short attempt. If there is a webhook, a long `check_after_ms` is enough for the case that its request gets lost.
 
 ### Obligations of an executor
 

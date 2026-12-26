@@ -128,6 +128,7 @@ pub fn reply(graph: &Name, event: &EventKind, reply: Reply) -> Result<Response, 
                 },
             )
         }
+        Reply::Woken(woken) => Response::json(200, &wire::Woken { woken }),
         Reply::Completed(result) => {
             let reason = result.err().map(|reason| reason.as_str().to_owned());
             Response::json(
@@ -205,6 +206,7 @@ fn attempt_state(state: AttemptState) -> wire::AttemptState {
         AttemptState::Failed => wire::AttemptState::Failed,
         AttemptState::Lost => wire::AttemptState::Lost,
         AttemptState::Superseded => wire::AttemptState::Superseded,
+        AttemptState::Waited => wire::AttemptState::Waited,
     }
 }
 

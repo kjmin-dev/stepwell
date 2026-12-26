@@ -89,6 +89,7 @@ impl Handler for Render {
 |---|---|
 | `Attempt` | Exposes the task, kind, attempt number, payload, and the results of the dependencies: `inputs()` returns all of them, and `input(key)` one. Both read all pages once and keep them in memory, so further calls send nothing. [Inputs](#inputs) describes the limits |
 | `checkpoint()`, `save_checkpoint(&value)` | Reads what an earlier attempt of this generation has saved, and saves something for the next one. A handler that orders an expensive job elsewhere saves its number, so that a retry waits for the same job instead of ordering another one. Saving also extends the lease and replaces a heartbeat |
+| `Failure::waiting(time)` | Ends the attempt while a [job outside](protocol.md#jobs-outside) goes on. The handler runs again after this time, or when `Client::wake` is called for the task, and finds the job in its checkpoint. This is not a failure and costs no try |
 | `idempotency_key()` | A key for external services that recognize repeated requests. All attempts of a generation share it, so a retry does not pay twice for a request whose answer was lost. A handler that sends several requests adds something that tells them apart |
 | `until_canceled(future)` | Runs a future until it finishes or the attempt is over. If the attempt ends first, the future is dropped to cancel its requests, and a failure is returned that `?` passes on |
 | `canceled()`, `is_canceled()` | Resolves, or tells, when the attempt is over, for handlers that need to clean up |

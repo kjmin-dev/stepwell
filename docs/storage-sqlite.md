@@ -101,6 +101,7 @@ CREATE TABLE attempt (
   deadline    INTEGER,
   ended_at    INTEGER,
   error_class INTEGER,
+  woken       INTEGER NOT NULL,
   PRIMARY KEY (task_no, attempt)
 ) STRICT, WITHOUT ROWID;
 

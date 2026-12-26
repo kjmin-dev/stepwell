@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use stepwell::{
-    Attempt, ErrorCode, Executor, Failure, Graph, GraphStatus, KnownResult, Pool, Success, Task,
+    Attempt, AttemptState, ErrorCode, Executor, Failure, Graph, GraphStatus, KnownResult, Pool,
+    Success, Task, TaskState,
 };
 use support::{Server, Sink};
 
@@ -144,6 +145,79 @@ async fn a_new_graph_continues_with_the_results_of_a_deleted_one() {
         (last.attempts, last.result.unwrap().parse::<u32>().unwrap()),
         (0, 15)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn news_of_a_job_outside_wake_its_task() {
+    let mut server = Server::start(&[]).await;
+    let settings = Pool::new("work", 1);
+    server
+        .admin()
+        .configure_pool("work", &settings)
+        .await
+        .unwrap();
+    let begin = |server: &Server| {
+        let executor = Executor::new(server.executor(), "work").concurrency(4);
+        tokio::spawn(
+            executor
+                .handle_fn("train", async |attempt: Attempt| {
+                    if let Some(job) = attempt.checkpoint::<String>()? {
+                        return Success::json(&format!("{job} by {}", attempt.number()));
+                    }
+                    attempt.save_checkpoint("job-7").await?;
+                    // Far longer than this test.
+                    Err(Failure::waiting(Duration::from_hours(1)))
+                })
+                .run(),
+        )
+    };
+    let worker = begin(&server);
+    let graph = Graph::new("owner")
+        .task(Task::new("first", "train", "work"))
+        .task(Task::new("second", "train", "work"));
+    server.client().submit("g", &graph).await.unwrap();
+    for (number, task) in ["first", "second"].into_iter().enumerate() {
+        let client = server.client();
+        let waited = async || {
+            for _ in 0..200 {
+                let history = client.task("g", task).await.unwrap().history;
+                if history.iter().any(|a| a.state == AttemptState::Waited) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{task} does not wait");
+        };
+        waited().await;
+        let view = client.graph("g").await.unwrap();
+        assert_eq!(
+            view.tasks.ready,
+            1 - u32::try_from(number).unwrap(),
+            "the slot is in use"
+        );
+        if number == 1 {
+            // The wait survives a crash.
+            worker.abort();
+            server.kill();
+            server.restart().await;
+            begin(&server);
+            // Nobody looks after the job before the news arrive.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let history = server.client().task("g", task).await.unwrap().history;
+            assert_eq!(history[0].state, AttemptState::Granted);
+        }
+        assert!(server.client().wake("g", task).await.unwrap());
+        for _ in 0..200 {
+            if server.client().task("g", task).await.unwrap().state == TaskState::Succeeded {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let done = server.client().task("g", task).await.unwrap();
+        let result = done.result.expect("the task has a result");
+        assert!(result.parse::<String>().unwrap().starts_with("job-7 by "));
+        assert_eq!(done.attempts, 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

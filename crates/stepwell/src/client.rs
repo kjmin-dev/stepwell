@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use stepwell_protocol::{
     Acknowledgment, Amendment, Applied, CanceledGraph, Claim, Claimed, ErrorBody, ErrorCode,
     ErrorInfo, Event, EventList, GraphList, GraphStatus, GraphView, Info, PoolList, PoolView,
-    TaskDetail, TaskList, TaskState,
+    TaskDetail, TaskList, TaskState, Woken,
 };
 
 use crate::graph::millis;
@@ -343,6 +343,22 @@ impl<T: Transport> Client<T> {
     pub async fn cancel(&self, id: &str) -> Result<CanceledGraph, Error> {
         self.call::<(), _>("POST", format!("/v1/graphs/{}/cancel", encode(id)), None)
             .await
+    }
+
+    /// Tells a task that the job outside it [waits](crate::Failure::waiting) for has news, so
+    /// that an executor looks after it at once. Call this when the external service reports, for
+    /// example through a webhook. The token can have the scope `client` or `executor`.
+    ///
+    /// Returns whether the task waits for a job. The call can be repeated, and it can also come
+    /// before the handler has ended.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` if the graph or the task does not exist.
+    pub async fn wake(&self, id: &str, task: &str) -> Result<bool, Error> {
+        let path = format!("/v1/graphs/{}/tasks/{}/wake", encode(id), encode(task));
+        let answer: Woken = self.call::<(), _>("POST", path, None).await?;
+        Ok(answer.woken)
     }
 
     /// Deletes a settled or canceled graph. A graph that does not exist is not an error.

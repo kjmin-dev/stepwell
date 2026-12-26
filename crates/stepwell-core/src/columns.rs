@@ -24,7 +24,7 @@ pub const TASK_COLUMNS: usize = 19;
 /// Columns of [`attempt`] in the table `attempt a`.
 pub const ATTEMPT: &str = "a.task_no, a.attempt, a.generation, a.state, a.token_key, \
     a.pool_id, a.slot_no, a.executor, a.granted_at, a.started_at, a.lease_until, a.deadline, \
-    a.ended_at, a.error_class";
+    a.ended_at, a.error_class, a.woken";
 /// Columns of [`slot`] in the table `graph_slot s`.
 pub const SLOT: &str = "s.pool_id, s.slot_no, s.task_no, s.attempt, s.route, \
     s.max_attempt_ms, s.wake_at, s.outcome, s.released_seq";
@@ -287,6 +287,7 @@ pub fn attempt(row: &dyn Row) -> Read<AttemptRow> {
         deadline: row.int(11),
         ended_at: row.int(12),
         error_class: class.transpose()?,
+        woken: int(row, 14, "attempt.woken")? != 0,
     })
 }
 

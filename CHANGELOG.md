@@ -12,4 +12,5 @@ The first release. It is tested, but has not been used in production yet. [ROADM
 - `stepwell-server` for virtual machines and containers, on SQLite files, PostgreSQL 18 and 19, or MySQL 9.7 and 26.10
 - `stepwell-cloudflare`, the engine as a Worker with Durable Objects and Queues
 - `stepwell`, the Rust SDK for applications and executors, with an engine in memory for tests
+- Tasks that wait for a job at another service without an executor, and go on when a webhook reports its end
 - Checkpoints, with which a retry continues where the last attempt stopped

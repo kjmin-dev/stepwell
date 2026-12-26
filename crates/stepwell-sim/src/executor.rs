@@ -409,6 +409,9 @@ impl World<'_> {
 
     fn outcome(&mut self, id: usize) -> Report {
         let kind = self.executors.all[&id].dispatch.kind.clone();
+        if self.strikes(self.config.waits) {
+            return self.wait(id);
+        }
         let class = if *kind == *"bad" {
             Outcome::Permanent
         } else if self.outage.contains(&self.now) {
@@ -437,6 +440,23 @@ impl World<'_> {
             class,
             message: "simulated \"error\"".into(),
             retry_after_ms,
+        }
+    }
+
+    /// The executor leaves the work to a job outside. That may report before the engine knows that
+    /// the task waits, at another time, or never.
+    fn wait(&mut self, id: usize) -> Report {
+        self.count("waits outside");
+        let dispatch = &self.executors.all[&id].dispatch;
+        let (unit, task) = (graph_unit(&dispatch.graph.id), dispatch.task.clone());
+        if self.rng.chance(50) {
+            let range = *self.rng.pick(&[100, 60_000, 600_000]);
+            let delay = self.rng.millis(range);
+            let news = Message::Graph(Event::Wake(task));
+            self.after(delay, Action::Arrive(unit, news, Origin::Nobody));
+        }
+        Report::Waiting {
+            check_after_ms: self.rng.millis(400_000),
         }
     }
 

@@ -160,6 +160,14 @@ impl Graph {
                         loads.push(load);
                     }
                 }
+                Event::Wake(task) => loads.push(Load::Attempt {
+                    task: task.clone(),
+                    // Only the current one matters.
+                    attempt: 0,
+                    body: false,
+                    checkpoint: false,
+                    dependents: false,
+                }),
                 Event::Grant(grant) => {
                     let at = classes.iter().position(|(pool, _)| *pool == grant.pool);
                     let at = at.unwrap_or_else(|| {
@@ -448,6 +456,7 @@ impl Graph {
             Event::Start(caller) => self.start(&caller, rows),
             Event::Heartbeat(caller, save) => self.heartbeat(&caller, save),
             Event::Complete(caller, report) => Ok(self.complete(&caller, report)),
+            Event::Wake(task) => self.wake(&task),
             Event::Grant(grant) => {
                 self.accept_grant(grant);
                 Ok(Reply::Done)
@@ -729,14 +738,16 @@ impl Graph {
         else {
             return;
         };
-        let started = match (row.task_no, row.attempt) {
+        // An attempt that goes on after a wait has the deadline of the first one.
+        let limit = row.max_attempt_ms;
+        let deadline = match (row.task_no, row.attempt) {
             (Some(task), Some(attempt)) => self
                 .work
                 .attempt(task, attempt)
-                .and_then(|attempt| attempt.started_at),
+                .and_then(|attempt| attempt.deadline),
             _ => None,
         };
-        let run_ms = started.map(|at| self.now() - at);
+        let run_ms = deadline.map(|at| self.now() - (at - limit));
         self.touch_now(pool);
         let seq = self.work.link(pool).map(|link| link.seq);
         let row = self.work.slot_mut(pool, slot);
@@ -762,8 +773,13 @@ impl Graph {
             (row.state, row.pool_id.clone(), row.slot_no, row.lease_until);
         match state {
             AttemptState::Granted => {
+                let outcome = if row.continues() {
+                    Outcome::Interrupted
+                } else {
+                    Outcome::Unused
+                };
                 self.undispatch(&pool, slot, attempt);
-                self.release(&pool, slot, Outcome::Unused);
+                self.release(&pool, slot, outcome);
             }
             AttemptState::Running => {
                 self.work.slot_mut(&pool, slot).wake_at = Some(lease);
@@ -955,6 +971,7 @@ fn is_small(event: &Event) -> bool {
         Event::Start(_)
             | Event::Heartbeat(..)
             | Event::Complete(..)
+            | Event::Wake(_)
             | Event::Ack { .. }
             | Event::FeedAcked { .. }
             | Event::FeedFailed { .. }

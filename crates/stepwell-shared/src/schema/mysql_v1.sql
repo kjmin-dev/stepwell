@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS attempt (
   deadline    bigint,
   ended_at    bigint,
   error_class smallint,
+  woken       smallint     NOT NULL,
   PRIMARY KEY (graph_no, task_no, attempt)
 ) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
 

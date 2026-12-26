@@ -96,7 +96,7 @@ The integer codes below are permanent, and retired codes are never reused.
 | 3 | `running` | `failed` | `deleting` | `stopped`: waits for an operator |
 | 4 | `retry_wait` | `lost` | | |
 | 5 | `succeeded` | `superseded` | | |
-| 6 | `failed` | | | |
+| 6 | `failed` | `waited`: goes on with the next attempt | | |
 | 7 | `skipped` | | | |
 | 8 | `canceled` | | | |
 
@@ -140,6 +140,7 @@ The integer codes below are permanent, and retired codes are never reused.
 - `pool.max_per_owner` is null if owners have no limit.
 - `pool.state_until` is the end of the pause while a pool is `tripped`, and the earliest time for more trials while it is `probing`.
 - `task.ready_at` records when the current generation first became ready and is the baseline for queue wait times reported in events.
+- `attempt.woken` is 1 if news of a [job outside](core.md#wait-and-wake) came while the attempt was running.
 - `attempt` rows of started attempts remain until the graph is deleted, providing a record of the run and letting the engine verify late success reports from earlier attempts.
 - Before an executor starts work, `attempt.lease_until` holds the time limit to start the attempt, while `started_at` and `deadline` remain null. Once an executor starts, `started_at` and `deadline` are set and `attempt.lease_until` tracks the heartbeat lease.
 

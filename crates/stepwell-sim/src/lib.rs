@@ -82,6 +82,8 @@ pub const COVERAGE: &[&str] = &[
     "settled",
     "submitted",
     "throttled",
+    "waits outside",
+    "woken",
 ];
 
 /// Smaller configurations that still fail, starting with the given one.

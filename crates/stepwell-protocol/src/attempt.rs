@@ -175,6 +175,14 @@ pub struct Failed {
     pub retry_after_ms: Option<i64>,
 }
 
+/// The task waits for a job outside.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Waiting {
+    /// Time after which another executor looks after the job, unless the task is woken before.
+    pub check_after_ms: i64,
+}
+
 /// How an attempt ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -183,6 +191,8 @@ pub enum Outcome {
     Succeeded(Succeeded),
     /// It failed.
     Failed(Failed),
+    /// It has begun a job outside that goes on without an executor.
+    Waiting(Waiting),
 }
 
 /// Body of `attempts/complete`.

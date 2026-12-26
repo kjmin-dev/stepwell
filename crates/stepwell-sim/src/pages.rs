@@ -283,6 +283,6 @@ pub fn compare_pages<D: Database>(database: D) -> D {
 fn len(report: &Report) -> usize {
     match report {
         Report::Succeeded { result, .. } => result.len(),
-        Report::Failed { .. } => 0,
+        Report::Failed { .. } | Report::Waiting { .. } => 0,
     }
 }

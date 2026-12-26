@@ -6,7 +6,7 @@ use super::types::{
     Started,
 };
 use crate::constants::{
-    ACCEPT_MARGIN, DISPATCH_REPEATS, MAX_RETRY_AFTER, START_WINDOW, heartbeat, lease,
+    ACCEPT_MARGIN, CHECK_RANGE, DISPATCH_REPEATS, MAX_RETRY_AFTER, START_WINDOW, heartbeat, lease,
 };
 use crate::event::{self, Timing};
 use crate::hash::Hash;
@@ -127,6 +127,7 @@ impl Graph {
             deadline: None,
             ended_at: None,
             error_class: None,
+            woken: false,
         });
         self.touch_later(&pool);
         self.dispatch(task, attempt, route);
@@ -179,21 +180,24 @@ impl Graph {
             .slot(&pool, slot)
             .map_or(0, |slot| slot.max_attempt_ms);
         let row = self.work.attempt_mut(no, caller.attempt);
+        let is_first = !row.continues();
         row.state = AttemptState::Running;
         row.executor = Some(caller.executor.clone());
         row.started_at = Some(now);
-        row.deadline = Some(now + limit);
-        row.lease_until = now + limit.min(lease(limit));
+        let deadline = *row.deadline.get_or_insert(now + limit);
+        row.lease_until = deadline.min(now + lease(row.limit()));
         let until = row.lease_until;
         let task = self.work.task_mut(no);
         task.state = TaskState::Running;
-        task.attempts += 1;
-        let note = Note::Started {
-            pool: task.pool_id.clone(),
-            class: task.class,
-            wait_ms: now - task.ready_at.unwrap_or(now),
-        };
-        self.notes.push(note);
+        if is_first {
+            task.attempts += 1;
+            let note = Note::Started {
+                pool: task.pool_id.clone(),
+                class: task.class,
+                wait_ms: now - task.ready_at.unwrap_or(now),
+            };
+            self.notes.push(note);
+        }
         self.wake_by(no, until);
         self.undispatch(&pool, slot, caller.attempt);
         Ok(self.started(no, caller.attempt, rows))
@@ -314,7 +318,14 @@ impl Graph {
         let (pool, slot, state) = (attempt.pool_id.clone(), attempt.slot_no, attempt.state);
         match (state, report) {
             (AttemptState::Succeeded, Report::Succeeded { .. })
-            | (AttemptState::Failed, Report::Failed { .. }) => Ok(Ok(())),
+            | (AttemptState::Failed, Report::Failed { .. })
+            | (AttemptState::Waited, Report::Waiting { .. }) => Ok(Ok(())),
+            // The slot belongs to the next attempt.
+            (AttemptState::Waited, _) => Ok(Err(Reason::AttemptOver)),
+            (AttemptState::Running, Report::Waiting { check_after_ms }) if current && open => {
+                self.wait(no, caller.attempt, check_after_ms);
+                Ok(Ok(()))
+            }
             (AttemptState::Running | AttemptState::Lost, Report::Succeeded { result, digest })
                 if open =>
             {
@@ -342,6 +353,7 @@ impl Graph {
                 let (outcome, failure) = match report {
                     Report::Succeeded { .. } => (Outcome::Succeeded, false),
                     Report::Failed { class, .. } => (class, true),
+                    Report::Waiting { .. } => (Outcome::Interrupted, true),
                 };
                 self.release(&pool, slot, outcome);
                 Ok(Err(match graph_state {
@@ -355,6 +367,91 @@ impl Graph {
         }
     }
 
+    /// Ends the attempt and plans the next one, which looks after the job outside. It takes over
+    /// the slot and the deadline, because the job still needs the resource of the pool.
+    fn wait(&mut self, no: u32, number: u32, check_after: Millis) {
+        let now = self.now();
+        let (shortest, longest) = CHECK_RANGE;
+        let row = self.work.attempt_mut(no, number);
+        row.state = AttemptState::Waited;
+        row.ended_at = Some(now);
+        let deadline = row.deadline.expect("a running attempt has a deadline");
+        let at = if row.woken {
+            now
+        } else {
+            deadline.min(now + check_after.clamp(shortest, longest))
+        };
+        let (pool, slot, generation) = (row.pool_id.clone(), row.slot_no, row.generation);
+        let graph = self.work.graph_mut();
+        let next = graph.next_attempt;
+        graph.next_attempt += 1;
+        self.work.insert_attempt(AttemptRow {
+            task_no: no,
+            attempt: next,
+            generation,
+            state: AttemptState::Granted,
+            token_key: self.context.token_key,
+            pool_id: pool.clone(),
+            slot_no: slot,
+            executor: None,
+            // Nobody hears of the attempt before this time.
+            granted_at: at,
+            started_at: None,
+            lease_until: deadline.min(at + START_WINDOW),
+            deadline: Some(deadline),
+            ended_at: None,
+            error_class: None,
+            woken: false,
+        });
+        self.work.slot_mut(&pool, slot).attempt = Some(next);
+        let task = self.work.task_mut(no);
+        task.state = TaskState::Granted;
+        task.last_attempt = Some(next);
+        task.wake_at = Some(at);
+        if at == now {
+            self.look_after(no, next);
+        }
+    }
+
+    /// Offers the next attempt of a task that waits for a job outside.
+    fn look_after(&mut self, no: u32, number: u32) {
+        let now = self.now();
+        let row = self.work.attempt_mut(no, number);
+        row.granted_at = now;
+        row.lease_until = (now + START_WINDOW).min(row.deadline.unwrap_or(Millis::MAX));
+        let (lease, pool, slot) = (row.lease_until, row.pool_id.clone(), row.slot_no);
+        self.work.task_mut(no).wake_at = Some(lease.min(now + DISPATCH_REPEATS[0]));
+        if let Some(route) = self.work.slot(&pool, slot).map(|slot| slot.route.clone()) {
+            self.dispatch(no, number, route);
+        }
+    }
+
+    pub(super) fn wake(&mut self, key: &Name) -> Result<Reply, Reject> {
+        self.visible()?;
+        let task = self.work.task_no(key).and_then(|no| self.work.task(no));
+        let task = task.ok_or_else(|| Reject::new(Code::NotFound, "the task does not exist"))?;
+        let now = self.now();
+        let current = task.last_attempt.map(|number| (task.task_no, number));
+        let attempt = current.and_then(|(no, number)| self.work.attempt(no, number));
+        let state = attempt.map(|attempt| (attempt.state, attempt.granted_at > now));
+        let Some(((no, number), (state, is_planned))) = current.zip(state) else {
+            return Ok(Reply::Woken(false));
+        };
+        match state {
+            AttemptState::Granted if is_planned => self.look_after(no, number),
+            // The executor may be about to report that it waits.
+            AttemptState::Running => self.work.attempt_mut(no, number).woken = true,
+            // An executor is about to look after the job.
+            AttemptState::Granted
+                if self
+                    .work
+                    .attempt(no, number)
+                    .is_some_and(AttemptRow::continues) => {}
+            _ => return Ok(Reply::Woken(false)),
+        }
+        Ok(Reply::Woken(true))
+    }
+
     fn accept(&mut self, no: u32, attempt: u32, result: Bytes, digest: Option<Hash>) {
         let now = self.now();
         if self.work.task(no).and_then(|task| task.last_attempt) != Some(attempt) {
@@ -363,10 +460,10 @@ impl Graph {
         let row = self.work.attempt_mut(no, attempt);
         row.state = AttemptState::Succeeded;
         row.ended_at = Some(now);
-        let (pool, slot, started) = (row.pool_id.clone(), row.slot_no, row.started_at);
+        let (pool, slot) = (row.pool_id.clone(), row.slot_no);
         self.release(&pool, slot, Outcome::Succeeded);
         let digest = digest.unwrap_or_else(|| Hash::of_bytes(&result));
-        let time = self.timing(no, started);
+        let time = self.timing(no, Some(attempt));
         let task = self.work.task_mut(no);
         let inputs = task
             .inputs_hash
@@ -378,9 +475,19 @@ impl Graph {
         self.finish(no, TaskState::Succeeded, "task.succeeded", body);
     }
 
-    fn timing(&self, no: u32, started: Option<Millis>) -> Timing {
+    fn timing(&self, no: u32, number: Option<u32>) -> Timing {
         let task = self.work.task(no).expect("the task was loaded");
-        let started = started.unwrap_or_else(|| self.now());
+        let started = number
+            .and_then(|number| self.work.attempt(no, number))
+            .and_then(|row| {
+                // An attempt that went on after a wait has the deadline of the first one.
+                let slot = self.work.slot(&row.pool_id, row.slot_no);
+                let first = slot.zip(row.deadline);
+                first
+                    .map(|(slot, end)| end - slot.max_attempt_ms)
+                    .or(row.started_at)
+            })
+            .unwrap_or_else(|| self.now());
         Timing {
             attempts: task.attempts,
             tries: task.tries,
@@ -404,10 +511,7 @@ impl Graph {
                 event::error(class, &message)
             };
             self.work.set_error(no, error.clone());
-            let started = last
-                .and_then(|a| self.work.attempt(no, a))
-                .and_then(|attempt| attempt.started_at);
-            let body = event::failed(&error, Some(self.timing(no, started)));
+            let body = event::failed(&error, Some(self.timing(no, last)));
             self.finish(no, TaskState::Failed, "task.failed", body);
             return;
         }
@@ -445,12 +549,15 @@ impl Graph {
             .attempt(no, number)
             .expect("the current attempt was loaded");
         let (granted_at, lease) = (attempt.granted_at, attempt.lease_until);
-        let limit = attempt.deadline.zip(attempt.started_at);
+        let (deadline, continues) = (attempt.deadline, attempt.continues());
         let (pool, slot) = (attempt.pool_id.clone(), attempt.slot_no);
         if now < lease {
-            if state == TaskState::Granted {
+            if state == TaskState::Granted && now < granted_at {
+                self.work.task_mut(no).wake_at = Some(granted_at);
+            } else if state == TaskState::Granted {
                 let next = DISPATCH_REPEATS.iter().map(|delay| granted_at + delay);
-                let next = next.chain([lease]).find(|at| *at > now).unwrap_or(lease);
+                let next = next.chain([lease]).find(|at| *at > now);
+                let next = next.map_or(lease, |at| at.min(lease));
                 self.work.task_mut(no).wake_at = Some(next);
                 if let Some(route) = self.work.slot(&pool, slot).map(|slot| slot.route.clone()) {
                     self.dispatch(no, number, route);
@@ -460,7 +567,20 @@ impl Graph {
             }
             return;
         }
-        if state == TaskState::Granted {
+        let is_late = deadline.is_some_and(|at| now >= at);
+        if continues && !is_late {
+            // No executor has looked after the job. The checkpoint tells a later one about it.
+            self.undispatch(&pool, slot, number);
+            self.release(&pool, slot, Outcome::Unused);
+            let row = self.work.attempt_mut(no, number);
+            row.state = AttemptState::Lost;
+            row.ended_at = Some(now);
+            row.error_class = Some(Outcome::Interrupted);
+            let text = "no executor has looked after the job outside";
+            self.retry_or_fail(no, Outcome::Interrupted, text, 0);
+            return;
+        }
+        if state == TaskState::Granted && !continues {
             self.undispatch(&pool, slot, number);
             self.release(&pool, slot, Outcome::Unused);
             // Nothing refers to it any more. Without executors, there would be a new one every
@@ -469,17 +589,18 @@ impl Graph {
             self.become_ready(no);
             return;
         }
-        let (class, message) = match limit {
-            Some((deadline, started)) if now >= deadline => {
-                let seconds = (deadline - started) / 1_000;
-                let text = format!("the attempt did not finish within {seconds} s");
-                (Outcome::Timeout, text)
-            }
-            _ => {
-                let text = "the executor stopped sending heartbeats";
-                (Outcome::Lost, text.to_owned())
-            }
+        let (class, message) = if is_late {
+            let limit = self.work.slot(&pool, slot).map(|slot| slot.max_attempt_ms);
+            let seconds = limit.unwrap_or(0) / 1_000;
+            let text = format!("the attempt did not finish within {seconds} s");
+            (Outcome::Timeout, text)
+        } else {
+            let text = "the executor stopped sending heartbeats";
+            (Outcome::Lost, text.to_owned())
         };
+        if continues {
+            self.undispatch(&pool, slot, number);
+        }
         let row = self.work.attempt_mut(no, number);
         row.state = AttemptState::Lost;
         row.ended_at = Some(now);

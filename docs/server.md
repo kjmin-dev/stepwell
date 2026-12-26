@@ -116,7 +116,7 @@ pools/<first two digits>/<SHA-256 of "namespace|pool">.db
 
 #### After a start
 
-Timers, offers, and the knowledge of which pushes are on their way exist only in memory. The server reads the list of all units, accepts requests, and restores the units in the background, 16 at a time and in the order of their next check, so those with work come first. To restore a unit, it reads the next timer, offers all granted attempts again, and treats a push that was interrupted as failed, so it is repeated soon.
+Timers, offers, and the knowledge of which pushes are on their way exist only in memory. The server reads the list of all units, accepts requests, and restores the units in the background, 16 at a time and in the order of their next check, so those with work come first. To restore a unit, it reads the next timer, offers all granted attempts again except those that [wait for a job outside](core.md#wait-and-wake), and treats a push that was interrupted as failed, so it is repeated soon.
 
 Only the task that handles the events of a unit restores it, always before the first event. An early request to a graph therefore restores that graph at once. Since no transaction of the unit can run in between, an old timer never replaces a newer one, and an attempt that was started or withdrawn after the start is never offered again. Executors that ask before an attempt is offered wait for it as usual.
 
