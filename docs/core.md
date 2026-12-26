@@ -83,7 +83,6 @@ These values are part of the engine and cannot be configured.
 | `OFFER_REPEAT` | 30 s | Repeating a grant that the graph has not confirmed |
 | `SLOT_MARGIN` | 2 min | Extra lifetime of a slot in the pool |
 | `ACCEPT_MARGIN` | 1 min | How much of that margin must remain when a graph accepts a slot |
-| `MAX_ATTEMPTS` | 1,000 | Started attempts in one generation |
 | `WAITING_CAP` | 1,000 | Maximum waiting tasks reported for a class |
 | `FOLLOW_UP_ROWS` | 1,000 | Changed rows after which follow-ups move to the next transaction |
 | `FOLLOW_UP_BYTES` | 4 MiB | Reused results after which follow-ups move to the next transaction |
@@ -138,10 +137,11 @@ The transitions below refer to these steps by name.
 
 **retry or fail(task, class).** Runs when the current started attempt ends without a result:
 
-1. For `transient`, `permanent`, and `lost`, increase `tries`.
-2. If the class is `permanent`, if the class is counted and `tries` has reached `max_tries`, or if `attempts` has reached `MAX_ATTEMPTS`, finish the task as `failed` with this class and message.
-3. Otherwise, if the class is `operator`, the task becomes ready again.
-4. Otherwise, the state becomes `retry_wait` with `wake_at = now + delay`. The delay is the larger of `retry_after_ms` and a random duration between zero and `min(60 s, 1 s × 2^(attempts − 1))`.
+1. For `transient`, `permanent`, `lost`, and `timeout`, increase `tries`.
+2. If the class is `permanent`, or if the class is counted and `tries` has reached `max_tries`, finish the task as `failed` with this class and message.
+3. Otherwise, if `attempts` has reached `max_attempts`, finish the task as `failed` with this class. The message says that this was the last attempt.
+4. Otherwise, choose a delay. It is the larger of `retry_after_ms` and a random duration between zero and `min(longest, 1 s × 2^(attempts − 1))`, where `longest` is 10 minutes for `throttled` and `unavailable`, and 60 s for other classes. For `interrupted`, the random part is zero.
+5. If the class is `operator` or the delay is zero, the task becomes ready again. Otherwise, the state becomes `retry_wait` with `wake_at = now + delay`.
 
 ### Submit and amend
 
@@ -207,7 +207,9 @@ The host verifies the [run token](#run-tokens) before creating any of these even
 | `running` with another executor | `already_started` |
 | Anything else | `attempt_over` |
 
-**Heartbeat:** if the attempt is `running`, belongs to this executor, and has not reached `lease_until`, set `lease_until = min(now + LEASE, deadline)` and the task's `wake_at` to the same time. Otherwise, reply `attempt_over`. A superseded attempt gets this reply, which is how executors learn to stop.
+The reply contains the task's checkpoint if its generation is the current one.
+
+**Heartbeat:** if the attempt is `running`, belongs to this executor, and has not reached `lease_until`, set `lease_until = min(now + LEASE, deadline)` and the task's `wake_at` to the same time. Otherwise, reply `attempt_over`. A superseded attempt gets this reply, which is how executors learn to stop. If the heartbeat was accepted and carries a checkpoint, store it unless the task has a checkpoint of this generation with the same or a higher number.
 
 **Reading inputs** changes nothing, so it is a query and not an event. It needs the same token and the same `executor` as `Complete`. If the attempt is `running`, return one page of the task's dependencies in key order, with their states, results, and errors. Otherwise, reply `attempt_over`. Dependencies cannot change while the attempt is running, because any amendment that affects them also supersedes the attempt.
 
@@ -222,6 +224,8 @@ The host verifies the [run token](#run-tokens) before creating any of these even
 | `running` and current | Failure | The attempt becomes `failed`, the slot is released with the class, and retry or fail runs |
 | Anything else | Any | `accepted: false` with a reason. If the attempt still holds a slot, release it with the reported outcome |
 
+Finishing a task as `succeeded` or `failed` here deletes its checkpoint.
+
 Accepting a success stores the result, its digest, and `result_hash = inputs_hash`. If another attempt of the task is current, it is superseded. The accepted attempt becomes `succeeded`, its slot is released if it still holds one, and the task is finished as `succeeded`.
 
 The reasons for a refusal are `task_finished`, `superseded` (a newer generation exists), `graph_canceled`, and `attempt_over` (a failure of an attempt that is no longer current).
@@ -234,8 +238,8 @@ The timer handles all rows whose `wake_at` has passed, at most 1,000 per transac
 |---|---|
 | Task `blocked` | [Resolve](#resolve) |
 | Task `granted`, before `lease_until` | `Dispatch` again and set `wake_at` to the next time in `DISPATCH_REPEATS`, or to `lease_until` after the last one |
-| Task `granted`, `lease_until` reached | The attempt becomes `lost`, the slot is released as `unused`, `Undispatch` is returned, and the task becomes ready. No try is counted |
-| Task `running`, `lease_until` reached | The attempt becomes `lost`, the slot is released as `lost`, and retry or fail runs with `lost` |
+| Task `granted`, `lease_until` reached | The slot is released as `unused`, `Undispatch` is returned, the attempt is deleted, and the task becomes ready. No try is counted |
+| Task `running`, `lease_until` reached | The attempt becomes `lost`. The slot is released and retry or fail runs, both with `timeout` if `deadline` has been reached, and with `lost` otherwise |
 | Task `retry_wait` | The task becomes ready |
 | Slot of a superseded attempt | Release it as `lost` |
 | `pool_link` | [Report](#build-a-report) |
@@ -294,20 +298,20 @@ The pool's state determines how many slots may be handed out. `used` is the numb
 | State | Free slots |
 |---|---|
 | `open` | `working − used` |
-| `probing` | One, if `working − used` is at least one and no slot numbered `epoch_slot` or higher exists. Otherwise none |
+| `probing` | `working − used`, but no more than the [trials](#probing) that may be added |
 | `tripped`, `stopped` | None |
 
 Then, for each class from 0 to 9:
 
-1. Compute the number of slots that must stay free: the sum of `max(0, reserved − used in that class)` across all more urgent classes. Skip this step while `probing`.
-2. While more slots are free than must stay free, choose a graph. A graph qualifies if its waiting tasks in this class outnumber its open offers in this class. Take the owner with the lowest `turn`, then the graph with the oldest `since`, then the lowest graph ID in byte order.
+1. Compute the number of slots that must stay free: the sum of `max(0, reserved − used in that class)` across all more urgent classes. For the first trial of a `probing` pool, this number is 0.
+2. While more slots are free than must stay free, choose a graph. A graph qualifies if its waiting tasks in this class outnumber its open offers in this class, and if its owner has fewer than `max_per_owner` slots, whether offered or held, in all classes and graphs together. Take the owner with the lowest `turn`, then the graph with the oldest `since`, then the lowest graph ID in byte order.
 3. Create a slot numbered `next_slot` with `offered = 1`, `wake_at = now + OFFER_REPEAT`, and `expires_at = now + START_WINDOW + max_attempt_ms + SLOT_MARGIN`. Set the owner's `turn` to `next_turn`, and increment `next_slot` and `next_turn`.
 
-`owner_turn` has one row per owner with waiting tasks. A newly waiting owner gets `next_turn`, placing it at the end of the line, and its row is deleted once it has no tasks waiting. New owners can therefore never delay an owner that is already waiting.
+`owner_turn` has one row per owner with waiting tasks. A newly waiting owner gets `next_turn`, placing it at the end of the line, and its row is deleted once it has no tasks waiting. New owners can therefore never delay an owner that is already waiting. An owner that has reached `max_per_owner` keeps its `turn` while it is passed over, so it is among the first to get a slot once it may have one again.
 
 ### Outcomes
 
-Outcomes adjust how many slots the pool hands out. State changes apply only to slots numbered `epoch_slot` or higher. Whenever the pool's state changes, `epoch_slot` is set to `next_slot`, so outcomes from attempts granted before the change cannot stop a pool that was just resumed.
+Outcomes adjust how many slots the pool hands out. State changes apply only to slots numbered `epoch_slot` or higher, except [while `probing`](#probing). Whenever the pool's state changes, `epoch_slot` is set to `next_slot`, so outcomes from attempts granted before the change cannot stop a pool that was just resumed. The change from `probing` to `open` is the exception: it keeps `epoch_slot`, because the outcomes of the trials still say how the service is doing.
 
 | Outcome | Capacity | State |
 |---|---|---|
@@ -317,9 +321,33 @@ Outcomes adjust how many slots the pool hands out. State changes apply only to s
 | `unavailable` | | `failures` increases. At 10, or while `probing`, the pool becomes `tripped` until `now + min(5 min, 30 s × 2^(failures − 10))` |
 | `permanent` | | As for `succeeded` |
 | `operator` | | The pool becomes `stopped` |
-| `lost`, `unused` | | Nothing. While `probing`, another trial slot can be granted |
+| `lost`, `timeout`, `interrupted`, `unused` | | Nothing. While `probing`, the [wait](#probing) for more trials starts again |
 
 While a pool is `stopped`, outcomes do not change its state.
+
+### Probing
+
+A pool that was `tripped` tests the service with a few attempts before it grants all slots again. While it is `probing`, slots numbered `epoch_slot` or higher are its trials.
+
+| Trials | How many may be added |
+|---|---|
+| None | One |
+| Some are still offered, or `state_until` is in the future | None |
+| All are held, and `state_until` is empty or has passed | As many as there are now. If `working − used` is not higher than that, the pool becomes `open` instead |
+
+Whenever trials are granted, `state_until` is set to `now + 60 s`. An attempt that has run for a minute without reporting `unavailable` is a weak sign that the service answers, so the number of trials doubles about once a minute. Without this rule, a short outage would leave a pool with a single running attempt for as long as that attempt takes.
+
+A pool that opens this way keeps its `failures`, because no attempt has proven anything yet. The next `unavailable` of a trial or a later attempt therefore trips it again at once, with a longer pause.
+
+Attempts that were granted before the pool tripped can still be running while it is `probing`:
+
+| Outcome of an older attempt | Effect |
+|---|---|
+| `succeeded`, `transient`, `throttled`, `permanent` | The service answers, so the pool becomes `open` with `failures = 0`, as after the same outcome of a trial |
+| `unavailable` | `state_until = now + 60 s` |
+| `operator`, `lost`, `timeout`, `interrupted`, `unused` | Nothing |
+
+A trial that nobody started, whose executor disappeared or was stopped, or that ran out of time proves nothing. It stops counting when its slot is returned, and these outcomes set `state_until = now + 60 s`. The pool does not know whether a held slot has been started. Without executors, trials are returned after `START_WINDOW`, so their number stops growing after a few minutes and then falls back to one, unless the pool had so few free slots that it opened before.
 
 ### Pool timer
 
@@ -327,12 +355,12 @@ While a pool is `stopped`, outcomes do not change its state.
 |---|---|
 | A slot has reached `expires_at` | Delete it |
 | An offered slot has reached `wake_at` | Send the grant again and set `wake_at = now + OFFER_REPEAT` |
-| `tripped` and `state_until` reached | The pool becomes `probing` |
+| `state_until` reached | Clear it. If the pool is `tripped`, it becomes `probing` |
 | `recover_at` reached | Increase `working` by `ceil(capacity / 20)`, up to `capacity`. Set `recover_at = now + 30 s`, or clear it if `capacity` is reached |
 
 ### Configure, stop and resume
 
-**Configure** stores the settings. A lower capacity applies at once: `working` is reduced to it, and no new slots are handed out until enough are returned. A higher capacity applies at once unless the pool is recovering from throttling, in which case `working` continues to rise in steps. A new `max_attempt_ms` or `route` applies to slots granted afterwards.
+**Configure** stores the settings. A lower capacity applies at once: `working` is reduced to it, and no new slots are handed out until enough are returned. A higher capacity applies at once unless the pool is recovering from throttling, in which case `working` continues to rise in steps. A new `max_attempt_ms` or `route` applies to slots granted afterwards. So does a new `max_per_owner`: if it is lower, attempts that are already running continue, and their owner gets no new slots until it has fewer than that.
 
 **Stop** makes the pool `stopped`. **Resume** makes it `open` with `failures = 0`. Neither changes `working`.
 
@@ -418,8 +446,8 @@ All hashes in the table are SHA-256 over a field list. The digest of a result is
 |---|---|
 | `spec_hash` | `stepwell.spec.1`, kind, payload bytes, then for each dependency in key order: key, condition code |
 | `inputs_hash` | `stepwell.inputs.1`, the 33 bytes of `spec_hash`, then for each dependency in key order: key, state code, result digest or missing |
-| Request hash of a submission | `stepwell.submit.1`, owner, sink or missing, `retain_ms`, then for each task in order: key, pool, class, `max_tries`, `spec_hash` |
-| Request hash of an amendment | `stepwell.amend.1`, `base_revision`, then for each task in `put`: `put`, key, pool, class, `max_tries`, `spec_hash`; for each key in `remove`: `remove`, key; for each key in `rerun`: `rerun`, key |
+| Request hash of a submission | `stepwell.submit.1`, owner, sink or missing, `retain_ms`, then for each task in order: key, pool, class, `max_tries`, `max_attempts`, `spec_hash` |
+| Request hash of an amendment | `stepwell.amend.1`, `base_revision`, then for each task in `put`: `put`, key, pool, class, `max_tries`, `max_attempts`, `spec_hash`; for each key in `remove`: `remove`, key; for each key in `rerun`: `rerun`, key |
 
 Codes, classes, and counts are integer fields. The codes are listed in [storage.md](storage.md#encoding). Key order is byte order. A dependency's digest is present only if the dependency succeeded.
 
@@ -455,8 +483,8 @@ The field list of the first row, before hashing:
 | Result digest | `{"ref":"pages/1.png"}` | `0101a4693341b47c4e8fdfe45b14fc9374e132fd7066fdfca1f227967883aba276` |
 | `inputs_hash` of B | `page-1/render` succeeded with the digest above | `017e2e560818da3ad6c9fe97a346b402b663eaa685931a9747538528d0e7979479` |
 | `inputs_hash` of B | `page-1/render` failed | `014baeaeed7438e91608bbd58a155383630c5c5bfecdaa0252965446c1efa371e4` |
-| Submission | Owner `user-42`, sink `app`, `retain_ms` 604800000, then task A `page-1/render` in pool `render-api` and task B `book` in pool `cpu`, both with class 2 and `max_tries` 5 | `012ed1cb62c1531b5f05ef09c65e4146feb1e1c86bb882b6c68fa67be71eec6e79` |
-| Amendment | `base_revision` 1, `put` of task A with class 0, `rerun` of `book` | `013b3c09bac8953c8948bef1e828cc5cfad2c208eca75b5a848c82ba0d55f46c1b` |
+| Submission | Owner `user-42`, sink `app`, `retain_ms` 604800000, then task A `page-1/render` in pool `render-api` and task B `book` in pool `cpu`, both with class 2, `max_tries` 5, and `max_attempts` 50 | `01f9dc1ac7320ba89eb56dfb756f2103a2d80e95407b9f576ba14a9b995d82342f` |
+| Amendment | `base_revision` 1, `put` of task A with class 0, `rerun` of `book` | `0101dadbe713579b31477ee9238483a15f30b5501aa1c8486848ea6c71078bff0b` |
 
 The run token for namespace `press`, graph `book-9`, incarnation 1798243200000, task `page-1/render`, and attempt 311, signed with key 1, whose 32 bytes are `00 01 02 … 1f`:
 

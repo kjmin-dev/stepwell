@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use stepwell_core::columns::{
     ATTEMPT, DEP, DEP_COLUMNS, EVENT, GRAPH, LINK, Read, Row as _, SLOT, TASK, TASK_COLUMNS,
-    attempt, bytes, dep, edge, event, graph, hash, int, item_size, link, number, slot, task,
+    attempt, bytes, checkpoint, dep, edge, event, graph, hash, int, item_size, link, number, slot,
+    task,
 };
 use stepwell_core::constants::PAGE_BYTES;
 use stepwell_core::graph::admit_inputs;
@@ -267,13 +268,14 @@ pub(crate) fn dump(no: i64) -> Vec<Query<'static, GraphData>> {
             Ok(())
         }),
         query(
-            "task_no, payload, result, error",
+            "task_no, payload, result, error, checkpoint, checkpoint_generation, checkpoint_no",
             "task_body",
             |row, data| {
                 let value = BodyRow {
                     payload: bytes(row, 1, "task_body.payload")?,
                     result: row.blob(2),
                     error: row.text(3).map(Into::into),
+                    checkpoint: checkpoint(row, 4)?,
                 };
                 data.bodies
                     .insert(number(row, 0, "task_body.task_no")?, value);

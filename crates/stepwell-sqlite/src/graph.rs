@@ -126,6 +126,7 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
             task: key,
             attempt,
             body,
+            checkpoint,
             dependents: with_dependents,
         } => {
             let sql = format!("SELECT {TASK} FROM task t WHERE t.task_key = ?1");
@@ -146,6 +147,18 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
                     rows.payloads.push((no, payload));
                     rows.dep_counts.push((no, count));
                 }
+            }
+            if *body || *checkpoint {
+                let value = if *body { "checkpoint" } else { "NULL" };
+                let sql = format!(
+                    "SELECT checkpoint_generation, checkpoint_no, {value} FROM task_body \
+                     WHERE task_no = ?1 AND checkpoint_no IS NOT NULL"
+                );
+                rows.checkpoints.extend(read(db, &sql, &[no.into()], |row| {
+                    let generation = number(row, 0, "task_body.checkpoint_generation")?;
+                    let position = number(row, 1, "task_body.checkpoint_no")?;
+                    Ok((no, generation, position, row.blob(2)))
+                })?);
             }
             if *with_dependents {
                 dependents(db, &list([no]), rows)?;
@@ -341,10 +354,12 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
         }
         Change::InsertTask(row, payload) => {
             run(
-                "INSERT INTO task (task_no, task_key, kind, pool_id, class, max_tries, spec_hash, \
-                 generation, state, deps_left, tries, attempts, last_attempt, ready_at, wake_at, \
+                "INSERT INTO task (task_no, task_key, kind, pool_id, class, max_tries, \
+                 max_attempts, spec_hash, generation, state, deps_left, tries, attempts, \
+                 last_attempt, ready_at, wake_at, \
                  inputs_hash, result_hash, result_digest) VALUES \
-                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, \
+                 ?19)",
                 &[
                     row.task_no.into(),
                     row.task_key.as_str().into(),
@@ -352,6 +367,7 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
                     row.pool_id.as_str().into(),
                     row.class.into(),
                     row.max_tries.into(),
+                    row.max_attempts.into(),
                     row.spec_hash.as_bytes().as_slice().into(),
                     row.generation.into(),
                     row.state.code().into(),
@@ -383,13 +399,14 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
         Change::UpdateTaskSpec(row) => {
             run(
                 "UPDATE task SET kind = ?2, pool_id = ?3, class = ?4, max_tries = ?5, \
-                 spec_hash = ?6 WHERE task_no = ?1",
+                 max_attempts = ?6, spec_hash = ?7 WHERE task_no = ?1",
                 &[
                     row.task_no.into(),
                     row.kind.as_str().into(),
                     row.pool_id.as_str().into(),
                     row.class.into(),
                     row.max_tries.into(),
+                    row.max_attempts.into(),
                     row.spec_hash.as_bytes().as_slice().into(),
                 ],
             )?;
@@ -410,11 +427,23 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
             &[row.child.into(), row.parent.into(), row.on.code().into()],
         ),
         Change::SetResult(no, result) => run(
-            "UPDATE task_body SET result = ?2 WHERE task_no = ?1",
+            "UPDATE task_body SET result = ?2, checkpoint = NULL, checkpoint_generation = NULL, \
+             checkpoint_no = NULL WHERE task_no = ?1",
             &[(*no).into(), (&**result).into()],
         ),
+        Change::SetCheckpoint(no, checkpoint) => run(
+            "UPDATE task_body SET checkpoint = ?2, checkpoint_generation = ?3, checkpoint_no = ?4 \
+             WHERE task_no = ?1",
+            &[
+                (*no).into(),
+                (&*checkpoint.value).into(),
+                checkpoint.generation.into(),
+                checkpoint.number.into(),
+            ],
+        ),
         Change::SetError(no, error) => run(
-            "UPDATE task_body SET error = ?2 WHERE task_no = ?1",
+            "UPDATE task_body SET error = ?2, checkpoint = NULL, checkpoint_generation = NULL, \
+             checkpoint_no = NULL WHERE task_no = ?1",
             &[(*no).into(), (&**error).into()],
         ),
         Change::InsertAttempt(row) => run(
@@ -452,6 +481,10 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
                 row.ended_at.into(),
                 row.error_class.map(Outcome::code).into(),
             ],
+        ),
+        Change::DeleteAttempt(task, attempt) => run(
+            "DELETE FROM attempt WHERE task_no = ?1 AND attempt = ?2",
+            &[(*task).into(), (*attempt).into()],
         ),
         Change::InsertSlot(row) => run(
             "INSERT INTO graph_slot (pool_id, slot_no, task_no, attempt, route, max_attempt_ms, \

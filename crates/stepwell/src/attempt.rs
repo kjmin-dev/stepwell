@@ -10,7 +10,7 @@ use futures_util::future::{Either, Shared, select};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
-use stepwell_protocol::{AttemptMessage, Input, Json, Started, TaskState};
+use stepwell_protocol::{AttemptMessage, Checkpoint, ErrorCode, Input, Json, Started, TaskState};
 
 use crate::executor::Port;
 use crate::graph::millis;
@@ -46,6 +46,8 @@ struct Inner {
     started: Started,
     over: Signal,
     port: Box<dyn Port>,
+    /// The number and the text of the last checkpoint.
+    saved: futures_util::lock::Mutex<(u32, Json)>,
 }
 
 impl fmt::Debug for Attempt {
@@ -67,11 +69,14 @@ impl Attempt {
         over: Signal,
         port: Box<dyn Port>,
     ) -> Self {
+        let saved = started.checkpoint.clone();
+        let saved = saved.map_or((0, Json::null()), |last| (last.number, last.value));
         #[allow(
             clippy::arc_with_non_send_sync,
             reason = "on WebAssembly, nothing is sent"
         )]
         Self(Arc::new(Inner {
+            saved: saved.into(),
             message,
             started,
             over,
@@ -115,15 +120,33 @@ impl Attempt {
         self.0.started.max_tries
     }
 
-    /// Whether a failure that counts as a try is final.
-    pub fn is_last_try(&self) -> bool {
-        self.0.started.tries + 1 >= self.0.started.max_tries
+    /// Started attempts of the task in this generation, including this one.
+    pub fn attempts(&self) -> u32 {
+        self.0.started.attempts
     }
 
-    /// A key that is different for every attempt, for external services that recognize repeated
-    /// requests.
+    /// Started attempts before the task fails, whatever the reason.
+    pub fn max_attempts(&self) -> u32 {
+        self.0.started.max_attempts
+    }
+
+    /// Whether a failure that counts as a try is final.
+    pub fn is_last_try(&self) -> bool {
+        self.tries() + 1 >= self.max_tries() || self.attempts() >= self.max_attempts()
+    }
+
+    /// A key for external services that recognize repeated requests. All attempts of a generation
+    /// have the same key, so a retry does not pay twice for a request whose answer was lost. If an
+    /// amendment makes the task run again, the key changes.
+    ///
+    /// A handler that sends several requests has to add something to the key that tells them
+    /// apart. Some services also repeat an answer that was an error. In this case, add
+    /// [`Attempt::number`] after such an error.
     pub fn idempotency_key(&self) -> String {
-        let text = format!("{}|{}", self.graph(), self.0.message.token);
+        // The token names the incarnation, which tells apart graphs that used the same ID.
+        let incarnation = self.0.message.token.split('_').nth(2).unwrap_or_default();
+        let (graph, task, generation) = (self.graph(), self.task(), self.generation());
+        let text = format!("{graph}|{incarnation}|{task}|{generation}");
         format!("{:x}", Hex(&Sha256::digest(text.as_bytes())[..16]))
     }
 
@@ -139,6 +162,58 @@ impl Attempt {
                 "the payload does not have the expected form: {error}"
             ))
         })
+    }
+
+    /// What an earlier attempt of this generation has saved with [`Attempt::save_checkpoint`].
+    ///
+    /// # Errors
+    ///
+    /// A checkpoint of another type is a `permanent` failure.
+    pub fn checkpoint<T: DeserializeOwned>(&self) -> Result<Option<T>, Failure> {
+        let Some(checkpoint) = &self.0.started.checkpoint else {
+            return Ok(None);
+        };
+        checkpoint.value.parse().map_err(|error| {
+            Failure::permanent(format!(
+                "the checkpoint does not have the expected form: {error}"
+            ))
+        })
+    }
+
+    /// Saves up to 16 KiB of JSON for the next attempt, in case this one does not finish. It
+    /// replaces the previous checkpoint. When this returns, the engine has stored it.
+    ///
+    /// A typical use is the number of a job at an external service: the next attempt waits for
+    /// the same job instead of paying for another one.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the attempt is over or the engine cannot be reached. A value that is too large is
+    /// a `permanent` failure.
+    pub async fn save_checkpoint<T: Serialize + ?Sized>(&self, value: &T) -> Result<(), Failure> {
+        let value = Json::new(value).map_err(Failure::permanent)?;
+        // One after the other, so that the last value also has the highest number.
+        let mut saved = self.0.saved.lock().await;
+        if saved.0 > 0 && saved.1 == value {
+            return Ok(());
+        }
+        let checkpoint = Checkpoint {
+            number: saved.0 + 1,
+            value: value.clone(),
+        };
+        // If the outcome is unknown, the number must not be used for another value.
+        saved.0 += 1;
+        saved.1 = Json::null();
+        match self.0.port.save(checkpoint).await {
+            Ok(()) => {
+                saved.1 = value;
+                Ok(())
+            }
+            Err(Error::Api(info)) if info.code == ErrorCode::TooLarge => {
+                Err(Failure::permanent(info))
+            }
+            Err(error) => Err(Failure::of_engine(error)),
+        }
     }
 
     /// The outcomes of all dependencies in the order of their keys.
@@ -293,7 +368,8 @@ impl Failure {
         }
     }
 
-    /// A timeout, a broken connection, or another error that may go away. Counts as a try.
+    /// A request that timed out, a broken connection, or another error that may go away. Counts as
+    /// a try.
     pub fn transient(message: impl fmt::Display) -> Self {
         Self::new("transient", message)
     }
@@ -317,6 +393,17 @@ impl Failure {
     /// operator resumes it.
     pub fn operator(message: impl fmt::Display) -> Self {
         Self::new("operator", message)
+    }
+
+    /// This executor has to stop, and another one can go on at once. Does not count as a try. The
+    /// SDK reports this itself when it cancels an attempt because of a shutdown.
+    pub fn interrupted(message: impl fmt::Display) -> Self {
+        Self::new("interrupted", message)
+    }
+
+    /// The attempt has used all of its time. Counts as a try.
+    pub(crate) fn timeout() -> Self {
+        Self::new("timeout", "the attempt has reached its time limit")
     }
 
     /// The usual class for the HTTP status of an external service: 429 is `throttled`, 401 and
@@ -352,14 +439,19 @@ impl Failure {
     }
 
     pub(crate) fn canceled() -> Self {
+        Self::stopped("the attempt was canceled")
+    }
+
+    /// The SDK has canceled the attempt, which the engine does not count as a try.
+    pub(crate) fn stopped(message: &str) -> Self {
         Self {
             is_canceled: true,
-            ..Self::transient("the attempt was canceled")
+            ..Self::interrupted(message)
         }
     }
 
     fn of_engine(error: Error) -> Self {
-        if error.is(&stepwell_protocol::ErrorCode::AttemptOver) {
+        if error.is(&ErrorCode::AttemptOver) {
             Self::canceled()
         } else {
             Self::transient(error)

@@ -95,6 +95,7 @@ table!(
         "pool_id",
         "class",
         "max_tries",
+        "max_attempts",
         "spec_hash",
         "generation",
         "state",
@@ -203,6 +204,7 @@ table!(
         "capacity",
         "working",
         "max_attempt_ms",
+        "max_per_owner",
         "state",
         "state_until",
         "failures",
@@ -254,7 +256,7 @@ pub(crate) fn type_of(column: &str) -> Type {
         "namespace" | "graph_id" | "pool_id" | "route" | "owner" | "sink" | "task_key" | "kind"
         | "executor" | "type" | "error" => Type::Text,
         "request_hash" | "spec_hash" | "inputs_hash" | "result_hash" | "result_digest"
-        | "payload" | "result" | "body" => Type::Blob,
+        | "payload" | "result" | "checkpoint" | "body" => Type::Blob,
         _ => Type::Int,
     }
 }

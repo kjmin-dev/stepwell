@@ -295,18 +295,24 @@ impl<'a> World<'a> {
 
     fn set_up(&mut self) {
         for no in 0..self.config.pools {
-            let capacity = 1 + u32::try_from(self.rng.below(4)).unwrap_or(0);
+            let limit = if self.config.long { 40 } else { 4 };
+            let capacity = 1 + u32::try_from(self.rng.below(limit)).unwrap_or(0);
             let reserved = if capacity > 1 && self.rng.chance(40) {
                 vec![(0, 1)]
             } else {
                 Vec::new()
             };
-            let max_attempt_ms = *self.rng.pick(&[30_000, 120_000, 600_000]);
+            let max_attempt_ms = if self.config.long {
+                1_800_000
+            } else {
+                *self.rng.pick(&[30_000, 120_000, 600_000])
+            };
             let settings = Settings {
                 route: pool_name(no),
                 capacity,
                 max_attempt_ms,
                 reserved,
+                max_per_owner: self.owner_limit(capacity),
             };
             self.limits.insert(pool_name(no), capacity);
             self.pool_event(&pool_name(no), pool::Event::Configure(settings));
@@ -381,6 +387,11 @@ impl<'a> World<'a> {
         }
     }
 
+    fn owner_limit(&mut self, capacity: u32) -> Option<u32> {
+        let limit = 1 + u32::try_from(self.rng.below(capacity as usize)).unwrap_or(0);
+        self.rng.chance(40).then_some(limit)
+    }
+
     fn configure(&mut self) {
         let pool = pool_name(0);
         let capacity = 2 + u32::try_from(self.rng.below(3)).unwrap_or(0);
@@ -391,6 +402,7 @@ impl<'a> World<'a> {
             capacity,
             max_attempt_ms: 120_000,
             reserved: vec![(1, 1)],
+            max_per_owner: self.owner_limit(capacity),
         };
         self.pool_event(&pool, pool::Event::Configure(settings));
     }
@@ -545,11 +557,23 @@ impl<'a> World<'a> {
                     Message::Pool(event) => Some(event),
                     Message::Graph(_) => None,
                 });
-                let committed = self.store.pool(unit, events.collect(), context, rollback);
+                let events: Vec<pool::Event> = events.collect();
+                let before = self.store.memory().pools.get(unit);
+                let before = before.and_then(|data| data.pool.clone());
+                let committed = self.store.pool(unit, events.clone(), context, rollback);
                 self.note_pool(&committed.notes);
-                if let Err(message) = check::pool(self.store.memory(), unit) {
-                    self.fail(format!("{unit}: {message}"));
-                    return;
+                let now = self.now;
+                let memory = self.store.memory();
+                let checked = check::pool(memory, unit).and_then(|()| match &before {
+                    Some(before) => check::grants(before, &memory.pools[unit], &events, now),
+                    None => Ok(Vec::new()),
+                });
+                match checked {
+                    Ok(seen) => seen.into_iter().for_each(|what| self.count(what)),
+                    Err(message) => {
+                        self.fail(format!("{unit}: {message}"));
+                        return;
+                    }
                 }
                 if !self.crashes() {
                     for pool::Command::SendGrant(grant) in committed.commands {

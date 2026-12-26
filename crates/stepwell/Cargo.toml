@@ -43,7 +43,7 @@ worker = { workspace = true, features = ["queue"], optional = true }
 getrandom = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [package.metadata.docs.rs]
 features = ["testing"]
