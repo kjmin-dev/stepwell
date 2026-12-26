@@ -654,13 +654,14 @@ pub(crate) fn wake_at<C: Connection>(db: &C) -> Result<Option<Millis>, Error<C::
     )
 }
 
-/// Attempts that have been granted but not started. A host that keeps its offers in memory calls
+/// Attempts that wait for an executor at this time. One that waits for a job outside is not among
+/// them before its time has come. A host that keeps its offers in memory calls
 /// this after a restart.
 ///
 /// # Errors
 ///
 /// Fails if a statement fails or a stored value is invalid.
-pub fn granted<C: Connection>(db: &C) -> Result<Vec<Dispatch>, Error<C::Error>> {
+pub fn granted<C: Connection>(db: &C, now: Millis) -> Result<Vec<Dispatch>, Error<C::Error>> {
     let Some(row) = read(db, &format!("SELECT {GRAPH} FROM graph"), &[], graph)?.pop() else {
         return Ok(Vec::new());
     };
@@ -675,8 +676,8 @@ pub fn granted<C: Connection>(db: &C) -> Result<Vec<Dispatch>, Error<C::Error>> 
          FROM graph_slot s \
          JOIN attempt a ON a.task_no = s.task_no AND a.attempt = s.attempt \
          JOIN task t ON t.task_no = s.task_no \
-         WHERE s.released_seq IS NULL AND a.state = 0 ORDER BY a.attempt",
-        &[],
+         WHERE s.released_seq IS NULL AND a.state = 0 AND a.granted_at <= ?1 ORDER BY a.attempt",
+        &[now.into()],
         |row| {
             Ok(Dispatch {
                 graph: of.clone(),

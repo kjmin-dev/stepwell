@@ -201,6 +201,10 @@ async fn news_of_a_job_outside_wake_its_task() {
             server.kill();
             server.restart().await;
             begin(&server);
+            // Nobody looks after the job before the news arrive.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let history = server.client().task("g", task).await.unwrap().history;
+            assert_eq!(history[0].state, AttemptState::Granted);
         }
         assert!(server.client().wake("g", task).await.unwrap());
         for _ in 0..200 {

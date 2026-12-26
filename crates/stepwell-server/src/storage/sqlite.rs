@@ -390,7 +390,7 @@ impl Files {
                 Ok(Some(match id.kind {
                     UnitKind::Graph => Woken {
                         incarnation: incarnation(database)?,
-                        offers: granted(database)?,
+                        offers: granted(database, now())?,
                         wake_at: Graph::wake_at(database)?,
                         push: interrupted_push(database)?,
                     },

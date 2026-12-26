@@ -99,8 +99,8 @@ async fn nothing_is_committed_if_one_of_the_last_statements_fails() {
     let obstacles = [
         (
             "INSERT INTO attempt (graph_no, task_no, attempt, generation, state, token_key, \
-             pool_id, slot_no, granted_at, lease_until) \
-             SELECT graph_no, 1, 1, 1, 0, 1, 'p', 9, 1, 1 FROM graph",
+             pool_id, slot_no, granted_at, lease_until, woken) \
+             SELECT graph_no, 1, 1, 1, 0, 1, 'p', 9, 1, 1, 0 FROM graph",
             "DELETE FROM attempt",
         ),
         (
