@@ -252,7 +252,7 @@ impl<'a> Prepared<'a> {
             ..
         } = write.table;
         prepared.sql = match write.kind {
-            Kind::Insert | Kind::Upsert => {
+            Kind::Insert | Kind::InsertNew | Kind::Upsert => {
                 let mut sql = if parent.is_some() {
                     format!(
                         "INSERT INTO {table} ({number}, {columns}) \
@@ -261,9 +261,14 @@ impl<'a> Prepared<'a> {
                 } else {
                     format!("INSERT INTO {table} ({columns}) SELECT * FROM unnest({arrays}) v")
                 };
-                if write.kind == Kind::Upsert {
+                if write.kind != Kind::Insert {
                     let key = [&[*number], *key].concat().join(", ");
-                    let _ = write!(sql, " ON CONFLICT ({key}) DO UPDATE SET ");
+                    let _ = write!(sql, " ON CONFLICT ({key}) DO ");
+                }
+                if write.kind == Kind::InsertNew {
+                    sql.push_str("NOTHING");
+                } else if write.kind == Kind::Upsert {
+                    sql.push_str("UPDATE SET ");
                     push_assignments(&mut sql, write, "excluded");
                 }
                 sql

@@ -13,7 +13,7 @@ use stepwell_host::response::Response as Answer;
 use stepwell_host::{ApiError, Call, Endpoint};
 use stepwell_protocol::{ErrorCode, RUN_TOKEN_HEADER};
 use stepwell_sqlite::schema::{self, Kind};
-use stepwell_sqlite::{Stored, identity, incarnation, transact, transact_absent};
+use stepwell_sqlite::{Stored, deleting, identity, incarnation, transact, transact_absent};
 use worker::durable::ScheduledTime;
 use worker::{Env, Request, Response, State};
 
@@ -24,13 +24,19 @@ use crate::observe::Workers;
 
 /// Time after which the alarm runs again if it has failed.
 const RETRY: Millis = 60_000;
+/// Time after which an alarm that should have run is lost. The runtime can delay one by a minute,
+/// and it repeats a failed one for about two minutes.
+const OVERDUE: Millis = 150_000;
 
 /// What a sweep learns about a graph or pool.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Woken {
     pub exists: bool,
-    /// Nothing for a pool.
+    /// Nothing for a pool, or for a graph that is being deleted.
     pub incarnation: Option<Millis>,
+    /// The incarnation of a graph that is being deleted.
+    #[serde(default)]
+    pub deleting: Option<Millis>,
     pub wake_at: Option<Millis>,
 }
 
@@ -82,6 +88,11 @@ pub struct Host<U> {
     /// Work that the next alarm begins. If this instance ends before, the timer repeats it.
     later: RefCell<Option<Pin<Box<dyn Future<Output = ()>>>>>,
     unit: PhantomData<U>,
+}
+
+/// Whether an alarm runs early enough for this time. One that is long overdue may never run.
+fn is_covered(alarm: Option<Millis>, at: Millis, now: Millis) -> bool {
+    alarm.is_some_and(|alarm| alarm <= at && now - alarm < OVERDUE)
 }
 
 fn internal(error: impl std::fmt::Display) -> ApiError {
@@ -202,7 +213,8 @@ impl<U: Hosted> Host<U> {
     }
 
     /// Makes sure that the alarm runs at this time or earlier. An alarm that is too early does no
-    /// harm, and leaving it alone saves a write for every heartbeat.
+    /// harm, and leaving it alone saves a write for every heartbeat. A lost alarm is replaced, even
+    /// if the storage still has its time.
     async fn set_alarm(&self, at: Millis) -> Result<(), ApiError> {
         if self.alarm.get().is_none() {
             // An object that was idle for some seconds has forgotten it, and heartbeats are rare.
@@ -210,7 +222,7 @@ impl<U: Hosted> Host<U> {
             let stored = self.state.storage().get_alarm().await;
             self.alarm.set(stored.map_err(internal)?);
         }
-        if self.alarm.get().is_some_and(|known| known <= at) {
+        if is_covered(self.alarm.get(), at, now()) {
             return Ok(());
         }
         #[allow(clippy::cast_precision_loss, reason = "a time is far below the limit")]
@@ -282,13 +294,17 @@ impl<U: Hosted> Host<U> {
         let mut woken = Woken {
             exists: id.is_some(),
             incarnation: None,
+            deleting: None,
             wake_at: None,
         };
         if let Some(id) = id {
             let wake_at = || self.read(|db| U::wake_at(db)).map(Option::flatten);
             woken.wake_at = wake_at()?;
             if U::KIND == UnitKind::Graph {
-                woken.incarnation = self.read(incarnation)?.flatten();
+                woken.deleting = self.read(deleting)?.flatten();
+                if woken.deleting.is_none() {
+                    woken.incarnation = self.read(incarnation)?.flatten();
+                }
             }
             if woken
                 .wake_at
@@ -340,5 +356,25 @@ impl<U: Hosted> Host<U> {
 
     pub async fn on_fetch(self: &Rc<Self>, request: Request) -> worker::Result<Response> {
         respond(self.on_request(request).await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_alarm_is_replaced() {
+        let now = 1_000_000;
+        // There is none, or it comes too late.
+        assert!(!is_covered(None, now + 5, now));
+        assert!(!is_covered(Some(now + 10), now + 5, now));
+        // It comes in time, or it is about to run.
+        assert!(is_covered(Some(now + 5), now + 5, now));
+        assert!(is_covered(Some(now - 60_000), now + 5, now));
+        // The sweep looks for units whose alarm is late by this time, so it always sets a new one.
+        let late = stepwell_sqlite::catalog::GRACE;
+        assert!(!is_covered(Some(now - late), now + 5, now));
+        assert!(!is_covered(Some(now - late), now - late, now));
     }
 }

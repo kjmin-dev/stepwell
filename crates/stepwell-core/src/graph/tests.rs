@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::constants::{
-    ACCEPT_MARGIN, FOLLOW_UP_BYTES, MAX_PAYLOAD, SHORT_ATTEMPT, SLOT_MARGIN, START_WINDOW,
-    heartbeat, lease,
+    ACCEPT_MARGIN, FOLLOW_UP_BYTES, FOLLOW_UP_ROWS, MAX_PAYLOAD, RESOLVE_BATCH, SHORT_ATTEMPT,
+    SLOT_MARGIN, START_WINDOW, heartbeat, lease,
 };
 use crate::memory::{Committed, Data, GraphData, transact};
 use crate::message::{Grant, GraphRef, Offer};
@@ -1048,14 +1048,53 @@ fn many_ready_tasks_move_to_the_next_transactions() {
     let mut bench = Bench::new(tasks);
     let attempt = bench.begin("a");
     bench.accepted("a", attempt, success("1"));
-    let ready = |bench: &Bench| bench.data.counts()[1];
+    let ready = |bench: &Bench| bench.data.counts()[1] as usize;
+    let limit = FOLLOW_UP_ROWS + RESOLVE_BATCH;
+    let mut before = ready(&bench);
+    assert!(before <= limit, "{before} are ready at once");
     let mut rounds = 0;
     while ready(&bench) < 2_500 {
         bench.now += 1;
         bench.run(Event::Timer);
         rounds += 1;
         assert!(rounds < 5, "{} are ready", ready(&bench));
+        assert!(ready(&bench) - before <= limit);
+        before = ready(&bench);
     }
+}
+
+/// Every task of `wide` waits for `a`, and a task of its own waits for each of them. All have
+/// succeeded, and `a` runs again. Returns its attempt.
+fn wide_chains(wide: usize) -> (Bench, u32) {
+    let mut tasks = vec![spec("a", &[])];
+    for no in 0..wide {
+        tasks.push(spec(&format!("b{no}"), &[("a", Condition::Succeeded)]));
+        let parent = format!("b{no}");
+        tasks.push(spec(&format!("c{no}"), &[(&parent, Condition::Succeeded)]));
+    }
+    let keys: Vec<Name> = tasks.iter().map(|task| task.key.clone()).collect();
+    let mut bench = Bench::new(tasks);
+    for key in keys {
+        let attempt = bench.begin(&key);
+        bench.accepted(&key, attempt, success("1"));
+    }
+    bench.amend(Vec::new(), &[], &["a"]);
+    let attempt = bench.begin("a");
+    (bench, attempt)
+}
+
+#[test]
+fn a_task_that_a_timer_names_again_is_stored_before_its_dependents_are_resolved() {
+    // A completed task and a timer name the same 300 dependents. That is more than one batch.
+    let (mut bench, attempt) = wide_chains(300);
+    let done = Event::Complete(caller("a", attempt), success("1"));
+    bench.run_together(vec![done, Event::Timer]);
+    while bench.graph() == GraphState::Active {
+        bench.run(Event::Timer);
+    }
+    let count = |state| bench.data.counts()[state as usize];
+    assert_eq!(count(TaskState::Skipped), 0);
+    assert_eq!(count(TaskState::Succeeded), 601);
 }
 
 fn save(number: u32, value: &str) -> Save {

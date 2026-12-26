@@ -13,7 +13,7 @@ use crate::config::Config;
 pub const NAMESPACE: &str = "stepwell-namespace";
 /// Header with the time at which the Worker has announced a submission to the catalog.
 pub const ANNOUNCED: &str = "stepwell-announced";
-/// How often a call is tried.
+/// How often a call is tried. The runtime itself repeats a call that has not reached its object.
 const TRIES: u32 = 3;
 /// Number of catalog objects.
 pub const CATALOGS: u8 = 16;

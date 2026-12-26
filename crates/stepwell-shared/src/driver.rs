@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use stepwell_core::Bytes;
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::time::Instant;
 
 use crate::batch::Statement;
 use crate::error::Result;
@@ -24,6 +25,9 @@ pub(crate) const ANSWER: Duration = Duration::from_secs(40);
 const ROLLBACK: Duration = Duration::from_secs(5);
 /// Time without traffic after which the system checks whether the other side still exists.
 pub(crate) const KEEPALIVE: Duration = Duration::from_secs(30);
+/// Time after which an unused connection is closed. Databases, proxies, and firewalls close them as
+/// well, most of them after four minutes or later, and MySQL tells that only with the next statement.
+const IDLE: Duration = Duration::from_mins(3);
 
 /// Waits for an answer of the database, but not forever: its host can disappear without closing
 /// the connection. The limit applies to each statement, so a long list of them can take longer.
@@ -120,6 +124,7 @@ impl Connection {
     fn is_open(&self) -> bool {
         match self {
             Self::Postgres(connection) => connection.is_open(),
+            // The next statement tells. Connections are not idle for long.
             Self::Mysql(_) => true,
         }
     }
@@ -139,8 +144,8 @@ enum Connector {
 pub(crate) struct Connections {
     connector: Connector,
     permits: Semaphore,
-    /// The most recently used connections are at the end.
-    idle: Mutex<VecDeque<Connection>>,
+    /// Connections and when they were given back. The most recently used ones are at the end.
+    idle: Mutex<VecDeque<(Instant, Connection)>>,
     /// Increases when connections are found broken. Older ones are not used again.
     epoch: AtomicU64,
     /// Connections that were opened, for tests.
@@ -174,8 +179,10 @@ impl Lease<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.epoch == self.connections.epoch.load(Ordering::Relaxed) {
-            idle.push_back(self.connection);
+            idle.push_back((Instant::now(), self.connection));
         }
+        // Every instance looks for due timers all the time, so this happens often enough.
+        close_unused(&mut idle);
     }
 
     /// Rolls the transaction back and gives the connection back if that has worked.
@@ -184,6 +191,16 @@ impl Lease<'_> {
         if matches!(rollback.await, Ok(Ok(_))) {
             self.release();
         }
+    }
+}
+
+/// Closes connections that nobody has used for some time.
+fn close_unused(idle: &mut VecDeque<(Instant, Connection)>) {
+    while idle
+        .front()
+        .is_some_and(|(since, _)| since.elapsed() >= IDLE)
+    {
+        idle.pop_front();
     }
 }
 
@@ -224,14 +241,14 @@ impl Connections {
             .map_err(|error| Error::Unavailable(error.to_string()))?;
         loop {
             let epoch = self.epoch.load(Ordering::Relaxed);
-            let idle = self
-                .idle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pop_back();
+            let idle = {
+                let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+                close_unused(&mut idle);
+                idle.pop_back()
+            };
             let connection = match idle {
-                Some(connection) if !connection.is_open() => continue,
-                Some(connection) => connection,
+                Some((_, connection)) if !connection.is_open() => continue,
+                Some((_, connection)) => connection,
                 None => self.open().await?,
             };
             return Ok(Lease {
@@ -290,11 +307,12 @@ mod tests {
         drop(stream);
     }
 
-    #[tokio::test]
-    async fn a_silent_database_does_not_hold_connections_forever() {
+    /// Three connections to a database that accepts them and then stays silent, and what tells
+    /// when a statement arrives there.
+    async fn silent_database() -> (Connections, mpsc::UnboundedReceiver<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (arrived, mut statements) = mpsc::unbounded_channel();
+        let (arrived, statements) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -306,8 +324,38 @@ mod tests {
             connections: 3,
             tls: false,
             ca_file: None,
-        })
-        .unwrap();
+        });
+        (connections.unwrap(), statements)
+    }
+
+    #[tokio::test]
+    async fn unused_connections_are_closed_after_some_time() {
+        let (connections, _statements) = silent_database().await;
+        let count = || connections.idle.lock().unwrap().len();
+        let first = connections.get().await.unwrap();
+        let second = connections.get().await.unwrap();
+        first.release();
+        second.release();
+        tokio::time::pause();
+        // One of them is used all the time.
+        for _ in 0..5 {
+            assert_eq!(count(), 2);
+            tokio::time::advance(IDLE / 5).await;
+            connections.get().await.unwrap().release();
+        }
+        assert_eq!(count(), 1);
+        assert_eq!(connections.opened.load(Ordering::Relaxed), 2);
+        // Nobody needs a connection for some time, and then the old one is not used again.
+        tokio::time::advance(IDLE).await;
+        tokio::time::resume();
+        connections.get().await.unwrap().release();
+        assert_eq!(count(), 1);
+        assert_eq!(connections.opened.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn a_silent_database_does_not_hold_connections_forever() {
+        let (connections, mut statements) = silent_database().await;
         let mut used = connections.get().await.unwrap();
         let other = connections.get().await.unwrap();
         connections.get().await.unwrap().release();
@@ -319,7 +367,7 @@ mod tests {
         };
         let (error, ()) = tokio::join!(hangs, silence);
         assert!(matches!(error, Error::Unavailable(_)), "{error}");
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         used.roll_back().await;
         assert!(started.elapsed() <= ROLLBACK * 2);
         // Neither an idle connection nor one that was in use at that time is used again.

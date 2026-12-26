@@ -186,7 +186,6 @@ CREATE TABLE demand (
   class    smallint         NOT NULL,
   owner    text COLLATE "C" NOT NULL,
   waiting  integer          NOT NULL,
-  since    bigint           NOT NULL,
   PRIMARY KEY (pool_no, graph_id, class)
 );
 

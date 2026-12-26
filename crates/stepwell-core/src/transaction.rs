@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::constants::{FOLLOW_UP_BYTES, FOLLOW_UP_ROWS, TIMER_ROWS};
+use crate::constants::{FOLLOW_UP_BYTES, FOLLOW_UP_ROWS, RESOLVE_BATCH, TIMER_ROWS};
 use crate::{Millis, Name};
 
 /// Which kind of state machine an ID belongs to.
@@ -66,6 +66,8 @@ pub struct Context {
     pub timer_rows: u32,
     /// Bytes of reused results after which follow-ups move to the next transaction. Tests lower it.
     pub follow_up_bytes: usize,
+    /// Tasks that are resolved with one load. Tests lower it.
+    pub resolve_batch: usize,
 }
 
 impl Context {
@@ -78,6 +80,7 @@ impl Context {
             follow_up_rows: FOLLOW_UP_ROWS,
             timer_rows: TIMER_ROWS,
             follow_up_bytes: FOLLOW_UP_BYTES,
+            resolve_batch: RESOLVE_BATCH,
         }
     }
 

@@ -74,7 +74,8 @@ impl Connector {
             .setup(vec![
                 "SET NAMES utf8mb4, time_zone = '+00:00', \
                  sql_mode = 'STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES', \
-                 innodb_lock_wait_timeout = 10, group_concat_max_len = 1024",
+                 innodb_lock_wait_timeout = 10, group_concat_max_len = 1024, \
+                 wait_timeout = 600",
                 "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
             ]);
         if options.tls {
@@ -247,7 +248,14 @@ impl Batch<'_> {
             let is_last = index + 1 == write.rows.len();
             is_first = is_last || self.sql.len() - start >= ROWS;
             if is_first {
-                if write.kind == Kind::Upsert {
+                if write.kind == Kind::InsertNew {
+                    // INSERT IGNORE would hide other errors as well.
+                    let (table, number) = (table.name, table.parent);
+                    let _ = write!(
+                        self.sql,
+                        " ON DUPLICATE KEY UPDATE {number} = {table}.{number}"
+                    );
+                } else if write.kind == Kind::Upsert {
                     self.sql.push_str(" AS v ON DUPLICATE KEY UPDATE ");
                     let changing = write
                         .columns
@@ -372,7 +380,9 @@ impl Batch<'_> {
             Statement::Sql(sql, params) => push_sql(&mut self.sql, sql.mysql(), params),
             Statement::Write(parent, write) => {
                 return match write.kind {
-                    Kind::Insert | Kind::Upsert => self.insert(Some(*parent), write).await,
+                    Kind::Insert | Kind::InsertNew | Kind::Upsert => {
+                        self.insert(Some(*parent), write).await
+                    }
                     Kind::Update => self.update(*parent, write).await,
                     Kind::Delete => self.delete(*parent, write).await,
                 };

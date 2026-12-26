@@ -511,15 +511,25 @@ impl<'a> World<'a> {
         context.follow_up_rows = self.config.follow_up_rows;
         context.timer_rows = self.config.timer_rows;
         context.follow_up_bytes = self.config.follow_up_bytes;
+        context.resolve_batch = self.config.resolve_batch;
         context
     }
 
     fn process(&mut self, unit: &UnitId) {
         let host = self.hosts.entry(unit.clone()).or_default();
         host.is_waiting = false;
-        let inbox = std::mem::take(&mut host.inbox);
+        let mut inbox = std::mem::take(&mut host.inbox);
         if inbox.is_empty() {
             return;
+        }
+        // A host can wake a unit at any time, and then the timer shares a transaction with others.
+        if self.rng.chance(20) {
+            self.count("early timer");
+            let timer = match unit.kind {
+                UnitKind::Graph => Message::Graph(graph::Event::Timer),
+                UnitKind::Pool => Message::Pool(pool::Event::Timer),
+            };
+            inbox.push((timer, Origin::Nobody));
         }
         if inbox.len() > 1 {
             self.count("batch");
@@ -667,7 +677,7 @@ impl<'a> World<'a> {
                 Note::Amended { .. } => self.count("amended"),
                 Note::Settled { .. } => self.count("settled"),
                 Note::Canceled => self.count("canceled"),
-                Note::Deleting => self.count("deleting"),
+                Note::Deleting { .. } => self.count("deleting"),
                 Note::Deleted { .. } => self.count("deleted"),
                 Note::Started { .. } => self.count("started"),
                 Note::Finished { state, .. } => self.count(&format!("finished: {state}")),

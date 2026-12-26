@@ -40,6 +40,9 @@ pub const WAITING_CAP: u32 = 1_000;
 pub const FOLLOW_UP_ROWS: usize = 1_000;
 /// Bytes of reused results after which the remaining tasks are resolved in the next transaction.
 pub const FOLLOW_UP_BYTES: usize = 4 * 1024 * 1024;
+/// Tasks that are resolved with one load. A query for their results lists all of them, and MySQL
+/// ends a recursion after 1,000 steps.
+pub const RESOLVE_BATCH: usize = 500;
 /// Rows that one timer event handles.
 pub const TIMER_ROWS: u32 = 1_000;
 /// Time after which events are pushed again if the host did not report an outcome.

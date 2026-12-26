@@ -107,4 +107,10 @@ pub trait Transport: MaybeSend + MaybeSync + 'static {
     fn call_limit(&self) -> Option<u32> {
         None
     }
+
+    /// Attempts of a batch of queue messages that may run at the same time, if there is a limit.
+    /// It leaves connections for heartbeats and reports if the handlers use the same ones.
+    fn attempt_limit(&self) -> Option<usize> {
+        None
+    }
 }
