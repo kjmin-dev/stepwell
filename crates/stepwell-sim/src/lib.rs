@@ -30,6 +30,7 @@ pub const COVERAGE: &[&str] = &[
     "compared",
     "continued",
     "deleted",
+    "early timer",
     "ended: interrupted",
     "ended: lost",
     "ended: operator",

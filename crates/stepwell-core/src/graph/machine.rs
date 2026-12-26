@@ -15,9 +15,6 @@ use crate::model::{
 use crate::transaction::{Context, Step, Unit, UnitId};
 use crate::{Name, event, retry};
 
-/// Tasks that are resolved with one load.
-const RESOLVE_BATCH: usize = 500;
-
 /// A transaction of a graph.
 pub struct Graph {
     pub(super) id: UnitId,
@@ -275,10 +272,11 @@ impl Graph {
         let count = self
             .resolve
             .len()
-            .min(RESOLVE_BATCH)
+            .min(self.context.resolve_batch)
             .min(self.context.follow_up_rows);
         let mut tasks: Vec<u32> = self.resolve.drain(..count).collect();
-        // The timer and a finished dependency can both name a task.
+        // The timer and a finished dependency can both name a task. If they do so in different
+        // batches, the second one finds that nothing is left to do.
         tasks.sort_unstable();
         tasks.dedup();
         self.stage = Stage::Resolve(tasks.clone());

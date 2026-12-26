@@ -21,6 +21,7 @@ const errors = [
   ["extend a lease beyond the deadline", `${graph}/attempt.rs`, "row.lease_until = end.min(now + lease(row.limit()));", "row.lease_until = end.max(now + lease(row.limit()));"],
   ["let the timer of a running task come after its lease", `${graph}/attempt.rs`, "self.work.task_mut(no).wake_at = Some(lease);", "self.work.task_mut(no).wake_at = Some(lease + 60_000);"],
   ["forget to store a task that is resolved later", `${graph}/machine.rs`, "            self.resolve.clear();\n", ""],
+  ["resolve a task before its dependency is stored", `${graph}/work.rs`, "let is_blocked = cell.row.state == TaskState::Blocked;", "let is_blocked = true;"],
   ["count generations from 1 for each task", `${graph}/amend.rs`, "task.generation = revision;", "let _ = revision; task.generation += 1;"],
   ["accept a grant of any age", `${graph}/attempt.rs`, "if active && in_time {", "if active || in_time {"],
   ["ignore the incarnation in the pool", pool, "Some(known) if known.incarnation > sender => return,", ""],

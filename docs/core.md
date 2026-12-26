@@ -51,7 +51,7 @@ Events that arrive while a transaction of the same graph or pool is running can 
 An event often affects rows that were not loaded, such as the dependents of a finished task. The core then continues in the same transaction:
 
 1. **Resolve** runs for each task whose last dependency has finished.
-2. Once the transaction has changed 1,000 rows or reused 4 MiB of results, the remaining tasks are resolved in the next transaction. Nothing is lost, because every task that waits for this step is then stored with `wake_at = now`. A task that is resolved in the same transaction is stored only once, in its new state.
+2. Once the transaction has changed 1,000 rows or reused 4 MiB of results, the remaining tasks are resolved in the next transaction. Nothing is lost, because every task that waits for this step is then stored with `wake_at = now`. A task that is resolved in the same transaction is stored only once, in its new state. It is held back only while it is `blocked`. Once it has another state, it is stored before the next rows are read, because its dependents are resolved from these rows.
 3. **Settle** runs once.
 4. **Report** runs once for each pool that needs a report now, so the report matches the rows that are about to be committed.
 5. **Push** adds the next events for the sink if the feed is due.
@@ -86,6 +86,7 @@ These values are part of the engine and cannot be configured.
 | `WAITING_CAP` | 1,000 | Maximum waiting tasks reported for a class |
 | `FOLLOW_UP_ROWS` | 1,000 | Changed rows after which follow-ups move to the next transaction |
 | `FOLLOW_UP_BYTES` | 4 MiB | Reused results after which follow-ups move to the next transaction |
+| `RESOLVE_BATCH` | 500 | Tasks that are resolved with one load |
 | `PUSH_TIMEOUT` | 60 s | Repeating an unanswered push of events |
 
 `lease` and `heartbeat` depend on the `max_attempt_ms` that the attempt was granted with, so a later change of the pool does not affect it. Long attempts have a longer lease because every heartbeat costs a request, and a [queue consumer on Cloudflare](cloudflare.md#calls-of-a-consumer) can make only a few of them. An attempt never needs more than 15 heartbeats in the 15 minutes that such a consumer may run. The price is that the engine notices later when the executor of a long attempt has disappeared, and that the executor learns later that its attempt was superseded.

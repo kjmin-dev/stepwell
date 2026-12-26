@@ -36,7 +36,7 @@ Each run picks a random probability for each fault, so some runs have almost no 
 | Misbehaving service | Failures of every class |
 | Restart from a backup | All units roll back to an earlier state at once, followed by `Recover` |
 
-Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and limits per owner, and resumes stopped pools. In some runs, attempts take many minutes in larger pools, and all services are down for a while, so that pools recover while their trials are still running. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached. `FOLLOW_UP_BYTES` is lowered to 30 in half of them, independently. For the same reason, a timer handles only one task in half of the runs. In some runs, the application cancels a graph at the moment when its last task finishes.
+Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and limits per owner, and resumes stopped pools. In some runs, attempts take many minutes in larger pools, and all services are down for a while, so that pools recover while their trials are still running. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached. `FOLLOW_UP_BYTES` is lowered to 30 in half of them, independently. For the same reason, a timer handles only one task in half of the runs, and `RESOLVE_BATCH` is lowered to a number from 1 to 5 in half of them. A timer also shares every fifth transaction with other events, although nothing may be due. In some runs, the application cancels a graph at the moment when its last task finishes.
 
 ### Checks
 
@@ -76,6 +76,7 @@ In half of the runs, executors compute their results from the payload and inputs
 | Extend a lease beyond the deadline of its attempt | Simulation |
 | Let the timer of a running task come after its lease | Simulation |
 | Forget to store a task that is resolved later | Simulation |
+| Resolve a task before its dependency is stored | Simulation |
 | Count generations from 1 for each task | Simulation |
 | Ignore the limit of an owner | Simulation |
 | Let an owner at its limit block the others | Simulation |
