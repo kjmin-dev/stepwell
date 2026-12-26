@@ -39,8 +39,11 @@ A transaction over a network is slow if every statement waits for the answer to 
 |---|---|
 | 1 | `BEGIN`, the lock, the clock, and the queries of the first load |
 | One for each further load | The changes so far and the queries |
-| Second to last | The last changes, rows of `dispatch`, and the new `wake_at` |
-| Last | `COMMIT` |
+| Last | The last changes, rows of `dispatch`, the new `wake_at`, and `COMMIT` |
+
+A start, a heartbeat, a grant, and a report take two round trips, and a completed task usually takes three or four. The row lock is held from the first one to the last one.
+
+If a statement fails, the ones after it have no effect, even if they were sent with it. This is also true for `COMMIT`. PostgreSQL refuses every further statement of a failed transaction and answers `COMMIT` with a rollback, and MySQL stops at the first error in a text. If the changes need several texts, the server sends the next one only after the previous one has succeeded. The server always reports the first error, and then rolls back or closes the connection. If the connection is lost during the last round trip, it is unknown whether the transaction was committed, as described in [storage.md](storage.md#how-a-transition-is-stored).
 
 The lock needs `graph_no` or `pool_no`, so each instance remembers the numbers of the graphs and pools that it has used. A number is never used again. If the lock finds no row, the instance looks the number up by name.
 

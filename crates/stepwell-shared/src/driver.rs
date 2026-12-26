@@ -96,7 +96,7 @@ pub(crate) enum Connection {
 
 impl Connection {
     /// Sends statements together and returns the rows of each. If one fails, the following ones
-    /// have no effect, and the caller has to roll back or drop the connection.
+    /// have no effect, even a commit, and the caller has to roll back or drop the connection.
     pub async fn run(&mut self, statements: &[Statement<'_>]) -> Result<Vec<Vec<Row>>> {
         match self {
             Self::Postgres(connection) => connection.run(statements).await,
