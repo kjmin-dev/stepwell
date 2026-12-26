@@ -38,7 +38,7 @@ pub enum PoolState {
     Open,
     /// Pauses, because an external service is down.
     Tripped,
-    /// Tries a single task after a pause.
+    /// Tries a few tasks after a pause.
     Probing,
     /// Waits until an operator resumes it.
     Stopped,
