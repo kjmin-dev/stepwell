@@ -229,7 +229,7 @@ Points in time are milliseconds since the Unix epoch.
 
 ### Read events
 
-`GET …/events?after=12&limit=100&wait_ms=30000` returns events with sequence numbers greater than `after`. If none are ready, the engine waits up to `wait_ms` for new events, returning an empty list if none arrive.
+`GET …/events?after=12&limit=100&wait_ms=30000` returns events with sequence numbers greater than `after`. If none are ready, the engine waits up to `wait_ms` for new events, returning an empty list if none arrive. If too many requests wait already, the engine returns the empty list at once, and the caller pauses before it asks again. The same applies to [`claim`](#attempt-messages).
 
 ```json
 { "graph": "book-9", "incarnation": 1798243200000, "events": [], "last_seq": 12 }

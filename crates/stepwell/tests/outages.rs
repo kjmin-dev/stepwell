@@ -1,0 +1,172 @@
+//! How the SDK behaves while the engine cannot be reached, refuses work, or is overloaded.
+//!
+//! The clock of Tokio is paused, so nothing here takes real time.
+#![cfg(feature = "http")]
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use stepwell::{
+    Client, Executor, Processed, Request, Response, Success, Transport, TransportError,
+};
+use tokio::time::{Instant, sleep};
+
+const LEASE: Duration = Duration::from_mins(1);
+const LATENCY: Duration = Duration::from_millis(1);
+
+fn seconds(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+fn json(status: u16, body: &str) -> Answer {
+    Answer::Response(Response {
+        status,
+        retry_after: None,
+        body: body.into(),
+    })
+}
+
+enum Answer {
+    Response(Response),
+    /// The connection is refused.
+    Refused,
+    /// Nobody answers.
+    Silence,
+}
+
+type AnswerFn = dyn Fn(Duration, &Request) -> Answer + Send + Sync;
+
+/// An engine that consists of one function, which gets the time and the request.
+#[derive(Clone)]
+struct Fake {
+    started: Instant,
+    answer: Arc<AnswerFn>,
+}
+
+impl Transport for Fake {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        let answer = (self.answer)(self.elapsed(), &request);
+        sleep(LATENCY).await;
+        match answer {
+            Answer::Response(response) => Ok(response),
+            Answer::Refused => Err(TransportError::new("connection refused")),
+            Answer::Silence => {
+                sleep(request.timeout).await;
+                Err(TransportError::new("timeout"))
+            }
+        }
+    }
+
+    async fn sleep(&self, duration: Duration) {
+        sleep(duration).await;
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+fn client(
+    answer: impl Fn(Duration, &Request) -> Answer + Send + Sync + 'static,
+) -> (Client<Fake>, Fake) {
+    let fake = Fake {
+        started: Instant::now(),
+        answer: Arc::new(answer),
+    };
+    (Client::with_transport(fake.clone(), "token").unwrap(), fake)
+}
+
+fn message() -> stepwell::protocol::AttemptMessage {
+    let text = r#"{"v":1,"graph":"g","task":"t","kind":"k","attempt":1,"token":"swr_1_1_x"}"#;
+    serde_json::from_str(text).unwrap()
+}
+
+const STARTED: &str = r#"{"generation":1,"payload":null,"inputs":0,"tries":0,"max_tries":5,
+    "lease_ms":60000,"heartbeat_ms":20000,"remaining_ms":3600000}"#;
+const EXTENDED: &str = r#"{"lease_ms":60000,"remaining_ms":3600000}"#;
+const ACCEPTED: &str = r#"{"accepted":true}"#;
+const OVER: &str =
+    r#"{"error":{"code":"attempt_over","message":"the attempt has ended","retryable":false}}"#;
+
+/// Runs an attempt of two minutes, during which the engine is away. Returns whether the handler
+/// could finish.
+async fn survives(from: Duration, to: Duration, away: fn() -> Answer) -> bool {
+    let lease_end = Mutex::new(LEASE);
+    let (client, _) = client(move |now, request| {
+        if (from..to).contains(&now) {
+            return away();
+        }
+        match request.path.rsplit('/').next() {
+            Some("start") => json(200, STARTED),
+            Some("heartbeat") if now < *lease_end.lock().unwrap() => {
+                *lease_end.lock().unwrap() = now + LEASE;
+                json(200, EXTENDED)
+            }
+            Some("heartbeat") => json(410, OVER),
+            _ => json(200, ACCEPTED),
+        }
+    });
+    let is_finished = Arc::new(AtomicBool::new(false));
+    let finished = is_finished.clone();
+    let executor = Executor::new(client, "r").handle_fn("k", move |attempt: stepwell::Attempt| {
+        let finished = finished.clone();
+        async move {
+            attempt.until_canceled(sleep(seconds(120))).await?;
+            finished.store(true, Ordering::Relaxed);
+            Ok(Success::empty())
+        }
+    });
+    executor.process(message()).await;
+    is_finished.load(Ordering::Relaxed)
+}
+
+/// Counts the requests of ten minutes to an engine that never waits.
+fn overloaded(body: &'static str) -> (Client<Fake>, Arc<AtomicU32>) {
+    let count = Arc::new(AtomicU32::new(0));
+    let requests = count.clone();
+    let (client, _) = client(move |_, _| {
+        requests.fetch_add(1, Ordering::Relaxed);
+        json(200, body)
+    });
+    (client, count)
+}
+
+#[tokio::test(start_paused = true)]
+async fn claims_that_are_answered_at_once_do_not_spin() {
+    let (client, count) = overloaded(r#"{"attempts":[]}"#);
+    let executor = Executor::new(client, "r").handle_fn("k", async |_| Ok(Success::empty()));
+    executor.run_until(sleep(seconds(600))).await.unwrap();
+    let count = count.load(Ordering::Relaxed);
+    assert!((120..260).contains(&count), "{count} claims");
+}
+
+#[tokio::test(start_paused = true)]
+async fn event_reads_that_are_answered_at_once_do_not_spin() {
+    let (client, count) = overloaded(r#"{"graph":"g","incarnation":1,"events":[],"last_seq":0}"#);
+    let mut reader = client.read_events("g");
+    let read = tokio::time::timeout(seconds(600), reader.next()).await;
+    assert!(read.is_err());
+    let count = count.load(Ordering::Relaxed);
+    assert!((120..260).contains(&count), "{count} reads");
+}
+
+#[tokio::test(start_paused = true)]
+async fn claims_follow_each_other_without_a_pause() {
+    let is_enough = Arc::new(tokio::sync::Notify::new());
+    let (count, enough) = (AtomicU32::new(0), is_enough.clone());
+    let (client, fake) = client(move |_, request| {
+        if request.path.ends_with("/claim") {
+            if count.fetch_add(1, Ordering::Relaxed) == 100 {
+                enough.notify_one();
+            }
+            let message = serde_json::to_string(&message()).unwrap();
+            return json(200, &format!(r#"{{"attempts":[{message}]}}"#));
+        }
+        let is_start = request.path.ends_with("/start");
+        json(200, if is_start { STARTED } else { ACCEPTED })
+    });
+    let executor = Executor::new(client, "r").handle_fn("k", async |_| Ok(Success::empty()));
+    executor.run_until(is_enough.notified()).await.unwrap();
+    assert!(fake.elapsed() < seconds(1), "{:?}", fake.elapsed());
+}

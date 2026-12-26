@@ -499,6 +499,7 @@ async fn keep_alive<T: Transport>(
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 mod run {
     use super::{Duration, Error, Executor, GRACE, Signal, Transport, pin};
+    use crate::client::IdlePause;
     use tokio::task::JoinSet;
 
     /// Longest time of one claim.
@@ -527,6 +528,8 @@ mod run {
             let (stop, stopping) = Signal::new();
             let mut running = JoinSet::new();
             let mut delay = Duration::from_millis(500);
+            let mut idle = IdlePause::new();
+            let transport = &self.0.client.0.transport;
             loop {
                 while let Some(result) = running.try_join_next() {
                     log_panic(result);
@@ -542,6 +545,7 @@ mod run {
                     }
                 }
                 let limit = u32::try_from(free.min(100)).unwrap_or(1);
+                let sent = transport.elapsed();
                 let claimed = tokio::select! {
                     claimed = self.0.client.claim(&self.0.route, limit, CLAIM) => claimed,
                     () = &mut shutdown => break,
@@ -550,6 +554,16 @@ mod run {
                     Ok(claimed) => {
                         is_accepted = true;
                         delay = Duration::from_millis(500);
+                        if claimed.attempts.is_empty() {
+                            let waited = transport.elapsed().saturating_sub(sent);
+                            let pause = idle.after(waited, CLAIM);
+                            tokio::select! {
+                                () = transport.sleep(pause) => {}
+                                () = &mut shutdown => break,
+                            }
+                            continue;
+                        }
+                        idle = IdlePause::new();
                         for message in claimed.attempts {
                             let (executor, stopping) = (self.clone(), stopping.clone());
                             running.spawn(async move {

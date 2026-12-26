@@ -57,7 +57,7 @@ for event in &batch.events {
 }
 ```
 
-`verify` checks the request's signature and age. `event.kind()` gives access to the fields of each type of event. For task events, `EventKey::of` returns the graph, task, and generation, forming the key for [processing an event once](protocol.md#processing-events-exactly-once). An application without a sink reads events with `Client::read_events`: `next()` waits for the next ones, and `ack()` acknowledges them.
+`verify` checks the request's signature and age. `event.kind()` gives access to the fields of each type of event. For task events, `EventKey::of` returns the graph, task, and generation, forming the key for [processing an event once](protocol.md#processing-events-exactly-once). An application without a sink reads events with `Client::read_events`: `next()` waits for the next ones, and `ack()` acknowledges them. If the engine answers without events and without waiting, because [too many requests wait already](server.md#overload), `next()` pauses before it asks again: about half a second at first and up to 5 seconds later.
 
 ## Executor
 
@@ -110,7 +110,7 @@ Executor::new(client, "render-workers")
     .await?;
 ```
 
-- The loop claims at most as many attempts as it can start at once.
+- The loop claims at most as many attempts as it can start at once. A claim that returns attempts, or that has waited, is followed by the next one immediately. If the engine returns nothing without waiting, the loop pauses like `next()` [above](#events).
 - `run` and `run_until` return an error if the engine refuses the first claim, for example because the token has the wrong scope. Later errors are logged, and the loop tries again.
 - If an attempt's kind has no handler, the SDK logs an error without starting it, and the engine offers the attempt again. This allows new kinds to be introduced while older executors are still running.
 - After the shutdown signal arrives, no more attempts are claimed. Running attempts may finish within a configurable grace period, 60 seconds by default; any remaining attempts are reported as `transient`.

@@ -31,11 +31,42 @@ pub(crate) fn encode(text: &str) -> impl fmt::Display + '_ {
 const TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_DELAY: Duration = Duration::from_millis(500);
 const LONGEST_DELAY: Duration = Duration::from_secs(30);
+/// Longest pause after an empty answer that came too early. Work may arrive in the meantime.
+const LONGEST_IDLE_DELAY: Duration = Duration::from_secs(5);
 
 /// Up to 64 random bits.
 pub(crate) fn random() -> u64 {
     // Only delays and names of executors depend on it. The engine checks the latter.
     getrandom::u64().unwrap_or_default()
+}
+
+/// A random time below this one.
+pub(crate) fn random_part(time: Duration) -> Duration {
+    let millis = u64::try_from(time.as_millis()).unwrap_or(1).max(1);
+    Duration::from_millis(random() % millis)
+}
+
+/// Pauses between requests that ask the engine to wait. If too many requests wait already, the
+/// engine answers at once, and the next request would follow immediately.
+#[derive(Debug)]
+pub(crate) struct IdlePause(Duration);
+
+impl IdlePause {
+    pub fn new() -> Self {
+        Self(FIRST_DELAY)
+    }
+
+    /// The pause after an empty answer that took `waited` although the engine could wait for
+    /// `asked`.
+    pub fn after(&mut self, waited: Duration, asked: Duration) -> Duration {
+        if waited >= asked / 2 {
+            *self = Self::new();
+            return Duration::ZERO;
+        }
+        let half = self.0 / 2;
+        self.0 = (self.0 * 2).min(LONGEST_IDLE_DELAY);
+        half + random_part(half)
+    }
 }
 
 /// Sends requests to the engine and repeats them if that can help.
@@ -567,8 +598,10 @@ impl<T: Transport> EventReader<T> {
     ///
     /// `not_found` if the graph does not exist.
     pub async fn next(&mut self) -> Result<Vec<Event>, Error> {
+        let wait = Duration::from_secs(30);
+        let mut idle = IdlePause::new();
         loop {
-            let wait = Duration::from_secs(30);
+            let sent = self.client.0.transport.elapsed();
             let mut list = self.client.events(&self.graph, self.seq, wait).await?;
             if self.incarnation != list.incarnation {
                 // After a restore from a backup, the numbers start again.
@@ -582,6 +615,12 @@ impl<T: Transport> EventReader<T> {
             if let Some(last) = list.events.last() {
                 self.seq = last.seq;
                 return Ok(list.events);
+            }
+            let transport = &self.client.0.transport;
+            let waited = transport.elapsed().saturating_sub(sent);
+            let pause = idle.after(waited, wait);
+            if !pause.is_zero() {
+                transport.sleep(pause).await;
             }
         }
     }
