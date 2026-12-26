@@ -901,7 +901,7 @@ mod tests {
             let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
             let config = format!("storage = \"sqlite:x\"\n[keys]\ncurrent = 1\n1 = \"{key}\"");
             let config = crate::config::Config::parse(&config).unwrap();
-            let storage = Storage::Sqlite(Files::open(&directory).unwrap());
+            let storage = Storage::Sqlite(Files::open(&directory, 8).unwrap());
             let engine = Engine::new(storage, config.access, &config.limits).unwrap();
             Self(engine, directory)
         }

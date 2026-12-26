@@ -42,6 +42,7 @@ tls = "verify"
 [limits]
 requests = 1024
 waiting_requests = 10000
+open_databases = 2048
 shutdown_seconds = 30
 
 [[tokens]]
@@ -71,6 +72,7 @@ current = 1
 | `database.ca_file` | None | Certificates in PEM format that are trusted in addition to those of the system |
 | `limits.requests` | 1,024 | Requests processed at the same time |
 | `limits.waiting_requests` | 10,000 | Requests waiting for attempts or events |
+| `limits.open_databases` | 2,048 | SQLite databases that stay open at the same time, see [With SQLite](#with-sqlite) |
 | `limits.shutdown_seconds` | 30 | Time for running requests to finish after a stop signal |
 | `tokens` | Empty | API tokens, stored as hashes |
 | `sinks.<namespace>.<name>` | Empty | Event destinations, each with one or two signing keys for key rotation |
