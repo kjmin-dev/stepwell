@@ -2,10 +2,12 @@
 
 use std::fmt::Debug;
 
-use stepwell_core::graph::{self, Graph};
+use stepwell_core::graph::{self, Caller, Graph};
 use stepwell_core::memory::{Committed, GraphData, Memory, PoolData};
+use stepwell_core::model::TaskState;
 use stepwell_core::pool::{self, Pool};
-use stepwell_core::{Context, UnitId};
+use stepwell_core::view::{Query, View};
+use stepwell_core::{Context, Millis, UnitId};
 
 /// Runs transactions. The simulator reads the rows in memory for its checks.
 pub trait Store {
@@ -84,6 +86,8 @@ pub trait Database {
     ) -> Committed<Pool>;
     /// All rows of a graph.
     fn graph_data(&mut self, id: &UnitId) -> GraphData;
+    /// Answers a query.
+    fn view(&mut self, id: &UnitId, query: &Query) -> View;
     /// All rows of a pool.
     fn pool_data(&mut self, id: &UnitId) -> PoolData;
 }
@@ -103,6 +107,59 @@ impl<D: Database> Shadow<D> {
             database,
             transactions: 0,
         }
+    }
+
+    /// Answers a query, and compares the answers.
+    ///
+    /// # Panics
+    ///
+    /// If the answers differ.
+    pub fn view(&mut self, id: &UnitId, query: &Query) -> View {
+        let expected = match self.memory.graphs.get(id) {
+            Some(data) => data.view(query),
+            None => GraphData::default().view(query),
+        };
+        let got = self.database.view(id, query);
+        compare("the views", id, &got, &expected);
+        expected
+    }
+
+    /// Compares a page of every list.
+    fn compare_views(&mut self, id: &UnitId, now: Millis) {
+        let Some(data) = self.memory.graphs.get(id) else {
+            return;
+        };
+        let (limit, after) = (3, 0);
+        let mut queries = vec![
+            Query::Tasks {
+                state: Some(TaskState::Succeeded),
+                after,
+                limit,
+            },
+            Query::Events { after: 0, limit },
+        ];
+        let mut running = data.attempts.values().filter_map(|attempt| {
+            Some(Query::Inputs {
+                caller: Caller {
+                    incarnation: data.graph.as_ref()?.incarnation,
+                    task: data.tasks.get(&attempt.task_no)?.task_key.clone(),
+                    attempt: attempt.attempt,
+                    executor: attempt.executor.clone()?,
+                },
+                after: None,
+                limit,
+                now,
+            })
+        });
+        queries.extend(running.next_back());
+        for query in queries {
+            self.view(id, &query);
+        }
+    }
+
+    /// The database.
+    pub fn into_database(self) -> D {
+        self.database
     }
 
     /// Rows are compared for every tenth transaction, and all of them at the end.
@@ -150,6 +207,7 @@ impl<D: Database> Store for Shadow<D> {
                 &self.database.graph_data(id),
                 &rows.unwrap_or_default(),
             );
+            self.compare_views(id, context.now);
         }
         expected
     }

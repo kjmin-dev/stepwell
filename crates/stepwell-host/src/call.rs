@@ -4,8 +4,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
-use stepwell_core::constants::{DEFAULT_RETAIN, DEFAULT_TRIES, MAX_PAYLOAD, MAX_RETRY_AFTER};
-use stepwell_core::graph::{Amendment, Caller, Dependency, Event, Report, Submission, TaskSpec};
+use stepwell_core::constants::{
+    DEFAULT_ATTEMPTS, DEFAULT_RETAIN, DEFAULT_TRIES, MAX_CHECKPOINT, MAX_PAYLOAD, MAX_RETRY_AFTER,
+};
+use stepwell_core::graph::{
+    Amendment, Caller, Dependency, Event, Report, Save, Submission, TaskSpec,
+};
 use stepwell_core::hash::Hash;
 use stepwell_core::model::{Bytes, Condition, Millis, Outcome, TaskState};
 use stepwell_core::pool::{self, Settings};
@@ -139,12 +143,14 @@ fn tasks(field: &str, list: Vec<wire::TaskDefinition>) -> Result<Vec<TaskSpec>, 
                 let key = name(field("key"), &dependency.key)?;
                 after.push(Dependency { key, on });
             }
+            let max_tries = task.max_tries.unwrap_or(DEFAULT_TRIES);
             Ok(TaskSpec {
                 key: name(at("key"), &task.key)?,
                 kind: name(at("kind"), &task.kind)?,
                 pool: name(at("pool"), &task.pool)?,
                 class: task.class,
-                max_tries: task.max_tries.unwrap_or(DEFAULT_TRIES),
+                max_tries,
+                max_attempts: task.max_attempts.unwrap_or(DEFAULT_ATTEMPTS.max(max_tries)),
                 after,
                 payload: Bytes::from(payload.as_bytes()),
             })
@@ -271,7 +277,8 @@ fn report(outcome: wire::Outcome) -> Result<Report, ApiError> {
             });
             let class = class.ok_or_else(|| {
                 ApiError::invalid(
-                    "class has to be transient, throttled, unavailable, permanent, or operator",
+                    "class has to be transient, throttled, unavailable, permanent, operator, \
+                     interrupted, or timeout",
                 )
             })?;
             let retry_after_ms = failed.retry_after_ms.unwrap_or(0);
@@ -285,6 +292,29 @@ fn report(outcome: wire::Outcome) -> Result<Report, ApiError> {
             })
         }
     }
+}
+
+fn checkpoint(checkpoint: &wire::Checkpoint) -> Result<Save, ApiError> {
+    let value = checkpoint.value.get();
+    if value.len() > MAX_CHECKPOINT {
+        return Err(ApiError::new(
+            ErrorCode::TooLarge,
+            format!(
+                "the checkpoint has {} bytes; the limit is {MAX_CHECKPOINT}",
+                value.len()
+            ),
+        ));
+    }
+    let numbers = 1..=i32::MAX.unsigned_abs();
+    if !numbers.contains(&checkpoint.number) {
+        return Err(ApiError::invalid(
+            "the number of a checkpoint has to be between 1 and 2147483647",
+        ));
+    }
+    Ok(Save {
+        number: checkpoint.number,
+        value: Bytes::from(value.as_bytes()),
+    })
 }
 
 impl Call {
@@ -439,9 +469,16 @@ impl Call {
                 event(graph, Event::Start(caller))
             }
             Endpoint::Heartbeat(graph) => {
-                let request: wire::AttemptRequest = decode(body)?;
-                let caller = caller(keys, namespace, &graph, &Claimed::from(&request))?;
-                event(graph, Event::Heartbeat(caller))
+                let request: wire::Heartbeat = decode(body)?;
+                let claimed = Claimed {
+                    task: &request.task,
+                    attempt: request.attempt,
+                    executor: &request.executor,
+                    token: &request.token,
+                };
+                let caller = caller(keys, namespace, &graph, &claimed)?;
+                let save = request.checkpoint.as_ref().map(checkpoint).transpose()?;
+                event(graph, Event::Heartbeat(caller, save))
             }
             Endpoint::Complete(graph) => {
                 let request: wire::Complete = decode(body)?;
@@ -501,6 +538,7 @@ impl Call {
                         .iter()
                         .map(|r| (r.class, r.slots))
                         .collect(),
+                    max_per_owner: request.max_per_owner,
                 };
                 settings.check().map_err(ApiError::invalid)?;
                 Self::Pool(pool, PoolCall::Event(pool::Event::Configure(settings)))

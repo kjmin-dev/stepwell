@@ -12,6 +12,9 @@ use crate::{Name, constants::PAGE_BYTES};
 /// Attempts in the history of a task.
 pub const HISTORY: u32 = 100;
 
+/// Bytes that a list counts for each item in addition to its result and error.
+pub const ITEM_OVERHEAD: usize = 300;
+
 /// What to read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Query {
@@ -112,12 +115,12 @@ pub enum View {
 }
 
 impl<T> Page<T> {
-    /// Cuts a list after `limit` items or 1 MiB. `items` contains one item more than the limit if
-    /// there are more.
+    /// Cuts a list after `limit` items or 1 MiB. If there are more items than that, `items`
+    /// contains at least one of them.
     pub fn cut(mut items: Vec<T>, limit: u32, size: impl Fn(&T) -> usize) -> Self {
         let mut bytes = 0;
         let fitting = items.iter().take_while(|item| {
-            bytes += size(item) + 300;
+            bytes += size(item) + ITEM_OVERHEAD;
             bytes <= PAGE_BYTES
         });
         let count = fitting.count().max(1).min(limit as usize);

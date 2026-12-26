@@ -1029,6 +1029,7 @@ mod tests {
             pool: name("p"),
             class: 0,
             max_tries: 1,
+            max_attempts: 50,
             after: Vec::new(),
             payload: (*b"1").into(),
         };
@@ -1050,6 +1051,7 @@ mod tests {
                 capacity: 2,
                 max_attempt_ms: 60_000,
                 reserved: Vec::new(),
+                max_per_owner: None,
             };
             let engine = &bench.0;
             let event = pool::Event::Configure(settings);

@@ -39,12 +39,15 @@ A transaction over a network is slow if every statement waits for the answer to 
 |---|---|
 | 1 | `BEGIN`, the lock, the clock, and the queries of the first load |
 | One for each further load | The changes so far and the queries |
-| Second to last | The last changes, rows of `dispatch`, and the new `wake_at` |
-| Last | `COMMIT` |
+| Last | The last changes, rows of `dispatch`, the new `wake_at`, and `COMMIT` |
+
+A start, a heartbeat, a grant, and a report take two round trips, and a completed task usually takes three or four. The row lock is held from the first one to the last one.
+
+If a statement fails, the ones after it have no effect, even if they were sent with it. This is also true for `COMMIT`. PostgreSQL refuses every further statement of a failed transaction and answers `COMMIT` with a rollback, and MySQL stops at the first error in a text. If the changes need several texts, the server sends the next one only after the previous one has succeeded. The server always reports the first error, and then rolls back or closes the connection. If the connection is lost during the last round trip, it is unknown whether the transaction was committed, as described in [storage.md](storage.md#how-a-transition-is-stored).
 
 The lock needs `graph_no` or `pool_no`, so each instance remembers the numbers of the graphs and pools that it has used. A number is never used again. If the lock finds no row, the instance looks the number up by name.
 
-- **PostgreSQL** receives prepared statements in a pipeline. Rows are written with one statement for each table and kind of change, whose parameters are arrays with one entry for each row (`unnest`). Every query has an index that fits, but the planner does not know that while the statistics of a table are old, for example right after a large graph was submitted. The server therefore turns off sequential scans, hash joins, and merge joins on its connections, lets PostgreSQL plan each statement once, and writes statements so that the planner cannot start with all rows of a graph.
+- **PostgreSQL** receives prepared statements in a pipeline. A connection prepares the statements that it has not used yet together, with one more round trip. Rows are written with one statement for each table and kind of change, whose parameters are arrays with one entry for each row (`unnest`). Every query has an index that fits, but the planner does not know that while the statistics of a table are old, for example right after a large graph was submitted. The server therefore turns off sequential scans, hash joins, and merge joins on its connections, lets PostgreSQL plan each statement once, and writes statements so that the planner cannot start with all rows of a graph.
 - **MySQL** runs prepared statements only one at a time, so the server sends several statements in one text. Values in the text are integers, hexadecimal literals, or names that consist of letters, digits, and `-_.:/~@+`. Nothing from a request can end a literal. Names are compared in the character set of their columns, where upper and lower case are different.
 
 Events that arrive during a transaction of the same graph or pool share the next one, as described in [core.md](core.md#several-events-in-one-transaction).
@@ -120,6 +123,7 @@ Once the [core](core.md#settle) decides that a deleted graph is no longer needed
 | Insert or update | `ON CONFLICT … DO UPDATE` | `ON DUPLICATE KEY UPDATE` |
 | Returning changed rows | Omits `RETURNING` so both backends follow the same query flow | Clause not supported |
 | Writing many rows | Arrays with `unnest` | Lists of rows in statements of about 1 MiB, up to 5 MiB in one text; `max_allowed_packet` has to be at least 16 MiB |
+| Reading large values up to a limit | A running sum of the lengths, which are known without reading the values | A recursive query that stops at the limit, because MySQL reads a value to find its length |
 | Free space for updates | `fillfactor = 80` on frequently updated tables | Not needed |
 
 Neither schema uses foreign keys: each graph or pool has a single writer that maintains references in its own transactions, and foreign-key checks would add extra lock overhead on every insert.
@@ -181,6 +185,7 @@ CREATE TABLE task (
   pool_id       text COLLATE "C" NOT NULL,
   class         smallint         NOT NULL,
   max_tries     smallint         NOT NULL,
+  max_attempts  smallint         NOT NULL,
   spec_hash     bytea            NOT NULL,
   generation    integer          NOT NULL,
   state         smallint         NOT NULL,
@@ -201,11 +206,14 @@ CREATE INDEX task_ready ON task (graph_no, pool_id, class, task_no) WHERE state 
 CREATE INDEX task_wake ON task (graph_no, wake_at) WHERE wake_at IS NOT NULL;
 
 CREATE TABLE task_body (
-  graph_no bigint  NOT NULL,
-  task_no  integer NOT NULL,
-  payload  bytea   NOT NULL,
-  result   bytea,
-  error    text,
+  graph_no              bigint  NOT NULL,
+  task_no               integer NOT NULL,
+  payload               bytea   NOT NULL,
+  result                bytea,
+  error                 text,
+  checkpoint            bytea,
+  checkpoint_generation integer,
+  checkpoint_no         integer,
   PRIMARY KEY (graph_no, task_no)
 );
 
@@ -281,6 +289,7 @@ CREATE TABLE pool (
   capacity       integer          NOT NULL,
   working        integer          NOT NULL,
   max_attempt_ms bigint           NOT NULL,
+  max_per_owner  integer,
   state          smallint         NOT NULL,
   state_until    bigint,
   failures       integer          NOT NULL,
@@ -416,6 +425,7 @@ CREATE TABLE task (
   pool_id       varchar(128)  NOT NULL,
   class         smallint      NOT NULL,
   max_tries     smallint      NOT NULL,
+  max_attempts  smallint      NOT NULL,
   spec_hash     varbinary(33) NOT NULL,
   generation    int           NOT NULL,
   state         smallint      NOT NULL,
@@ -435,11 +445,14 @@ CREATE TABLE task (
 ) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
 
 CREATE TABLE task_body (
-  graph_no bigint     NOT NULL,
-  task_no  int        NOT NULL,
-  payload  mediumblob NOT NULL,
-  result   mediumblob,
-  error    text CHARACTER SET utf8mb4,
+  graph_no              bigint     NOT NULL,
+  task_no               int        NOT NULL,
+  payload               mediumblob NOT NULL,
+  result                mediumblob,
+  error                 text CHARACTER SET utf8mb4,
+  checkpoint            blob,
+  checkpoint_generation int,
+  checkpoint_no         int,
   PRIMARY KEY (graph_no, task_no)
 ) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
 
@@ -514,6 +527,7 @@ CREATE TABLE pool (
   capacity       int          NOT NULL,
   working        int          NOT NULL,
   max_attempt_ms bigint       NOT NULL,
+  max_per_owner  int,
   state          smallint     NOT NULL,
   state_until    bigint,
   failures       int          NOT NULL,

@@ -304,7 +304,10 @@ impl<'a> Prepared<'a> {
     fn new(statement: &Statement<'a>) -> Self {
         match statement {
             Statement::Sql(sql, params) => {
-                let sql = sql.replace("IN {", "= ANY(ARRAY(").replace('}', "))");
+                let sql = sql
+                    .postgres()
+                    .replace("IN {", "= ANY(ARRAY(")
+                    .replace('}', "))");
                 let mut prepared = Self::plain(&sql);
                 for param in params {
                     prepared.push_param(param);
@@ -365,18 +368,37 @@ impl Connection {
             .collect())
     }
 
+    /// Prepares the statements that this connection has not used yet, with one round trip.
+    async fn prepare(&mut self, list: &[Prepared<'_>]) -> Result<()> {
+        let mut missing: Vec<&Prepared<'_>> = Vec::new();
+        for prepared in list {
+            if !self.prepared.contains_key(&prepared.sql)
+                && missing.iter().all(|other| other.sql != prepared.sql)
+            {
+                missing.push(prepared);
+            }
+        }
+        let client = &self.client;
+        let running = missing
+            .iter()
+            .map(|prepared| -> BoxFuture<'_, _> {
+                Box::pin(client.prepare_typed(&prepared.sql, &prepared.types))
+            })
+            .collect();
+        let statements = in_order(running).await?;
+        for (prepared, statement) in missing.into_iter().zip(statements) {
+            self.prepared.insert(prepared.sql.clone(), statement);
+        }
+        Ok(())
+    }
+
+    /// A statement after a failed one has no effect: the server refuses it, and it answers a
+    /// commit of the failed transaction with a rollback. The caller gets the first error.
     pub async fn run(&mut self, statements: &[Statement<'_>]) -> Result<Vec<Vec<Row>>> {
         let mut out = Vec::with_capacity(statements.len());
         for part in statements.chunks(PIPELINE) {
             let list: Vec<Prepared<'_>> = part.iter().map(Prepared::new).collect();
-            for prepared in &list {
-                if !self.prepared.contains_key(&prepared.sql) {
-                    let sql = &prepared.sql;
-                    let prepare = self.client.prepare_typed(sql, &prepared.types);
-                    let statement = answer(prepare).await?;
-                    self.prepared.insert(sql.clone(), statement);
-                }
-            }
+            self.prepare(&list).await?;
             let mut running: Vec<BoxFuture<'_, _>> = Vec::with_capacity(list.len());
             for prepared in &list {
                 let statement = &self.prepared[&prepared.sql];
@@ -399,7 +421,8 @@ impl Connection {
 }
 
 /// Sends all queries at once in their order and collects their answers, which arrive in the same
-/// order. Returns the first error.
+/// order. Returns the first error. If a query cannot be sent, the following ones are not sent
+/// either, because the last one can be a commit.
 async fn in_order<T: Send, E: Send>(
     mut running: Vec<BoxFuture<'_, std::result::Result<T, E>>>,
 ) -> Result<Vec<T>>
@@ -407,11 +430,15 @@ where
     Error: From<E>,
 {
     poll_fn(|context| {
-        // The first poll of a query sends it. An answer can be here already only after an error of
-        // the connection, which the loop below finds as well.
+        // The first poll of a query sends it. An answer can be here already only if this thread was
+        // suspended in between, or after an error of the connection or of a parameter.
         for query in &mut running {
             if let Poll::Ready(result) = Pin::new(&mut *query).poll(context) {
+                let is_error = result.is_err();
                 *query = Box::pin(std::future::ready(result));
+                if is_error {
+                    break;
+                }
             }
         }
         Poll::Ready(())
@@ -422,4 +449,46 @@ where
         done.push(answer(query).await?);
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn nothing_is_sent_after_a_statement_that_cannot_be_sent() {
+        let sent = &AtomicUsize::new(0);
+        let failed = |text: &str| Err::<u8, _>(Error::Failed(text.into()));
+        let answer = |result: Result<u8>| -> BoxFuture<'_, _> {
+            Box::pin(async move {
+                sent.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                result
+            })
+        };
+        let run = async |running| in_order(running).await.map_err(|error| error.to_string());
+        let error = |text: &str| Err(Error::Failed(text.into()).to_string());
+        let refused: BoxFuture<'_, _> = Box::pin(std::future::ready(failed("too large")));
+        let running = vec![answer(Ok(1)), refused, answer(Ok(3))];
+        assert_eq!(run(running).await, error("too large"));
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+        // The first error in the order of the statements counts.
+        let running = vec![answer(Ok(1)), answer(failed("1")), answer(failed("2"))];
+        assert_eq!(run(running).await, error("1"));
+        // An answer that is already here does not keep the others from being sent together. They
+        // are answered only when both have arrived.
+        let both = &tokio::sync::Barrier::new(2);
+        let together = |number: u8| -> BoxFuture<'_, _> {
+            Box::pin(async move {
+                both.wait().await;
+                Ok(number)
+            })
+        };
+        let early: BoxFuture<'_, _> = Box::pin(std::future::ready(Ok(1)));
+        let running = run(vec![early, together(2), together(3)]);
+        let answers = tokio::time::timeout(Duration::from_secs(10), running).await;
+        assert_eq!(answers.unwrap(), Ok(vec![1, 2, 3]));
+    }
 }

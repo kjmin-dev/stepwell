@@ -10,11 +10,13 @@ mod app;
 mod check;
 mod config;
 mod executor;
+mod pages;
 mod rng;
 mod store;
 mod world;
 
 pub use config::{Config, Faults};
+pub use pages::compare_pages;
 pub use store::{Database, Shadow, Store};
 pub use world::{Failure, Stats, run, run_on};
 
@@ -26,12 +28,15 @@ pub const COVERAGE: &[&str] = &[
     "canceled",
     "claimed: already_started",
     "compared",
+    "continued",
     "deleted",
+    "ended: interrupted",
     "ended: lost",
     "ended: operator",
     "ended: permanent",
     "ended: succeeded",
     "ended: throttled",
+    "ended: timeout",
     "ended: transient",
     "ended: unavailable",
     "ended: unused",
@@ -49,8 +54,13 @@ pub const COVERAGE: &[&str] = &[
     "finished: succeeded",
     "gone",
     "late success",
+    "more trials",
+    "opened by trials",
     "over: heartbeat",
     "over: start",
+    "owner at its limit",
+    "postponed: bytes",
+    "postponed: rows",
     "pool: open",
     "pool: probing",
     "pool: stopped",
@@ -63,6 +73,7 @@ pub const COVERAGE: &[&str] = &[
     "replayed",
     "restored",
     "reused",
+    "saved",
     "settled",
     "submitted",
     "throttled",

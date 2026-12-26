@@ -6,8 +6,9 @@ use rusqlite::Connection;
 use stepwell_core::graph::{self, Graph};
 use stepwell_core::memory::{Committed, GraphData, PoolData};
 use stepwell_core::pool::{self, Pool};
+use stepwell_core::view::{Query, View};
 use stepwell_core::{Context, Unit, UnitId, UnitKind};
-use stepwell_sim::{Config, Database, Shadow, run_on};
+use stepwell_sim::{Config, Database, Shadow, compare_pages, run_on};
 use stepwell_sqlite::schema::{self, Kind};
 use stepwell_sqlite::{Stored, transact};
 
@@ -73,6 +74,11 @@ impl Database for Databases {
         stepwell_sqlite::dump_graph(self.get(id)).unwrap()
     }
 
+    fn view(&mut self, id: &UnitId, query: &Query) -> View {
+        let transaction = self.get(id).transaction().unwrap();
+        stepwell_sqlite::view(&*transaction, query).unwrap()
+    }
+
     fn pool_data(&mut self, id: &UnitId) -> PoolData {
         stepwell_sqlite::dump_pool(self.get(id)).unwrap()
     }
@@ -98,4 +104,9 @@ fn sqlite_behaves_like_the_storage_in_memory() {
             });
         }
     });
+}
+
+#[test]
+fn pages_of_large_results_are_the_same_as_in_memory() {
+    compare_pages(Databases::default());
 }

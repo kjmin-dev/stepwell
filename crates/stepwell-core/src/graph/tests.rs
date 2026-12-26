@@ -1,11 +1,11 @@
 //! Tests of single transitions, named after the rows of the tables in `docs/core.md`.
 
 use super::*;
-use crate::constants::{LEASE, START_WINDOW};
+use crate::constants::{FOLLOW_UP_BYTES, LEASE, MAX_PAYLOAD, START_WINDOW};
 use crate::memory::{Committed, Data, GraphData, transact};
 use crate::message::{Grant, GraphRef, Offer};
 use crate::model::{AttemptState, Condition, GraphState, Outcome, TaskState};
-use crate::{Context, Millis, Name, UnitId};
+use crate::{Context, Millis, Name, Step, Unit, UnitId};
 
 const NOW: Millis = 1_000_000_000_000;
 
@@ -27,6 +27,7 @@ fn spec(key: &str, after: &[(&str, Condition)]) -> TaskSpec {
         pool: name("p"),
         class: 2,
         max_tries: 2,
+        max_attempts: 1_000,
         after: after
             .iter()
             .map(|(key, on)| Dependency {
@@ -265,6 +266,8 @@ fn limits_of_a_task_are_checked() {
         ),
         (|task| task.max_tries = 0, Code::InvalidRequest),
         (|task| task.max_tries = 101, Code::InvalidRequest),
+        (|task| task.max_attempts = 0, Code::InvalidRequest),
+        (|task| task.max_attempts = 1_001, Code::InvalidRequest),
         (
             |task| task.payload = vec![b'1'; 65_537].into(),
             Code::TooLarge,
@@ -506,13 +509,20 @@ fn an_attempt_that_nobody_starts_costs_no_try() {
     }
     bench.now = NOW + START_WINDOW;
     bench.run(Event::Timer);
-    assert_eq!(bench.attempt("a", attempt), AttemptState::Lost);
     assert_eq!(bench.state("a"), TaskState::Ready);
     assert_eq!(bench.data.task("a").unwrap().tries, 0);
     assert_eq!(bench.outcome(1), Some(Outcome::Unused));
-    // It never started, so nobody can report a result.
-    let report = Event::Complete(caller("a", attempt), success("1"));
-    assert_eq!(bench.code(report), Code::NotStarted);
+    // It never started, so nobody can report a result, and nothing is left of it.
+    assert!(bench.data.attempts.is_empty());
+    let report = success("1");
+    assert_eq!(
+        bench.complete("a", attempt, report),
+        Err(Reason::Superseded)
+    );
+    assert_eq!(
+        bench.code(Event::Start(caller("a", attempt))),
+        Code::AttemptOver
+    );
 }
 
 #[test]
@@ -521,7 +531,7 @@ fn heartbeats_extend_the_lease_up_to_the_deadline() {
     let attempt = bench.begin("a");
     while bench.now < NOW + 570_000 {
         bench.now += 30_000;
-        let reply = bench.reply(Event::Heartbeat(caller("a", attempt)));
+        let reply = bench.reply(Event::Heartbeat(caller("a", attempt), None));
         let Reply::Extended(lease) = reply else {
             panic!("{reply:?}")
         };
@@ -530,7 +540,7 @@ fn heartbeats_extend_the_lease_up_to_the_deadline() {
     }
     bench.now = NOW + 600_000;
     assert_eq!(
-        bench.code(Event::Heartbeat(caller("a", attempt))),
+        bench.code(Event::Heartbeat(caller("a", attempt), None)),
         Code::AttemptOver
     );
 }
@@ -600,6 +610,8 @@ fn error_classes_decide_about_tries_and_the_next_state() {
         (Outcome::Unavailable, 0, TaskState::RetryWait),
         (Outcome::Operator, 0, TaskState::Ready),
         (Outcome::Permanent, 1, TaskState::Failed),
+        (Outcome::Interrupted, 0, TaskState::Ready),
+        (Outcome::Timeout, 1, TaskState::RetryWait),
     ] {
         let mut bench = Bench::new(vec![spec("a", &[])]);
         let attempt = bench.begin("a");
@@ -635,16 +647,50 @@ fn a_task_fails_after_its_last_try() {
 }
 
 #[test]
-fn a_task_fails_after_1000_attempts_of_any_class() {
-    let mut bench = Bench::new(vec![spec("a", &[])]);
-    for _ in 0..999 {
-        let attempt = bench.begin("a");
-        bench.accepted("a", attempt, failure(Outcome::Operator));
+fn a_task_fails_after_its_last_attempt_of_any_class() {
+    for class in [
+        Outcome::Unavailable,
+        Outcome::Throttled,
+        Outcome::Operator,
+        Outcome::Interrupted,
+    ] {
+        let mut task = spec("a", &[]);
+        task.max_attempts = 3;
+        let mut bench = Bench::new(vec![task]);
+        for number in 1..=3 {
+            assert_ne!(bench.state("a"), TaskState::Failed, "{class} {number}");
+            if bench.state("a") == TaskState::RetryWait {
+                bench.now += 600_000;
+                bench.run(Event::Timer);
+            }
+            let attempt = bench.begin("a");
+            bench.accepted("a", attempt, failure(class));
+        }
+        assert_eq!(bench.state("a"), TaskState::Failed);
+        let task = bench.data.task("a").unwrap();
+        assert_eq!((task.attempts, task.tries), (3, 0));
+        let error = bench.data.bodies[&task.task_no].error.clone().unwrap();
+        let text =
+            format!(r#"{{"class":"{class}","message":"attempt 3 was the last one allowed: no"}}"#);
+        assert_eq!(*error, *text);
     }
-    assert_eq!(bench.state("a"), TaskState::Ready);
+}
+
+#[test]
+fn an_attempt_that_reaches_its_time_limit_is_told_apart_from_a_lost_one() {
+    let mut bench = Bench::new(vec![spec("a", &[])]);
     let attempt = bench.begin("a");
-    bench.accepted("a", attempt, failure(Outcome::Operator));
-    assert_eq!(bench.state("a"), TaskState::Failed);
+    while bench.now < NOW + 570_000 {
+        bench.now += 30_000;
+        bench.reply(Event::Heartbeat(caller("a", attempt), None));
+    }
+    bench.now = NOW + 600_000;
+    bench.run(Event::Timer);
+    assert_eq!(bench.attempt("a", attempt), AttemptState::Lost);
+    let row = bench.data.attempts.values().next().unwrap();
+    assert_eq!(row.error_class, Some(Outcome::Timeout));
+    assert_eq!(bench.outcome(1), Some(Outcome::Timeout));
+    assert_eq!(bench.data.task("a").unwrap().tries, 1);
 }
 
 #[test]
@@ -678,7 +724,7 @@ fn an_amendment_stops_a_running_attempt() {
     assert_eq!(bench.state("a"), TaskState::Ready);
     assert_eq!(bench.outcome(1), None, "the executor may still be working");
     assert_eq!(
-        bench.code(Event::Heartbeat(caller("a", attempt))),
+        bench.code(Event::Heartbeat(caller("a", attempt), None)),
         Code::AttemptOver
     );
     assert_eq!(
@@ -859,7 +905,7 @@ fn recovery_starts_a_new_incarnation() {
     let link = &bench.data.links[&name("p")];
     assert_eq!((link.seq, link.acked_seq, link.last_slot), (1, 0, 0));
     assert_eq!(
-        bench.code(Event::Heartbeat(caller("a", attempt))),
+        bench.code(Event::Heartbeat(caller("a", attempt), None)),
         Code::AttemptOver
     );
 }
@@ -879,6 +925,71 @@ fn many_ready_tasks_move_to_the_next_transactions() {
         rounds += 1;
         assert!(rounds < 5, "{} are ready", ready(&bench));
     }
+}
+
+fn save(number: u32, value: &str) -> Save {
+    let value = value.as_bytes().into();
+    Save { number, value }
+}
+
+impl Bench {
+    /// Starts the next attempt and returns it with the checkpoint that it gets.
+    fn resume(&mut self) -> (u32, Option<Save>) {
+        self.now += 60_000;
+        self.run(Event::Timer);
+        let attempt = self.grant();
+        let reply = self.reply(Event::Start(caller("a", attempt)));
+        let Reply::Started(started) = reply else {
+            panic!("{reply:?}")
+        };
+        (attempt, started.checkpoint)
+    }
+}
+
+#[test]
+fn the_next_attempt_gets_the_newest_checkpoint() {
+    let mut bench = Bench::new(vec![spec("a", &[])]);
+    let (first, checkpoint) = bench.resume();
+    assert_eq!(checkpoint, None);
+    for (number, value) in [(1, "1"), (3, "3"), (2, "2"), (3, "4")] {
+        let event = Event::Heartbeat(caller("a", first), Some(save(number, value)));
+        assert!(matches!(bench.reply(event), Reply::Extended(_)));
+    }
+    bench.accepted("a", first, failure(Outcome::Transient));
+    let (second, checkpoint) = bench.resume();
+    assert_eq!(checkpoint, Some(save(3, "3")));
+    // The first attempt is over.
+    let late = Event::Heartbeat(caller("a", first), Some(save(9, "9")));
+    assert_eq!(bench.code(late), Code::AttemptOver);
+    // Its executor asks again and still gets the last one.
+    bench.reply(Event::Heartbeat(caller("a", second), Some(save(4, "4"))));
+    let Reply::Started(again) = bench.reply(Event::Start(caller("a", second))) else {
+        panic!("the same executor may ask again")
+    };
+    assert_eq!(again.checkpoint, Some(save(4, "4")));
+}
+
+#[test]
+fn a_checkpoint_ends_with_its_generation() {
+    let mut bench = Bench::new(vec![spec("a", &[])]);
+    let (attempt, _) = bench.resume();
+    bench.reply(Event::Heartbeat(caller("a", attempt), Some(save(1, "1"))));
+    let amendment = Amendment {
+        base_revision: 1,
+        put: Vec::new(),
+        remove: Vec::new(),
+        rerun: vec![name("a")],
+    };
+    bench.reply(Event::Amend(amendment));
+    let (attempt, checkpoint) = bench.resume();
+    assert_eq!(checkpoint, None);
+    // The numbers start again.
+    bench.reply(Event::Heartbeat(caller("a", attempt), Some(save(1, "2"))));
+    let no = bench.data.task("a").unwrap().task_no;
+    let stored = bench.data.bodies[&no].checkpoint.as_ref().unwrap();
+    assert_eq!((stored.generation, stored.number), (2, 1));
+    bench.accepted("a", attempt, success("1"));
+    assert_eq!(bench.data.bodies[&no].checkpoint, None);
 }
 
 #[test]
@@ -963,5 +1074,112 @@ fn a_graph_settles_before_it_is_canceled_or_deleted() {
         assert_eq!(together.graph(), separate.graph());
         assert_eq!(together.state("b"), TaskState::Skipped);
         assert_eq!(together.last_event(), separate.last_event());
+    }
+}
+
+/// Tasks `t0`, `t1`, … have succeeded with results of 64 KiB, and `a`, which all of them read, runs
+/// again. Returns its attempt.
+fn large_results(count: usize) -> (Bench, u32) {
+    let mut tasks = vec![spec("a", &[])];
+    tasks.extend((0..count).map(|no| spec(&format!("t{no}"), &[("a", Condition::Settled)])));
+    let mut bench = Bench::new(tasks);
+    let attempt = bench.begin("a");
+    bench.accepted("a", attempt, success("1"));
+    for no in 0..count {
+        let key = format!("t{no}");
+        let attempt = bench.begin(&key);
+        bench.accepted(&key, attempt, success(&"1".repeat(MAX_PAYLOAD)));
+    }
+    let mut first = spec("a", &[]);
+    first.payload = (*b"2").into();
+    bench.amend(vec![first], &[], &[]);
+    let attempt = bench.begin("a");
+    (bench, attempt)
+}
+
+/// Handles an event, and returns the bytes of results that were read and of events that were
+/// written.
+fn measure(bench: &mut Bench, event: Event) -> (usize, usize) {
+    let id = UnitId::graph(name("n"), name("g"));
+    let mut unit = Graph::new(id, vec![event], Context::new(bench.now, 7, 1));
+    let mut rows = Rows::default();
+    let (mut read, mut written) = (0, 0);
+    loop {
+        let (changes, loads) = match unit.step(rows) {
+            Step::Load { changes, loads } => (changes, Some(loads)),
+            Step::Commit { changes, .. } => (changes, None),
+        };
+        for change in &changes {
+            if let Change::InsertEvent(event) = change {
+                written += event.body.len();
+            }
+        }
+        Data::<Graph>::write(&mut bench.data, changes);
+        let Some(loads) = loads else {
+            return (read, written);
+        };
+        rows = bench.data.load(&loads);
+        read += rows.results.iter().map(|(_, r)| r.len()).sum::<usize>();
+    }
+}
+
+#[test]
+fn many_reused_results_move_to_the_next_transactions() {
+    let count = 2 * FOLLOW_UP_BYTES / MAX_PAYLOAD + 10;
+    let (mut bench, attempt) = large_results(count);
+    let last = bench.data.events.last_key_value().map(|(seq, _)| *seq);
+    let mut event = Event::Complete(caller("a", attempt), success("1"));
+    let mut transactions = 0;
+    while bench.graph() == GraphState::Active {
+        let (read, written) = measure(&mut bench, event);
+        assert!(read <= FOLLOW_UP_BYTES + MAX_PAYLOAD, "{read} bytes read");
+        assert!(
+            written <= FOLLOW_UP_BYTES + 100 * 1024,
+            "{written} bytes written"
+        );
+        let waiting = bench.data.tasks.values();
+        let mut waiting = waiting.filter(|task| task.state == TaskState::Blocked);
+        assert!(waiting.all(|task| task.wake_at == Some(NOW)));
+        transactions += 1;
+        assert!(transactions <= 3, "{:?}", bench.data.counts());
+        event = Event::Timer;
+    }
+    assert_eq!(transactions, 3);
+    // Every task has finished once with its old result, and none ran again.
+    let events = bench.data.events.range(last.unwrap() + 1..);
+    let reused = events
+        .filter(|(_, event)| {
+            event
+                .body
+                .windows(13)
+                .any(|part| part == b"\"reused\":true")
+        })
+        .count();
+    assert_eq!(reused, count);
+}
+
+#[test]
+fn results_are_read_only_if_the_inputs_are_the_same() {
+    let (mut bench, attempt) = large_results(3);
+    let changed = Event::Complete(caller("a", attempt), success("2"));
+    let (read, _) = measure(&mut bench, changed);
+    assert_eq!(read, 0);
+    assert_eq!(bench.state("t2"), TaskState::Ready);
+}
+
+#[test]
+fn a_graph_reuses_results_before_it_is_canceled_or_deleted() {
+    for event in [Event::Cancel, Event::Delete] {
+        let (mut separate, attempt) = large_results(3);
+        let (mut together, _) = large_results(3);
+        let done = Event::Complete(caller("a", attempt), success("1"));
+        separate.run(done.clone());
+        assert_eq!(separate.graph(), GraphState::Settled);
+        let expected = separate.reply(event.clone());
+        let replies = together.run_together(vec![done, event]).replies;
+        assert_eq!(format!("{:?}", replies[1]), format!("{expected:?}"));
+        assert_eq!(together.graph(), separate.graph());
+        assert_eq!(together.state("t2"), TaskState::Succeeded);
+        assert_eq!(together.data.events, separate.data.events);
     }
 }

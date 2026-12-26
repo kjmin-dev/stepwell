@@ -4,15 +4,17 @@ use std::sync::Arc;
 
 use stepwell_core::columns::{
     ATTEMPT, DEP, DEP_COLUMNS, EVENT, GRAPH, LINK, Read, Row as _, SLOT, TASK, TASK_COLUMNS,
-    attempt, bytes, dep, edge, event, graph, hash, int, link, number, slot, task,
+    attempt, bytes, checkpoint, dep, edge, event, graph, hash, int, item_size, link, number, slot,
+    task,
 };
+use stepwell_core::constants::PAGE_BYTES;
 use stepwell_core::graph::admit_inputs;
 use stepwell_core::memory::GraphData;
 use stepwell_core::model::{BodyRow, GraphState};
 use stepwell_core::view::{HISTORY, Input, Page, Query as ViewQuery, TaskDetail, TaskItem, View};
-use stepwell_core::{UnitId, constants, event as events};
+use stepwell_core::{UnitId, event as events};
 
-use crate::batch::{Query, Statement};
+use crate::batch::{Query, Statement, events_until, until};
 use crate::database::Shared;
 use crate::driver::Row;
 use crate::error::{Error, Result};
@@ -42,6 +44,7 @@ fn list<T>(rows: &[Row], convert: impl Fn(&Row) -> Read<T>) -> Result<Vec<T>> {
 }
 
 /// The statements that answer a query, after the one that reads the graph.
+#[allow(clippy::too_many_lines, reason = "one arm for each query")]
 fn statements(no: i64, query: &ViewQuery) -> Vec<Statement<'_>> {
     match query {
         ViewQuery::Graph => vec![Statement::sql(COUNTS, vec![no.into()])],
@@ -55,10 +58,16 @@ fn statements(no: i64, query: &ViewQuery) -> Vec<Statement<'_>> {
             } else {
                 ""
             };
-            let sql = format!(
-                "SELECT {TASK}, b.result, b.error FROM task t \
-                 LEFT JOIN task_body b ON b.graph_no = t.graph_no AND b.task_no = t.task_no \
-                 WHERE t.graph_no = $1 AND t.task_no > $2 {filter} ORDER BY t.task_no LIMIT $3"
+            let sql = until(
+                &format!(
+                    "SELECT t.task_no AS no, t.task_no AS place FROM task t \
+                     WHERE t.graph_no = $1 AND t.task_no > $2 {filter} ORDER BY t.task_no LIMIT $3"
+                ),
+                ("task_body", "task_no", &item_size()),
+                PAGE_BYTES,
+                &format!("{TASK}, b.result, b.error"),
+                "LEFT JOIN task t ON t.graph_no = $1 AND t.task_no = c.no \
+                 LEFT JOIN task_body b ON b.graph_no = $1 AND b.task_no = c.no",
             );
             let mut params = vec![no.into(), (*after).into(), (limit + 1).into()];
             params.extend(state.map(|state| state.code().into()));
@@ -96,9 +105,9 @@ fn statements(no: i64, query: &ViewQuery) -> Vec<Statement<'_>> {
             ]
         }
         ViewQuery::Events { after, limit } => vec![Statement::sql(
-            format!(
-                "SELECT {EVENT} FROM event WHERE graph_no = $1 AND seq > $2 \
-                 ORDER BY seq LIMIT $3"
+            events_until(
+                "SELECT seq AS no, seq AS place FROM event WHERE graph_no = $1 AND seq > $2 \
+                 ORDER BY seq LIMIT $3",
             ),
             vec![no.into(), (*after).into(), (*limit).into()],
         )],
@@ -119,12 +128,21 @@ fn statements(no: i64, query: &ViewQuery) -> Vec<Statement<'_>> {
                     vec![no.into(), key.into(), caller.attempt.into()],
                 ),
                 Statement::sql(
-                    format!(
-                        "SELECT {DEP}, b.result, b.error FROM edge e \
-                         LEFT JOIN task p ON p.graph_no = e.graph_no AND p.task_no = e.parent \
-                         LEFT JOIN task_body b ON b.graph_no = e.graph_no AND b.task_no = e.parent \
-                         WHERE e.graph_no = $1 AND e.child = {of} AND coalesce(p.task_key, '') > $3 \
-                         ORDER BY p.task_key LIMIT $4"
+                    until(
+                        &format!(
+                            "SELECT e.parent AS no, p.task_key AS place FROM edge e \
+                             LEFT JOIN task p ON p.graph_no = e.graph_no AND p.task_no = e.parent \
+                             WHERE e.graph_no = $1 AND e.child = {of} \
+                             AND coalesce(p.task_key, '') > $3 ORDER BY p.task_key LIMIT $4"
+                        ),
+                        ("task_body", "task_no", &item_size()),
+                        PAGE_BYTES,
+                        &format!("{DEP}, b.result, b.error"),
+                        &format!(
+                            "LEFT JOIN edge e ON e.graph_no = $1 AND e.child = {of} AND e.parent = c.no \
+                             LEFT JOIN task p ON p.graph_no = $1 AND p.task_no = c.no \
+                             LEFT JOIN task_body b ON b.graph_no = $1 AND b.task_no = c.no"
+                        ),
                     ),
                     vec![
                         no.into(),
@@ -217,7 +235,7 @@ fn convert(
         }
         ViewQuery::Events { .. } => {
             let mut found_events = list(&rows[0], |row| event(row))?;
-            found_events.truncate(events::batch_len(&found_events, constants::PAGE_BYTES));
+            found_events.truncate(events::batch_len(&found_events, PAGE_BYTES));
             View::Events(found, found_events)
         }
         ViewQuery::Inputs { .. } => View::Missing,
@@ -250,13 +268,14 @@ pub(crate) fn dump(no: i64) -> Vec<Query<'static, GraphData>> {
             Ok(())
         }),
         query(
-            "task_no, payload, result, error",
+            "task_no, payload, result, error, checkpoint, checkpoint_generation, checkpoint_no",
             "task_body",
             |row, data| {
                 let value = BodyRow {
                     payload: bytes(row, 1, "task_body.payload")?,
                     result: row.blob(2),
                     error: row.text(3).map(Into::into),
+                    checkpoint: checkpoint(row, 4)?,
                 };
                 data.bodies
                     .insert(number(row, 0, "task_body.task_no")?, value);

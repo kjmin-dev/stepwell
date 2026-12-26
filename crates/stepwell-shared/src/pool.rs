@@ -118,6 +118,7 @@ fn changing_columns(row: &PoolRow) -> Vec<Value<'_>> {
         row.capacity.into(),
         row.working.into(),
         row.max_attempt_ms.into(),
+        row.max_per_owner.into(),
         row.state.code().into(),
         row.state_until.into(),
         row.failures.into(),

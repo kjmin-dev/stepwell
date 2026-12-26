@@ -4,8 +4,8 @@ use stepwell_core::memory::{GraphData, PoolData};
 use stepwell_core::model::BodyRow;
 
 use crate::rows::{
-    ATTEMPT, EVENT, GRAPH, LINK, SLOT, TASK, attempt, bytes, edge, event, graph, hash, int, link,
-    number, read, slot, task,
+    ATTEMPT, EVENT, GRAPH, LINK, SLOT, TASK, attempt, bytes, checkpoint, edge, event, graph, hash,
+    int, link, number, read, slot, task,
 };
 use crate::{Connection, Error, pool_rows};
 
@@ -25,13 +25,15 @@ pub fn dump_graph<C: Connection>(db: &C) -> Result<GraphData, Error<C::Error>> {
     })?;
     let bodies = read(
         db,
-        "SELECT task_no, payload, result, error FROM task_body",
+        "SELECT task_no, payload, result, error, checkpoint, checkpoint_generation, checkpoint_no \
+         FROM task_body",
         &[],
         |row| {
             let value = BodyRow {
                 payload: bytes(row, 1, "task_body.payload")?,
                 result: row.blob(2),
                 error: row.text(3).map(Into::into),
+                checkpoint: checkpoint(row, 4)?,
             };
             Ok((number(row, 0, "task_body.task_no")?, value))
         },
