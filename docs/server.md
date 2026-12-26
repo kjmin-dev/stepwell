@@ -92,6 +92,8 @@ The server uses [Tokio](https://tokio.rs) and [axum](https://github.com/tokio-rs
 
 Storage uses `rusqlite` (with bundled SQLite), `tokio-postgres` (which can send multiple statements without waiting for each response), and `mysql_async`.
 
+If a transaction fails, for example because the connection to the database is lost, the callers get an error and send their requests again. Nobody waits for timers, for the messages between graphs and pools, and for the outcomes of pushes. The server handles these again itself, after 0.25, 1, 4, and 15 seconds, which is safe because the core expects [repeated messages](core.md#internal-messages). The core would repeat them as well, but only after 10 seconds to a minute.
+
 If a bug interrupts a transaction, the callers that wait for it get the error `internal`, and the graph or pool is woken again one second later.
 
 ### With SQLite
