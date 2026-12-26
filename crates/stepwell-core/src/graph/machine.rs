@@ -95,7 +95,11 @@ impl Unit for Graph {
             Stage::Finish { reports } => self.finish_transaction(&reports, &rows),
         }
         let loads = self.follow_ups();
-        let changes = self.work.flush();
+        let mut unsettled: BTreeSet<u32> = self.resolve.iter().copied().collect();
+        if let Stage::Resolve(tasks) = &self.stage {
+            unsettled.extend(tasks);
+        }
+        let changes = self.work.flush(&unsettled);
         if loads.is_empty() {
             Step::Commit {
                 changes,

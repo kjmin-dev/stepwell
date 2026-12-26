@@ -283,7 +283,13 @@ pub enum Change {
     /// Replace the payload of a task.
     SetPayload(u32, Bytes),
     /// Update the scheduling columns of a task, from `generation` to `result_digest`.
-    UpdateTask(TaskRow),
+    UpdateTask {
+        /// The row.
+        row: TaskRow,
+        /// Whether `wake_at` has changed. If not, the statement leaves it out, because writing an
+        /// indexed column also writes the index.
+        timer: bool,
+    },
     /// Update only `deps_left`.
     UpdateDepsLeft(u32, u32),
     /// Delete the edges from a task to its dependencies.

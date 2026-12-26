@@ -185,7 +185,6 @@ impl Graph {
         let until = row.lease_until;
         let task = self.work.task_mut(no);
         task.state = TaskState::Running;
-        task.wake_at = Some(until);
         task.attempts += 1;
         let note = Note::Started {
             pool: task.pool_id.clone(),
@@ -193,6 +192,7 @@ impl Graph {
             wait_ms: now - task.ready_at.unwrap_or(now),
         };
         self.notes.push(note);
+        self.wake_by(no, until);
         self.undispatch(&pool, slot, caller.attempt);
         Ok(self.started(no, caller.attempt, rows))
     }
@@ -226,6 +226,15 @@ impl Graph {
         }
     }
 
+    /// Makes sure that the timer looks at a task at this time or earlier. If it comes too early,
+    /// [`Self::task_due`] sets it again. That is cheaper than moving it with every heartbeat.
+    fn wake_by(&mut self, no: u32, at: Millis) {
+        let task = self.work.task(no).expect("the task was loaded");
+        if task.wake_at.is_none_or(|wake_at| wake_at > at) {
+            self.work.task_mut(no).wake_at = Some(at);
+        }
+    }
+
     pub(super) fn heartbeat(&mut self, caller: &Caller) -> Result<Reply, Reject> {
         let now = self.now();
         let (no, attempt) = self.find(caller).ok_or_else(over)?;
@@ -239,7 +248,7 @@ impl Graph {
         let end = row.deadline.unwrap_or(row.lease_until);
         row.lease_until = end.min(now + lease(row.limit()));
         let until = row.lease_until;
-        self.work.task_mut(no).wake_at = Some(until);
+        self.wake_by(no, until);
         Ok(Reply::Extended(self.lease(no, caller.attempt)))
     }
 

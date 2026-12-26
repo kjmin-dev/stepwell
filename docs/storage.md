@@ -62,6 +62,8 @@ Every load includes the graph or pool row itself. For a graph, it also includes 
 
 A pool loads all of its rows because deciding who gets a slot depends on all of them. There are at most 1,000 slots and one demand row per graph and class.
 
+An update of a task leaves out `wake_at` if it has not changed, because writing an indexed column also writes the index, even with the same value. On Cloudflare, each written index entry costs as much as a row.
+
 Finishing a task with many dependents updates one row per dependent. A task may have thousands of dependents, so a host that reaches its database over a network reads and writes them in batches.
 
 ### Tests for every database

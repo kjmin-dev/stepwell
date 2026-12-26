@@ -390,13 +390,13 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
                     row.spec_hash.as_bytes().as_slice().into(),
                 ],
             )?;
-            update_task(db, row)
+            update_task(db, row, true)
         }
         Change::SetPayload(no, payload) => run(
             "UPDATE task_body SET payload = ?2 WHERE task_no = ?1",
             &[(*no).into(), (&**payload).into()],
         ),
-        Change::UpdateTask(row) => update_task(db, row),
+        Change::UpdateTask { row, timer } => update_task(db, row, *timer),
         Change::UpdateDepsLeft(no, left) => run(
             "UPDATE task SET deps_left = ?2 WHERE task_no = ?1",
             &[(*no).into(), (*left).into()],
@@ -525,35 +525,46 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
     }
 }
 
-fn update_task<C: Connection>(db: &C, row: &TaskRow) -> Result<(), Error<C::Error>> {
-    db.execute(
-        "UPDATE task SET generation = ?2, state = ?3, deps_left = ?4, tries = ?5, attempts = ?6, \
-         last_attempt = ?7, ready_at = ?8, wake_at = ?9, inputs_hash = ?10, result_hash = ?11, \
-         result_digest = ?12 WHERE task_no = ?1",
-        &[
-            row.task_no.into(),
-            row.generation.into(),
-            row.state.code().into(),
-            row.deps_left.into(),
-            row.tries.into(),
-            row.attempts.into(),
-            row.last_attempt.into(),
-            row.ready_at.into(),
-            row.wake_at.into(),
-            row.inputs_hash
-                .as_ref()
-                .map(|hash| hash.as_bytes().as_slice())
-                .into(),
-            row.result_hash
-                .as_ref()
-                .map(|hash| hash.as_bytes().as_slice())
-                .into(),
-            row.result_digest
-                .as_ref()
-                .map(|hash| hash.as_bytes().as_slice())
-                .into(),
-        ],
-    )?;
+fn update_task<C: Connection>(db: &C, row: &TaskRow, timer: bool) -> Result<(), Error<C::Error>> {
+    let params = [
+        row.task_no.into(),
+        row.generation.into(),
+        row.state.code().into(),
+        row.deps_left.into(),
+        row.tries.into(),
+        row.attempts.into(),
+        row.last_attempt.into(),
+        row.ready_at.into(),
+        row.inputs_hash
+            .as_ref()
+            .map(|hash| hash.as_bytes().as_slice())
+            .into(),
+        row.result_hash
+            .as_ref()
+            .map(|hash| hash.as_bytes().as_slice())
+            .into(),
+        row.result_digest
+            .as_ref()
+            .map(|hash| hash.as_bytes().as_slice())
+            .into(),
+        row.wake_at.into(),
+    ];
+    // An index is also written if the new value of its column is the old one.
+    if timer {
+        db.execute(
+            "UPDATE task SET generation = ?2, state = ?3, deps_left = ?4, tries = ?5, \
+             attempts = ?6, last_attempt = ?7, ready_at = ?8, inputs_hash = ?9, \
+             result_hash = ?10, result_digest = ?11, wake_at = ?12 WHERE task_no = ?1",
+            &params,
+        )?;
+    } else {
+        db.execute(
+            "UPDATE task SET generation = ?2, state = ?3, deps_left = ?4, tries = ?5, \
+             attempts = ?6, last_attempt = ?7, ready_at = ?8, inputs_hash = ?9, \
+             result_hash = ?10, result_digest = ?11 WHERE task_no = ?1",
+            &params[..11],
+        )?;
+    }
     Ok(())
 }
 

@@ -265,6 +265,7 @@ fn hash_value(hash: Option<&stepwell_core::hash::Hash>) -> Value<'_> {
     hash.map(|hash| hash.as_bytes().as_slice()).into()
 }
 
+/// The timer comes last, because it is left out if it has not changed.
 const TASK_STATE: &[&str] = &[
     "task_no",
     "generation",
@@ -274,31 +275,30 @@ const TASK_STATE: &[&str] = &[
     "attempts",
     "last_attempt",
     "ready_at",
-    "wake_at",
     "inputs_hash",
     "result_hash",
     "result_digest",
+    "wake_at",
 ];
 
-fn update_task<'a>(row: &'a TaskRow, writes: &mut Writes<'a>) {
-    writes.update(
-        &TASKS,
-        TASK_STATE,
-        vec![
-            row.task_no.into(),
-            row.generation.into(),
-            row.state.code().into(),
-            row.deps_left.into(),
-            row.tries.into(),
-            row.attempts.into(),
-            row.last_attempt.into(),
-            row.ready_at.into(),
-            row.wake_at.into(),
-            hash_value(row.inputs_hash.as_ref()),
-            hash_value(row.result_hash.as_ref()),
-            hash_value(row.result_digest.as_ref()),
-        ],
-    );
+fn update_task<'a>(row: &'a TaskRow, timer: bool, writes: &mut Writes<'a>) {
+    let mut values = vec![
+        row.task_no.into(),
+        row.generation.into(),
+        row.state.code().into(),
+        row.deps_left.into(),
+        row.tries.into(),
+        row.attempts.into(),
+        row.last_attempt.into(),
+        row.ready_at.into(),
+        hash_value(row.inputs_hash.as_ref()),
+        hash_value(row.result_hash.as_ref()),
+        hash_value(row.result_digest.as_ref()),
+    ];
+    if timer {
+        values.push(row.wake_at.into());
+    }
+    writes.update(&TASKS, &TASK_STATE[..values.len()], values);
 }
 
 impl Machine for Graph {
@@ -597,13 +597,13 @@ impl Machine for Graph {
                         row.spec_hash.as_bytes().as_slice().into(),
                     ],
                 );
-                update_task(row, writes);
+                update_task(row, true, writes);
             }
             Change::SetPayload(no, payload) => {
                 let row = vec![(*no).into(), (&**payload).into()];
                 writes.update(&BODIES, &["task_no", "payload"], row);
             }
-            Change::UpdateTask(row) => update_task(row, writes),
+            Change::UpdateTask { row, timer } => update_task(row, *timer, writes),
             Change::UpdateDepsLeft(no, left) => {
                 writes.update(
                     &TASKS,

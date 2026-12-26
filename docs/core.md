@@ -50,7 +50,7 @@ Events that arrive while a transaction of the same graph or pool is running can 
 An event often affects rows that were not loaded, such as the dependents of a finished task. The core then continues in the same transaction:
 
 1. **Resolve** runs for each task whose last dependency has finished.
-2. Once the transaction has changed 1,000 rows, the remaining tasks are resolved in the next transaction. Nothing is lost, because every task that waits for this step is stored with `wake_at = now`.
+2. Once the transaction has changed 1,000 rows, the remaining tasks are resolved in the next transaction. Nothing is lost, because every task that waits for this step is then stored with `wake_at = now`. A task that is resolved in the same transaction is stored only once, in its new state.
 3. **Settle** runs once.
 4. **Report** runs once for each pool that needs a report now, so the report matches the rows that are about to be committed.
 5. **Push** adds the next events for the sink if the feed is due.
@@ -122,6 +122,8 @@ The transitions below refer to these steps by name.
 **touch(pool, now or later).** Records a change for the pool and increases `pool_link.seq` by one. *Now* adds a report to this transaction. *Later* sets `pool_link.wake_at` to `now + REPORT_DELAY` unless it is already set. Two changes can wait: accepting a slot, because the pool already counts it as used, and a `ready` task that finishes without needing one.
 
 **release(slot, outcome).** Does nothing if the slot is already released. Otherwise runs touch(pool, now), stores `released_seq = pool_link.seq` and the outcome in the slot, and clears its `wake_at`. The row stays until the pool confirms that sequence number.
+
+**wake by(task, time).** Sets the task's `wake_at` to this time if it is later or null. An earlier `wake_at` stays, because the timer then finds a valid lease and sets `wake_at` to its end. This happens about once in each lease, which costs less than moving `wake_at` with every heartbeat.
 
 **supersede(task).** Ends the current attempt, if there is one, because its result is no longer wanted:
 
@@ -200,12 +202,12 @@ The host verifies the [run token](#run-tokens) before creating any of these even
 
 | Attempt | Result |
 |---|---|
-| `granted`, before `lease_until` | The attempt and the task become `running`. Store `executor` and `started_at`, set `deadline = now + max_attempt_ms` and `lease_until = min(now + lease, deadline)`, set the task's `wake_at` to `lease_until`, increase `attempts`, and return `Undispatch` |
+| `granted`, before `lease_until` | The attempt and the task become `running`. Store `executor` and `started_at`, set `deadline = now + max_attempt_ms` and `lease_until = min(now + lease, deadline)`, run wake by(task, `lease_until`), increase `attempts`, and return `Undispatch` |
 | `running` with the same executor, before `lease_until` | Nothing changes. The reply is the same, with the remaining times |
 | `running` with another executor | `already_started` |
 | Anything else | `attempt_over` |
 
-**Heartbeat:** if the attempt is `running`, belongs to this executor, and has not reached `lease_until`, set `lease_until = min(now + lease, deadline)` and the task's `wake_at` to the same time. Otherwise, reply `attempt_over`. A superseded attempt gets this reply, which is how executors learn to stop.
+**Heartbeat:** if the attempt is `running`, belongs to this executor, and has not reached `lease_until`, set `lease_until = min(now + lease, deadline)` and run wake by(task, `lease_until`), which usually changes nothing. Otherwise, reply `attempt_over`. A superseded attempt gets this reply, which is how executors learn to stop.
 
 **Reading inputs** changes nothing, so it is a query and not an event. It needs the same token and the same `executor` as `Complete`. If the attempt is `running`, return one page of the task's dependencies in key order, with their states, results, and errors. Otherwise, reply `attempt_over`. Dependencies cannot change while the attempt is running, because any amendment that affects them also supersedes the attempt.
 
@@ -233,6 +235,7 @@ The timer handles all rows whose `wake_at` has passed, at most 1,000 per transac
 | Task `blocked` | [Resolve](#resolve) |
 | Task `granted`, before `lease_until` | `Dispatch` again and set `wake_at` to the next time in `DISPATCH_REPEATS`, or to `lease_until` after the last one |
 | Task `granted`, `lease_until` reached | The attempt becomes `lost`, the slot is released as `unused`, `Undispatch` is returned, and the task becomes ready. No try is counted |
+| Task `running`, before `lease_until` | Set `wake_at` to `lease_until` |
 | Task `running`, `lease_until` reached | The attempt becomes `lost`, the slot is released as `lost`, and retry or fail runs with `lost` |
 | Task `retry_wait` | The task becomes ready |
 | Slot of a superseded attempt | Release it as `lost` |
