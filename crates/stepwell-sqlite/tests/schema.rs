@@ -4,8 +4,10 @@
 use std::cell::RefCell;
 
 use rusqlite::Connection;
-use stepwell_core::graph::{Graph, Load};
+use stepwell_core::graph::{Caller, Graph, Load};
+use stepwell_core::model::TaskState;
 use stepwell_core::pool::{self, Pool};
+use stepwell_core::view::Query;
 use stepwell_core::{Name, UnitId, UnitKind};
 use stepwell_sqlite::schema::{self, Kind, SCHEMA};
 use stepwell_sqlite::{Error, Row, Stored, Value, catalog};
@@ -109,7 +111,8 @@ fn frequent_queries_search_an_index() {
         .execute_batch(&format!(
             "INSERT INTO graph VALUES (1, 'n', 'g', 1, 'o', NULL, 0, 1, 1, 2, 2, 1, 0, 0, NULL, 1, NULL, 1);
              INSERT INTO task VALUES (1, 'a', 'k', 'p', 0, 5, x'01{zeros}', 1, 3, 0, 0, 1, 1, 1, 5, NULL, NULL, NULL);
-             INSERT INTO task_body VALUES (1, x'31', NULL, NULL);",
+             INSERT INTO task_body VALUES (1, x'31', NULL, NULL);
+             INSERT INTO attempt VALUES (1, 1, 1, 1, 1, 'p', 1, 'e', 1, 1, 9, 9, NULL, NULL);",
             zeros = "00".repeat(32)
         ))
         .unwrap();
@@ -140,6 +143,32 @@ fn frequent_queries_search_an_index() {
     ];
     Graph::load(&db, &loads).unwrap();
     Graph::wake_at(&db).unwrap();
+    let queries = [
+        Query::Tasks {
+            state: Some(TaskState::Running),
+            after: 0,
+            limit: 10,
+        },
+        Query::Task(name("a")),
+        Query::Events {
+            after: 0,
+            limit: 10,
+        },
+        Query::Inputs {
+            caller: Caller {
+                incarnation: 1,
+                task: name("a"),
+                attempt: 1,
+                executor: name("e"),
+            },
+            after: None,
+            limit: 10,
+            now: 1,
+        },
+    ];
+    for query in queries {
+        stepwell_sqlite::view(&db, &query).unwrap();
+    }
     // These tables have at most one row for each pool, slot or graph.
     let small = [
         "SCAN graph",
@@ -147,6 +176,9 @@ fn frequent_queries_search_an_index() {
         "SCAN graph_slot",
         "SCAN s",
         "SCAN json_each",
+        // The rows of one page.
+        "SCAN c <-",
+        "SCAN k <-",
     ];
     for plan in db
         .plans

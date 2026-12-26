@@ -10,11 +10,13 @@ mod app;
 mod check;
 mod config;
 mod executor;
+mod pages;
 mod rng;
 mod store;
 mod world;
 
 pub use config::{Config, Faults};
+pub use pages::compare_pages;
 pub use store::{Database, Shadow, Store};
 pub use world::{Failure, Stats, run, run_on};
 

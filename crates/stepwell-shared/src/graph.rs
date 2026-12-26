@@ -2,13 +2,13 @@
 
 use stepwell_core::Name;
 use stepwell_core::columns::{
-    ATTEMPT, DEP, EVENT, GRAPH, LINK, Read, Row as _, SLOT, TASK, Value, attempt, bytes, dep, edge,
-    event, graph, hash, int, link, name, number, slot, task,
+    ATTEMPT, DEP, GRAPH, LINK, Read, Row as _, SLOT, TASK, Value, attempt, bytes, dep, edge, event,
+    graph, hash, int, link, name, number, slot, task,
 };
 use stepwell_core::graph::{Change, Command, Graph, Load, Rows};
 use stepwell_core::model::{Outcome, TaskRow, TaskState};
 
-use crate::batch::{Param, Query, Writes};
+use crate::batch::{Param, Query, Writes, events_until};
 use crate::database::Machine;
 use crate::driver::Row;
 use crate::tables::{
@@ -458,7 +458,10 @@ impl Machine for Graph {
                     },
                 )),
                 Load::Events { limit } => queries.push(Query::new(
-                    format!("SELECT {EVENT} FROM event WHERE graph_no = $1 ORDER BY seq LIMIT $2"),
+                    events_until(
+                        "SELECT seq AS no, seq AS place FROM event WHERE graph_no = $1 \
+                         ORDER BY seq LIMIT $2",
+                    ),
                     vec![no.into(), (*limit).into()],
                     |row, rows| {
                         rows.events.push(event(row)?);

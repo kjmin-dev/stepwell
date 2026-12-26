@@ -1,16 +1,18 @@
 //! Tests on real databases. `STEPWELL_TEST_DATABASES` contains their addresses, separated by
 //! commas and without the name of a database. `scripts/databases.yaml` starts them in containers.
 
+use stepwell_core::constants::{MAX_PAYLOAD, PAGE_BYTES};
 use stepwell_core::graph::{self, Graph, TaskSpec};
 use stepwell_core::memory::{Committed, GraphData, PoolData};
 use stepwell_core::pool::{self, Pool, Settings};
+use stepwell_core::view::{Input, Query, TaskItem, View};
 use stepwell_core::{Context, Name, UnitId, UnitKind};
 use stepwell_shared::{Error, Options, Shared, migrate};
-use stepwell_sim::{Config, Database, Shadow, run_on};
+use stepwell_sim::{Config, Database, Shadow, compare_pages, run_on};
 use tokio::runtime::Runtime;
 
 mod common;
-use common::{create, drop_database, servers};
+use common::{Proxy, create, create_behind_proxy, drop_database, servers};
 
 /// Seeds for each database.
 const SEEDS: u64 = 40;
@@ -18,6 +20,29 @@ const SEEDS: u64 = 40;
 struct Tested<'a> {
     shared: &'a Shared,
     runtime: &'a Runtime,
+    /// Checks how much each query reads.
+    proxy: Option<Proxy>,
+}
+
+/// Bytes of the results, errors, and events in an answer, and what they need at most in addition.
+fn size(view: &View) -> (usize, usize) {
+    match view {
+        View::Inputs(page) => {
+            let items = page.items.iter();
+            (items.map(Input::size).sum(), page.items.len() * 500)
+        }
+        View::Tasks(page) => {
+            let items = page.items.iter();
+            (items.map(TaskItem::size).sum(), page.items.len() * 500)
+        }
+        View::Events(_, events) => {
+            let bytes = events.iter().map(|event| event.body.len()).sum();
+            (bytes, events.len() * 500)
+        }
+        // The page is read together with the attempt, and dropped if the attempt has ended.
+        View::Refused(_) => (PAGE_BYTES, 0),
+        _ => (0, 0),
+    }
 }
 
 impl Database for Tested<'_> {
@@ -67,6 +92,21 @@ impl Database for Tested<'_> {
         self.runtime.block_on(self.shared.dump_graph(id)).unwrap()
     }
 
+    fn view(&mut self, id: &UnitId, query: &Query) -> View {
+        if let Some(proxy) = &self.proxy {
+            proxy.take();
+        }
+        let view = self.runtime.block_on(self.shared.view(id, query)).unwrap();
+        if let Some(proxy) = &self.proxy {
+            let received = usize::try_from(proxy.take().received).unwrap();
+            let (bytes, rest) = size(&view);
+            // One item more than the page has, and the messages around the rows.
+            let limit = bytes + rest + MAX_PAYLOAD + 10_000;
+            assert!(received <= limit, "{received} bytes for {bytes}: {query:?}");
+        }
+        view
+    }
+
     fn pool_data(&mut self, id: &UnitId) -> PoolData {
         self.runtime.block_on(self.shared.dump_pool(id)).unwrap()
     }
@@ -89,6 +129,7 @@ fn shared_databases_behave_like_the_storage_in_memory() {
                         let tested = Tested {
                             shared: &shared,
                             runtime: &runtime,
+                            proxy: None,
                         };
                         if let Err(failure) = run_on(&config, &mut Shadow::new(tested)) {
                             panic!("{server}: {failure}");
@@ -99,6 +140,21 @@ fn shared_databases_behave_like_the_storage_in_memory() {
             }
         }
     });
+}
+
+#[test]
+fn pages_of_large_results_are_the_same_as_in_memory_and_read_no_more() {
+    for server in servers() {
+        let runtime = Runtime::new().unwrap();
+        let (options, proxy) = runtime.block_on(create_behind_proxy(&server));
+        let shared = Shared::new(&options).unwrap();
+        compare_pages(Tested {
+            shared: &shared,
+            runtime: &runtime,
+            proxy: Some(proxy),
+        });
+        runtime.block_on(drop_database(&options));
+    }
 }
 
 fn name(text: &str) -> Name {

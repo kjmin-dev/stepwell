@@ -200,7 +200,7 @@ pub enum Load {
     Counts,
     /// The number of slots in use.
     LiveSlots,
-    /// The first unacknowledged events.
+    /// The first unacknowledged events, up to the first one that exceeds 1 MiB.
     Events {
         /// Highest number of events.
         limit: u32,

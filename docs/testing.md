@@ -85,7 +85,8 @@ Before the transitions in core.md were written down, they were tested with a sma
 
 `stepwell-sim` accepts any implementation of its trait `Database`, which runs the events of one transaction and returns all rows of a graph or pool.
 
-- The same seeds run in memory and against every database at the same time. Every transaction must have the same outcome, and all rows are compared for every tenth transaction and at the end of a run. Some transactions are rolled back first and then repeated.
+- The same seeds run in memory and against every database at the same time. Every transaction must have the same outcome, and all rows are compared for every tenth transaction and at the end of a run. Some transactions are rolled back first and then repeated. A page of every list is compared as well.
+- A graph with several megabytes of results is read page by page. Every page must be the same as in memory, and the tests count the bytes that the database returns for it.
 - On the shared databases, two instances change the same pool at the same time, and a migration is interrupted at different moments and started twice at once.
 - On SQLite, the plan of every query is checked for the expected indexes. PostgreSQL may not use sequential scans in the server's connections, so a query without a fitting index would show up in the performance test.
 - Every released schema is migrated and tested, as described in [storage.md](storage.md#tests-that-enforce-this).

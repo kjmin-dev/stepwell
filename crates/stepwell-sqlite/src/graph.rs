@@ -6,8 +6,8 @@ use stepwell_core::model::{GraphSlotRow, Outcome, TaskRow, TaskState};
 use stepwell_core::{Millis, Name};
 
 use crate::rows::{
-    ATTEMPT, DEP, EVENT, GRAPH, LINK, SLOT, TASK, attempt, bytes, class, dep, edge, event, graph,
-    hash, int, link, name, number, read, read_int, slot, task,
+    ATTEMPT, DEP, GRAPH, LINK, SLOT, TASK, attempt, bytes, class, dep, edge, event, events_until,
+    graph, hash, int, link, name, number, read, read_int, slot, task,
 };
 use crate::{Connection, Error, Value};
 
@@ -240,7 +240,8 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
                 .unwrap_or(0);
         }
         Load::Events { limit } => {
-            let sql = format!("SELECT {EVENT} FROM event ORDER BY seq LIMIT ?1");
+            let sql =
+                events_until("SELECT seq AS no, seq AS place FROM event ORDER BY seq LIMIT ?1");
             rows.events
                 .extend(read(db, &sql, &[(*limit).into()], event)?);
         }

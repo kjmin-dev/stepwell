@@ -62,6 +62,8 @@ Every load includes the graph or pool row itself. For a graph, it also includes 
 
 A pool loads all of its rows because deciding who gets a slot depends on all of them. There are at most 1,000 slots and one demand row per graph and class.
 
+A list of results, errors, or events ends at a number of bytes, for example 1 MiB for a page or a batch. The storage reads no more than one large value beyond that limit, because 500 results can have 32 MiB. It finds the length of each value first and then reads the values that fit, with one statement, so that both see the same state. The core decides where the list ends, so pages are the same on every database.
+
 Finishing a task with many dependents updates one row per dependent. A task may have thousands of dependents, so a host that reaches its database over a network reads and writes them in batches.
 
 ### Tests for every database
