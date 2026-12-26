@@ -50,8 +50,7 @@ Two hosts are planned for the engine:
 | [`stepwell-core`](crates/stepwell-core) | Pure state machines for graphs and pools |
 | [`stepwell-protocol`](crates/stepwell-protocol) | Public protocol message types |
 | [`stepwell-sqlite`](crates/stepwell-sqlite) | SQLite schema, queries, and migrations |
-| [`stepwell-postgres`](crates/stepwell-postgres) | PostgreSQL schema, queries, and migrations |
-| [`stepwell-mysql`](crates/stepwell-mysql) | MySQL schema, queries, and migrations |
+| [`stepwell-shared`](crates/stepwell-shared) | PostgreSQL and MySQL schemas, queries, and migrations |
 | [`stepwell-cloudflare`](crates/stepwell-cloudflare) | Cloudflare Worker host |
 | [`stepwell-server`](crates/stepwell-server) | Standalone server host |
 | [`stepwell-sim`](crates/stepwell-sim) | Fault-injecting simulator |

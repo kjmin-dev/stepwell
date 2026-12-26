@@ -27,6 +27,10 @@ run = [
   "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked",
 ]
 
+[tasks."check:databases"]
+description = "Test the storage and the server on the databases in STEPWELL_TEST_DATABASES"
+run = "node scripts/databases.mjs"
+
 
 [tasks.simulate]
 description = "Simulate 100,000 runs with faults"

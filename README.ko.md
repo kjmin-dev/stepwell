@@ -52,8 +52,7 @@ stepwell은 범용 워크플로 플랫폼이 아닙니다. 임의의 코드를 �
 | [`stepwell-core`](crates/stepwell-core) | 그래프와 풀의 순수 상태 기계 |
 | [`stepwell-protocol`](crates/stepwell-protocol) | 공개 통신 규격 메시지 타입 |
 | [`stepwell-sqlite`](crates/stepwell-sqlite) | SQLite 스키마, 쿼리, 마이그레이션 |
-| [`stepwell-postgres`](crates/stepwell-postgres) | PostgreSQL 스키마, 쿼리, 마이그레이션 |
-| [`stepwell-mysql`](crates/stepwell-mysql) | MySQL 스키마, 쿼리, 마이그레이션 |
+| [`stepwell-shared`](crates/stepwell-shared) | PostgreSQL과 MySQL 스키마, 쿼리, 마이그레이션 |
 | [`stepwell-cloudflare`](crates/stepwell-cloudflare) | Cloudflare Worker 호스트 |
 | [`stepwell-server`](crates/stepwell-server) | 단독 서버 호스트 |
 | [`stepwell-sim`](crates/stepwell-sim) | 장애 주입 시뮬레이터 |

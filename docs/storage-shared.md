@@ -10,10 +10,10 @@ In this mode, server instances keep no state on local disk and coordinate solely
 |---|---|---|
 | Versions | 18, 19 | 9.7 LTS, 26.10 |
 | Isolation level | `READ COMMITTED` | `READ COMMITTED`, set by the server on every connection |
-| Durability | `synchronous_commit = on` | `innodb_flush_log_at_trx_commit = 1`, `sync_binlog = 1` |
+| Durability | `fsync = on`, `full_page_writes = on`; the server sets `synchronous_commit = on` on every connection | `innodb_flush_log_at_trx_commit = 1`, `sync_binlog = 1` |
 | Endpoint | The primary | The primary; Group Replication only in single-primary mode |
 
-On startup, the server verifies these settings and refuses to run if isolation or durability is weaker than required.
+On startup, the server verifies the version, the durability settings, and that the endpoint is a primary, and refuses to run otherwise.
 
 **Failover:** the guarantees in [design.md](design.md#what-is-and-is-not-guaranteed) hold only for commits that survive. Failing over to an asynchronous replica can drop recent commits along with accepted results and emitted events, so deployments that cannot tolerate losing committed transitions need a synchronous replica.
 
@@ -27,9 +27,27 @@ SELECT … FROM pool  WHERE pool_no  = ? FOR UPDATE
 ```
 
 1. **One parent row lock per transaction.** Graphs and pools communicate asynchronously across separate transactions and never share one, which prevents lock cycles between instances.
-2. **Separate statements for locking and loading.** Under `READ COMMITTED`, each statement takes its snapshot when it starts executing. A single query that waits on the row lock while joining child tables can pair the newly committed parent row with child rows from before the wait, a behavior reproduced on PostgreSQL 18 and 19 during testing. Issuing the lock statement on its own ensures subsequent load queries read a post-lock snapshot. On PostgreSQL, the server sends the lock statement and the initial loads in one protocol pipeline, saving a round trip while keeping them separate statements. Pipelining needs `graph_no` up front, so each instance caches the number for each graph ID and looks it up again if the lock query finds no row.
-3. **Database clock.** The lock query returns the database's current timestamp, which the host passes to the core as `now`. Clock skew across server instances never affects leases or timers.
-4. **Transaction retries on deadlocks.** Index-level locks can still produce deadlocks or serialization errors. Because outbound messages and timer updates run only after commit, the server safely rolls back and retries the transaction.
+2. **Separate statements for locking and loading.** Under `READ COMMITTED`, each statement takes its snapshot when it starts executing. A single query that waits on the row lock while joining child tables can pair the newly committed parent row with child rows from before the wait, a behavior reproduced on PostgreSQL 18 and 19 during testing. Issuing the lock statement on its own ensures subsequent load queries read a post-lock snapshot.
+3. **Database clock.** A statement after the lock reads the clock of the database, and the host passes it to the core as `now`. Clock skew across server instances never affects leases or timers.
+4. **Transaction retries on deadlocks.** Index-level locks can still produce deadlocks, and two instances can insert a graph with the same ID at the same time. Because messages are sent only after the commit, the server safely rolls back and runs the transaction again, up to eight times.
+
+## Round trips
+
+A transaction over a network is slow if every statement waits for the answer to the previous one, so the server sends statements together:
+
+| Round trip | Contents |
+|---|---|
+| 1 | `BEGIN`, the lock, the clock, and the queries of the first load |
+| One for each further load | The changes so far and the queries |
+| Second to last | The last changes, rows of `dispatch`, and the new `wake_at` |
+| Last | `COMMIT` |
+
+The lock needs `graph_no` or `pool_no`, so each instance remembers the numbers of the graphs and pools that it has used. A number is never used again. If the lock finds no row, the instance looks the number up by name.
+
+- **PostgreSQL** receives prepared statements in a pipeline. Rows are written with one statement for each table and kind of change, whose parameters are arrays with one entry for each row (`unnest`). Every query has an index that fits, but the planner does not know that while the statistics of a table are old, for example right after a large graph was submitted. The server therefore turns off sequential scans, hash joins, and merge joins on its connections, lets PostgreSQL plan each statement once, and writes statements so that the planner cannot start with all rows of a graph.
+- **MySQL** runs prepared statements only one at a time, so the server sends several statements in one text. Values in the text are integers, hexadecimal literals, or names that consist of letters, digits, and `-_.:/~@+`. Nothing from a request can end a literal. Names are compared in the character set of their columns, where upper and lower case are different.
+
+Events that arrive during a transaction of the same graph or pool share the next one, as described in [core.md](core.md#several-events-in-one-transaction).
 
 ## Timers
 
@@ -56,7 +74,7 @@ An executor may wait on one server instance while a different instance grants an
 3. The transaction that admits an executor, ends an unstarted attempt, or supersedes it also deletes the `dispatch` row.
 4. If no executor starts the attempt before `available_at` arrives, the row can be claimed again.
 
-While executors are waiting, an instance polls for claimable rows every 200 milliseconds, slowing to once per second after ten consecutive seconds with no work. PostgreSQL could wake waiting instances via `NOTIFY`, whereas MySQL has no equivalent; polling keeps behavior identical across both databases, and `NOTIFY` can be added later without a schema change.
+While executors are waiting, an instance polls for claimable rows every 200 milliseconds, slowing to once per second after ten consecutive seconds with no work. An attempt that this instance grants itself wakes a waiting executor at once. PostgreSQL could wake waiting instances via `NOTIFY`, whereas MySQL has no equivalent; polling keeps behavior identical across both databases, and `NOTIFY` can be added later without a schema change.
 
 ## Migrations
 
@@ -92,7 +110,7 @@ Once the [core](core.md#settle) decides that a deleted graph is no longer needed
 | Index for ready tasks | Partial index covering only ready tasks | Composite index placing `state` ahead of scheduling columns, since MySQL lacks partial indexes |
 | Insert or update | `ON CONFLICT … DO UPDATE` | `ON DUPLICATE KEY UPDATE` |
 | Returning changed rows | Omits `RETURNING` so both backends follow the same query flow | Clause not supported |
-| Large inserts | Bulk arrays with `unnest` | Multi-row batches sized within `max_allowed_packet` |
+| Writing many rows | Arrays with `unnest` | Lists of rows in statements of about 1 MiB; `max_allowed_packet` has to be at least 16 MiB |
 | Free space for updates | `fillfactor = 80` on frequently updated tables | Not needed |
 
 Neither schema uses foreign keys: each graph or pool has a single writer that maintains references in its own transactions, and foreign-key checks would add extra lock overhead on every insert.
@@ -566,7 +584,7 @@ CREATE TABLE dispatch (
 
 ## Measurements
 
-On 2026-12-26, the schemas were tested on PostgreSQL 18.7 and 19.0 and on MySQL 9.7.4 and 26.10.0. All four databases ran on an Apple M1 that was busy with other work. The engine does not exist yet, so a script executed the transition SQL.
+On 2026-12-26, the schemas were tested on PostgreSQL 18.7 and 19.0 and on MySQL 9.7.4 and 26.10.0. All four databases ran on an Apple M1 that was busy with other work. This was before the engine existed, so a script executed the transition SQL. [testing.md](testing.md#performance) has the results of the engine itself.
 
 On all four versions:
 
