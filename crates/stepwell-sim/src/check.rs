@@ -320,6 +320,9 @@ pub(crate) struct Grants {
     times: Vec<i64>,
     /// Number of the first grant that the current rate has counted.
     since: usize,
+    /// How much later than granted the pool may count a slot, because it was granted under earlier
+    /// rates with longer parts.
+    unknown: i64,
 }
 
 impl Grants {
@@ -342,7 +345,13 @@ impl Grants {
         granted: usize,
         now: i64,
     ) -> Result<bool, String> {
+        let part = |rate: Option<pool::Rate>| rate.map_or(0, |rate| rate.per_ms / 20 + 1);
         if before.rate() != pool.rate() {
+            self.unknown += part(before.rate());
+        }
+        let period = |row: &PoolRow| row.rate().map_or(0, |rate| rate.per_ms);
+        if period(before) < period(pool) {
+            // The pool has already forgotten a part of this period.
             self.forget();
         }
         self.add(granted, now);
@@ -352,11 +361,12 @@ impl Grants {
         let slots = rate.slots as usize;
         let within = |times: &[i64], period| times.iter().filter(|at| now - **at < period).count();
         let recent = within(&self.times[self.since..], rate.per_ms);
-        if recent > slots {
+        if granted > 0 && recent > slots {
             return Err(format!("{recent} slots within {} ms", rate.per_ms));
         }
         // The pool counts slots together that it grants shortly after each other.
-        Ok(within(&self.times, rate.per_ms + rate.per_ms / 20 + 1) >= slots)
+        let longest = rate.per_ms + part(pool.rate()) + self.unknown;
+        Ok(within(&self.times, longest) >= slots)
     }
 }
 

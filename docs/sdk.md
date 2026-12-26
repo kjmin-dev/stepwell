@@ -53,7 +53,7 @@ let amended = client
 - A payload is serialized once when the task is created. Retries send the same bytes because the engine compares bytes.
 - `Graph::retain_until_deleted` keeps a graph for later amendments. After it was deleted, `Task::known` starts a new graph with the [results of the old one](protocol.md#results-from-before). `KnownResult::of(&event)` takes them from an event, and they can be stored as JSON.
 - `Task::delay` lets a task start some time after its dependencies have finished.
-- `Pool` holds the settings of a pool: `max_attempt`, `reserve`, `max_per_owner`, which keeps long tasks of one owner from occupying the whole pool, and `rate`, which limits how many attempts start in a period.
+- `Pool` holds the settings of a pool: `max_attempt`, `reserve`, `max_per_owner`, which keeps long tasks of one owner from occupying the whole pool, and `rate`, which limits how many attempts are granted in a period.
 
 ### Events
 

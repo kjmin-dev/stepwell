@@ -87,6 +87,7 @@ In half of the runs, executors compute their results from the payload and inputs
 | Serve the newest graph of an owner first | Simulation |
 | Grant more slots than the rate | Simulation |
 | Forget the slots of a rate too early | Simulation |
+| Forget the slots of a rate when its period gets shorter | Simulation |
 | Hold tasks back without a timer | Simulation |
 | Add trials before the wait is over | Simulation |
 | Accept a grant of any age | Simulation |

@@ -359,6 +359,37 @@ fn a_rate_can_be_changed_and_removed() {
 }
 
 #[test]
+fn a_shorter_period_counts_the_slots_of_the_longer_one() {
+    let mut bench = Bench::new(100, &[]);
+    bench.rate = Some(Rate {
+        slots: 1_000,
+        per_ms: 3_600_000,
+    });
+    bench.configure(100, &[]);
+    bench.now += 100_000;
+    bench.wait("a", 0, 20);
+    assert_eq!(bench.slots("a").len(), 20);
+    bench.now += 1_000;
+    bench.wait("b", 0, 20);
+    // The slots of an hour are counted together for three minutes.
+    bench.rate = Some(Rate {
+        slots: 50,
+        per_ms: 60_000,
+    });
+    bench.configure(100, &[]);
+    bench.wait("c", 0, 20);
+    assert_eq!(bench.slots("c").len(), 10);
+    let used = bench.rows.status().unwrap().rate(bench.now).unwrap().1;
+    assert_eq!(used, 50);
+    bench.now += 59_000;
+    bench.wait("d", 0, 5);
+    assert_eq!(bench.slots("d"), []);
+    bench.now += 4_000;
+    bench.run(Event::Timer);
+    assert_eq!(bench.slots("d").len(), 5);
+}
+
+#[test]
 fn urgent_classes_get_the_slots_of_a_rate_first() {
     let mut bench = slow(2);
     bench.wait("a", 5, 9);
