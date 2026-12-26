@@ -65,6 +65,7 @@ impl<U: Handled> Drop for Handling<U> {
         if std::thread::panicking() {
             tracing::error!(unit = %self.id, "a bug has interrupted a transaction; trying again");
         }
+        self.engine.announce(&self.id);
         self.engine.set_timer(&self.id, Some(now() + RETRY));
     }
 }
@@ -332,7 +333,8 @@ impl Engine {
         })
     }
 
-    /// Announces events that are appended to a graph.
+    /// Announces events that are appended to a graph, and its deletion. The announcement follows
+    /// the commit, so a watcher that reads the graph after this call misses nothing.
     pub fn watch(self: &Arc<Self>, id: &UnitId) -> Watcher {
         let notify = lock(&self.watchers).entry(id.clone()).or_default().clone();
         Watcher {
@@ -574,6 +576,8 @@ async fn run_unit<U: Handled>(engine: Arc<Engine>, id: UnitId, _working: Working
                 }
             }
             Err(error) => {
+                // It may have been stored nevertheless.
+                engine.announce(&id);
                 let error = ApiError::from(error);
                 for answer in handling.answers.drain(..).flatten() {
                     let _ = answer.send(Err(error.clone()));
@@ -760,6 +764,7 @@ impl Handled for Graph {
                 graph::Note::Settled { .. }
                     | graph::Note::Canceled
                     | graph::Note::Finished { .. }
+                    | graph::Note::Deleting
                     | graph::Note::Deleted { .. }
             );
             if let graph::Note::Deleted { incarnation } = note {

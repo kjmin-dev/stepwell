@@ -547,6 +547,7 @@ impl Graph {
         let row = self.work.graph_mut();
         row.state = GraphState::Deleting;
         row.feed_wake_at = None;
+        self.notes.push(Note::Deleting);
         let pools: Vec<Name> = self.work.links().map(|link| link.pool_id.clone()).collect();
         for pool in pools {
             self.touch_now(&pool);

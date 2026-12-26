@@ -384,6 +384,8 @@ pub enum Note {
     },
     /// The graph was canceled.
     Canceled,
+    /// The graph has become invisible. Its rows are deleted when no slot is in use any more.
+    Deleting,
     /// The rows of the graph were deleted.
     Deleted {
         /// Its incarnation.
