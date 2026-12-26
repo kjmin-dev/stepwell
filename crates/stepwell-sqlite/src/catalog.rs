@@ -53,13 +53,13 @@ statements! { ALL;
         "UPDATE graph_entry SET check_at = min(check_at, ?3) \
          WHERE namespace = ?1 AND graph_id = ?2";
     DUE_GRAPHS: (Time, Computed<u32>) => GraphCheck =
-        "SELECT {columns} FROM graph_entry WHERE check_at <= ?1 ORDER BY check_at LIMIT ?2";
+        "SELECT {columns} FROM graph_entry WHERE check_at <= ?1 ORDER BY check_at LIMIT +?2";
     GRAPHS: () => GraphCheck = "SELECT {columns} FROM graph_entry";
     GRAPHS_BY_AGE: () => GraphCheck =
         "SELECT {columns} FROM graph_entry ORDER BY incarnation, namespace, graph_id";
     LIST_GRAPHS: (Text, Text, Computed<u32>) => Listed =
         "SELECT {columns} FROM graph_entry \
-         WHERE namespace = ?1 AND graph_id > ?2 AND incarnation > 0 ORDER BY graph_id LIMIT ?3";
+         WHERE namespace = ?1 AND graph_id > ?2 AND incarnation > 0 ORDER BY graph_id LIMIT +?3";
 
     PUT_POOL: (Text, Text, Time) => () =
         "INSERT INTO pool_entry (namespace, pool_id, check_at) VALUES (?1, ?2, ?3) \
@@ -70,11 +70,11 @@ statements! { ALL;
         "UPDATE pool_entry SET check_at = min(check_at, ?3) \
          WHERE namespace = ?1 AND pool_id = ?2";
     DUE_POOLS: (Time, Computed<u32>) => PoolCheck =
-        "SELECT {columns} FROM pool_entry WHERE check_at <= ?1 ORDER BY check_at LIMIT ?2";
+        "SELECT {columns} FROM pool_entry WHERE check_at <= ?1 ORDER BY check_at LIMIT +?2";
     POOLS: () => PoolCheck = "SELECT {columns} FROM pool_entry";
     LIST_POOLS: (Text, Text, Computed<u32>) => pool_entry::pool_id =
         "SELECT {columns} FROM pool_entry WHERE namespace = ?1 AND pool_id > ?2 \
-         ORDER BY pool_id LIMIT ?3";
+         ORDER BY pool_id LIMIT +?3";
 }
 
 /// A unit whose timer runs without problems is checked this long after its next `wake_at`.

@@ -2,11 +2,13 @@
 //! the scenarios and the goals.
 
 use std::error::Error;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, ValueEnum};
 use stepwell::{Client, Executor, Graph, GraphStatus, Pool, Success, Task};
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -93,12 +95,21 @@ impl Bench {
         Ok(pool)
     }
 
-    /// Starts one executor for each instance. They answer at once.
-    fn executors(&self) -> Vec<JoinHandle<()>> {
+    /// Starts one executor for each instance. They answer at once, and tell when they have run this
+    /// number of tasks.
+    fn executors(&self, tasks: u32, ran_all: &Arc<Notify>) -> Vec<JoinHandle<()>> {
+        let left = Arc::new(AtomicU32::new(tasks));
         let start = |client: &Client| {
+            let (left, ran_all) = (left.clone(), ran_all.clone());
+            let handler = move |_| {
+                if left.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    ran_all.notify_one();
+                }
+                std::future::ready(Ok(Success::empty()))
+            };
             let executor = Executor::new(client.clone(), &self.run)
                 .concurrency(self.concurrency)
-                .handle_fn(KIND, async |_| Ok(Success::empty()));
+                .handle_fn(KIND, handler);
             tokio::spawn(async move {
                 if let Err(error) = executor.run().await {
                     eprintln!("an executor has stopped: {error}");
@@ -109,7 +120,12 @@ impl Bench {
     }
 
     async fn wait(&self, number: usize, id: &str) -> Result<()> {
-        let view = self.client(number).wait(id).await?;
+        // `Client::wait` asks less and less often, which is too imprecise here.
+        let mut view = self.client(number).graph(id).await?;
+        while view.state == GraphStatus::Active {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            view = self.client(number).graph(id).await?;
+        }
         if view.state == GraphStatus::Settled && view.tasks.failed == 0 {
             Ok(())
         } else {
@@ -142,7 +158,9 @@ impl Bench {
             result??;
         }
         let started = Instant::now();
-        let executors = self.executors();
+        let ran_all = Arc::new(Notify::new());
+        let executors = self.executors(tasks / graphs * graphs, &ran_all);
+        ran_all.notified().await;
         for number in 0..graphs {
             self.wait(number as usize, &self.id(&format!("{name}-{number}")))
                 .await?;
