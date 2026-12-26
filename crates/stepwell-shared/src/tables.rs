@@ -204,6 +204,7 @@ table!(
         "capacity",
         "working",
         "max_attempt_ms",
+        "max_per_owner",
         "state",
         "state_until",
         "failures",

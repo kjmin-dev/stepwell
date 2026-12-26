@@ -36,6 +36,8 @@ pub struct Settings {
     pub max_attempt_ms: Millis,
     /// Slots that are kept free for a class.
     pub reserved: Vec<(u8, u32)>,
+    /// Highest number of slots that one owner may have at the same time.
+    pub max_per_owner: Option<u32>,
 }
 
 impl Settings {
@@ -52,6 +54,14 @@ impl Settings {
         if !(shortest..=longest).contains(&self.max_attempt_ms) {
             return Err(format!(
                 "max_attempt_ms has to be between {shortest} and {longest}"
+            ));
+        }
+        if self
+            .max_per_owner
+            .is_some_and(|slots| slots == 0 || slots > MAX_CAPACITY)
+        {
+            return Err(format!(
+                "max_per_owner has to be between 1 and {MAX_CAPACITY}"
             ));
         }
         let mut classes = BTreeSet::new();
@@ -396,6 +406,7 @@ impl Pool {
                 pool.route = settings.route;
                 pool.capacity = settings.capacity;
                 pool.max_attempt_ms = settings.max_attempt_ms;
+                pool.max_per_owner = settings.max_per_owner;
                 pool.working = if pool.recover_at.is_some() {
                     pool.working.min(settings.capacity)
                 } else {
@@ -410,6 +421,7 @@ impl Pool {
                     capacity: settings.capacity,
                     working: settings.capacity,
                     max_attempt_ms: settings.max_attempt_ms,
+                    max_per_owner: settings.max_per_owner,
                     state: PoolState::Open,
                     state_until: None,
                     failures: 0,
@@ -691,16 +703,20 @@ impl Pool {
         turn
     }
 
-    /// Hands out free slots by class, then by the turn of the owner, then by waiting time.
+    /// Hands out free slots by class, then by the turn of the owner, then by waiting time. Leaves
+    /// out owners that already have as many slots as one owner may have.
     fn allocate(&mut self) {
         let (mut free, mut allowed, is_first_trial) = self.allowance();
         if free.min(allowed) == 0 {
             return;
         }
+        let limit = self.row().max_per_owner.unwrap_or(u32::MAX);
         let mut in_class = [0u32; CLASSES as usize];
+        let mut by_owner: BTreeMap<Name, u32> = BTreeMap::new();
         let mut offers: BTreeMap<(Name, u8), u32> = BTreeMap::new();
         for slot in self.rows.slots.values() {
             in_class[usize::from(slot.class)] += 1;
+            *by_owner.entry(slot.owner.clone()).or_default() += 1;
             if slot.offered {
                 *offers
                     .entry((slot.graph_id.clone(), slot.class))
@@ -727,6 +743,7 @@ impl Pool {
             }
             let mut line: BTreeSet<(i64, Name)> = queues
                 .keys()
+                .filter(|owner| by_owner.get(*owner).is_none_or(|slots| *slots < limit))
                 .map(|owner| (self.rows.turns[owner], owner.clone()))
                 .collect();
             while allowed > 0 && free > kept_free {
@@ -745,7 +762,9 @@ impl Pool {
                 }
                 let has_more = !queue.is_empty();
                 let turn = self.offer(graph, class, owner.clone());
-                if has_more {
+                let slots = by_owner.entry(owner.clone()).or_default();
+                *slots += 1;
+                if has_more && *slots < limit {
                     line.insert((turn, owner));
                 }
                 in_class[usize::from(class)] += 1;

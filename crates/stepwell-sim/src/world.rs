@@ -311,6 +311,7 @@ impl<'a> World<'a> {
                 capacity,
                 max_attempt_ms,
                 reserved,
+                max_per_owner: self.owner_limit(capacity),
             };
             self.limits.insert(pool_name(no), capacity);
             self.pool_event(&pool_name(no), pool::Event::Configure(settings));
@@ -385,6 +386,11 @@ impl<'a> World<'a> {
         }
     }
 
+    fn owner_limit(&mut self, capacity: u32) -> Option<u32> {
+        let limit = 1 + u32::try_from(self.rng.below(capacity as usize)).unwrap_or(0);
+        self.rng.chance(40).then_some(limit)
+    }
+
     fn configure(&mut self) {
         let pool = pool_name(0);
         let capacity = 2 + u32::try_from(self.rng.below(3)).unwrap_or(0);
@@ -395,6 +401,7 @@ impl<'a> World<'a> {
             capacity,
             max_attempt_ms: 120_000,
             reserved: vec![(1, 1)],
+            max_per_owner: self.owner_limit(capacity),
         };
         self.pool_event(&pool, pool::Event::Configure(settings));
     }
@@ -555,11 +562,10 @@ impl<'a> World<'a> {
                 let memory = self.store.memory();
                 let checked = check::pool(memory, unit).and_then(|()| match &before {
                     Some(before) => check::grants(before, &memory.pools[unit], &events, now),
-                    None => Ok(None),
+                    None => Ok(Vec::new()),
                 });
                 match checked {
-                    Ok(Some(what)) => self.count(what),
-                    Ok(None) => {}
+                    Ok(seen) => seen.into_iter().for_each(|what| self.count(what)),
                     Err(message) => {
                         self.fail(format!("{unit}: {message}"));
                         return;

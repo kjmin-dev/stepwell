@@ -56,6 +56,7 @@ pub const COVERAGE: &[&str] = &[
     "opened by trials",
     "over: heartbeat",
     "over: start",
+    "owner at its limit",
     "pool: open",
     "pool: probing",
     "pool: stopped",

@@ -14,6 +14,8 @@ struct Bench {
     rows: Rows,
     now: Millis,
     graphs: BTreeMap<String, Report>,
+    /// The next configuration contains this limit.
+    max_per_owner: Option<u32>,
 }
 
 impl Bench {
@@ -22,7 +24,16 @@ impl Bench {
             rows: Rows::default(),
             now: NOW,
             graphs: BTreeMap::new(),
+            max_per_owner: None,
         };
+        bench.configure(capacity, reserved);
+        bench
+    }
+
+    /// A pool in which one owner may have at most `limit` slots.
+    fn limited(capacity: u32, limit: u32, reserved: &[(u8, u32)]) -> Self {
+        let mut bench = Self::new(capacity, reserved);
+        bench.max_per_owner = Some(limit);
         bench.configure(capacity, reserved);
         bench
     }
@@ -33,6 +44,7 @@ impl Bench {
             capacity,
             max_attempt_ms: 60_000,
             reserved: reserved.to_vec(),
+            max_per_owner: self.max_per_owner,
         }));
         assert!(
             matches!(reply.replies[0], Reply::Status(_)),
@@ -143,6 +155,7 @@ fn settings_are_checked() {
         capacity: 4,
         max_attempt_ms: 1_000,
         reserved: vec![(0, 3)],
+        max_per_owner: Some(1_000),
     };
     assert_eq!(valid.check(), Ok(()));
     for change in [
@@ -155,6 +168,8 @@ fn settings_are_checked() {
         |s| s.reserved = vec![(0, 0)],
         |s| s.reserved = vec![(0, 1), (0, 1)],
         |s| s.reserved = vec![(0, 2), (1, 2)],
+        |s| s.max_per_owner = Some(0),
+        |s| s.max_per_owner = Some(1_001),
     ] {
         let mut settings = valid.clone();
         change(&mut settings);
@@ -241,6 +256,111 @@ fn urgent_classes_come_first_and_reserved_slots_stay_free() {
     let slot = bench.slots("bulk")[0];
     bench.finish("bulk", slot, Outcome::Succeeded);
     assert_eq!(bench.slots("top").len(), 2, "class 0 may use every slot");
+}
+
+#[test]
+fn an_owner_gets_no_more_slots_than_its_limit() {
+    let mut bench = Bench::limited(10, 4, &[]);
+    bench.wait("a", 0, 100);
+    assert_eq!(bench.slots("a"), [1, 2, 3, 4]);
+    bench.hold("a");
+    assert_eq!(bench.slots("a").len(), 4, "the other slots stay free");
+    bench.wait("b", 0, 100);
+    bench.wait("c", 0, 100);
+    assert_eq!((bench.slots("b").len(), bench.slots("c").len()), (4, 2));
+    bench.finish("a", 1, Outcome::Succeeded);
+    assert_eq!(bench.slots("a"), [2, 3, 4, 11], "a returned slot is free");
+}
+
+#[test]
+fn the_limit_covers_all_graphs_and_classes_of_an_owner() {
+    let mut bench = Bench::limited(10, 3, &[]);
+    bench.wait("a.1", 0, 2);
+    bench.wait("a.2", 5, 100);
+    bench.wait("a.3", 0, 100);
+    let slots = |bench: &Bench| ["a.1", "a.2", "a.3"].map(|graph| bench.slots(graph).len());
+    assert_eq!(slots(&bench), [2, 1, 0]);
+    bench.hold("a.1");
+    let gone = Gone {
+        graph: bench.graphs["a.1"].graph.clone(),
+        pool: name("p"),
+    };
+    bench.run(Event::Gone(gone));
+    assert_eq!(slots(&bench), [0, 1, 2]);
+}
+
+#[test]
+fn an_owner_at_its_limit_keeps_its_turn() {
+    let mut bench = Bench::limited(2, 1, &[]);
+    for owner in ["a", "b", "c", "d"] {
+        bench.wait(owner, 0, 9);
+    }
+    let turn = bench.rows.turns[&name("a")];
+    let mut order = String::new();
+    for _ in 0..4 {
+        let (slot, graph) = bench
+            .rows
+            .slots
+            .iter()
+            .map(|(no, slot)| (*no, slot.graph_id.to_string()))
+            .find(|(_, graph)| graph != "a")
+            .unwrap();
+        order += &graph;
+        bench.finish(&graph, slot, Outcome::Succeeded);
+    }
+    assert_eq!(order, "bbcd");
+    assert_eq!(bench.rows.turns[&name("a")], turn);
+    bench.finish("a", 1, Outcome::Succeeded);
+    assert_eq!(bench.slots("a").len(), 1, "it is still the first in line");
+}
+
+#[test]
+fn an_owner_at_its_limit_blocks_no_other_class() {
+    let mut bench = Bench::limited(6, 2, &[(0, 3)]);
+    bench.wait("a", 0, 100);
+    bench.wait("b", 5, 100);
+    bench.wait("c", 6, 100);
+    assert_eq!(bench.slots("a").len(), 2);
+    assert_eq!(bench.slots("b").len(), 2);
+    assert_eq!(bench.slots("c").len(), 1, "a slot stays free for class 0");
+    bench.wait("d", 0, 100);
+    assert_eq!(bench.slots("d").len(), 1);
+}
+
+#[test]
+fn a_changed_limit_applies_to_new_slots() {
+    let mut bench = Bench::new(6, &[]);
+    bench.wait("a", 0, 100);
+    bench.max_per_owner = Some(4);
+    bench.configure(6, &[]);
+    assert_eq!(bench.slots("a").len(), 6, "running attempts go on");
+    for (slot, left) in [(1, 5), (2, 4), (3, 4)] {
+        bench.finish("a", slot, Outcome::Succeeded);
+        assert_eq!(bench.slots("a").len(), left);
+    }
+    bench.max_per_owner = None;
+    bench.configure(6, &[]);
+    assert_eq!(bench.slots("a").len(), 6);
+}
+
+#[test]
+fn the_limit_holds_while_a_pool_recovers() {
+    let mut bench = Bench::limited(20, 12, &[]);
+    bench.wait("g", 0, 1_000);
+    bench.trip();
+    bench.max_per_owner = Some(2);
+    bench.configure(20, &[]);
+    bench.wake();
+    assert_eq!(bench.slots("g").len(), 2, "no trial for this owner");
+    bench.wait("h", 0, 1_000);
+    assert_eq!(bench.slots("h").len(), 1);
+    bench.hold("h");
+    bench.wake();
+    assert_eq!(bench.slots("h").len(), 2);
+    let trial = bench.slots("h")[0];
+    bench.finish("h", trial, Outcome::Throttled);
+    assert_eq!(bench.pool().state, PoolState::Open);
+    assert_eq!((bench.slots("g").len(), bench.slots("h").len()), (2, 2));
 }
 
 #[test]

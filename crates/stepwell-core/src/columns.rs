@@ -36,7 +36,7 @@ pub const DEP: &str = "e.child, p.task_key, e.satisfied_by, p.state, p.result_di
 pub const DEP_COLUMNS: usize = 5;
 /// Columns of [`pool`].
 pub const POOL: &str = "namespace, pool_id, route, capacity, working, max_attempt_ms, \
-    state, state_until, failures, throttled_at, recover_at, epoch_slot, next_slot, next_turn";
+    max_per_owner, state, state_until, failures, throttled_at, recover_at, epoch_slot, next_slot, next_turn";
 
 /// A parameter of a statement.
 #[derive(Clone, Copy, Debug)]
@@ -374,13 +374,14 @@ pub fn pool(row: &dyn Row) -> Read<PoolRow> {
         capacity: number(row, 3, "pool.capacity")?,
         working: number(row, 4, "pool.working")?,
         max_attempt_ms: int(row, 5, "pool.max_attempt_ms")?,
-        state: PoolState::from_code(int(row, 6, "pool.state")?).ok_or("pool.state")?,
-        state_until: row.int(7),
-        failures: number(row, 8, "pool.failures")?,
-        throttled_at: row.int(9),
-        recover_at: row.int(10),
-        epoch_slot: int(row, 11, "pool.epoch_slot")?,
-        next_slot: int(row, 12, "pool.next_slot")?,
-        next_turn: int(row, 13, "pool.next_turn")?,
+        max_per_owner: optional_number(row, 6, "pool.max_per_owner")?,
+        state: PoolState::from_code(int(row, 7, "pool.state")?).ok_or("pool.state")?,
+        state_until: row.int(8),
+        failures: number(row, 9, "pool.failures")?,
+        throttled_at: row.int(10),
+        recover_at: row.int(11),
+        epoch_slot: int(row, 12, "pool.epoch_slot")?,
+        next_slot: int(row, 13, "pool.next_slot")?,
+        next_turn: int(row, 14, "pool.next_turn")?,
     })
 }

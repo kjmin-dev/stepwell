@@ -422,6 +422,8 @@ pub struct PoolRow {
     pub working: u32,
     /// Longest time of an attempt.
     pub max_attempt_ms: Millis,
+    /// Highest number of slots of one owner.
+    pub max_per_owner: Option<u32>,
     /// State of the pool.
     pub state: PoolState,
     /// End of the pause while tripped, or of the wait before more trials while probing.

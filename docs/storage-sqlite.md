@@ -154,6 +154,7 @@ CREATE TABLE pool (
   capacity       INTEGER NOT NULL,
   working        INTEGER NOT NULL,
   max_attempt_ms INTEGER NOT NULL,
+  max_per_owner  INTEGER,
   state          INTEGER NOT NULL,
   state_until    INTEGER,
   failures       INTEGER NOT NULL,

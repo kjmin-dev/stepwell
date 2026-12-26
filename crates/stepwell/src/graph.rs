@@ -142,6 +142,7 @@ impl Pool {
             capacity,
             max_attempt_ms: 600_000,
             reserved: Vec::new(),
+            max_per_owner: None,
         })
     }
 
@@ -156,6 +157,15 @@ impl Pool {
     #[must_use]
     pub fn reserve(mut self, class: u8, slots: u32) -> Self {
         self.0.reserved.push(Reserved { class, slots });
+        self
+    }
+
+    /// Highest number of slots that one owner may have at the same time, in all classes together.
+    /// Without this limit, long tasks of one owner can occupy the whole pool. With it, slots stay
+    /// free while only owners that have reached the limit are waiting.
+    #[must_use]
+    pub fn max_per_owner(mut self, slots: u32) -> Self {
+        self.0.max_per_owner = Some(slots);
         self
     }
 }

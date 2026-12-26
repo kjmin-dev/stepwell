@@ -45,6 +45,7 @@ let amended = client
 - Requests that fail with a retryable error or a connection failure are retried for up to 60 seconds by default. Retrying is safe because all requests can be repeated.
 - `Error` has the variants `Api` (with the code and details), `Transport`, `Decode`, and `Configuration`. `error.is(&ErrorCode::NotFound)` checks for a code. Unknown codes are kept as text.
 - A payload is serialized once when the task is created. Retries send the same bytes because the engine compares bytes.
+- `Pool` holds the settings of a pool: `max_attempt`, `reserve`, and `max_per_owner`, which keeps long tasks of one owner from occupying the whole pool.
 
 ### Events
 

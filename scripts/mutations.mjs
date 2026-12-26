@@ -28,6 +28,8 @@ const errors = [
   ["count an interruption as a try", `${graph}/attempt.rs`, "task.tries += u32::from(class.is_try());", "task.tries += u32::from(class.is_try() || class == Outcome::Interrupted);"],
   ["keep released slots during a recovery", `${graph}/work.rs`, "self.first.push(Change::DeleteAllSlots);", ""],
   ["grant more than the limit", pool, "let free = row.working.saturating_sub(used);", "let free = (row.working + 1).saturating_sub(used);"],
+  ["ignore the limit of an owner", pool, "if has_more && *slots < limit {", "if has_more {"],
+  ["let an owner at its limit block the others", pool, ".filter(|owner| by_owner.get(*owner).is_none_or(|slots| *slots < limit))\n                .map(|owner| (self.rows.turns[owner], owner.clone()))", ".map(|owner| (self.rows.turns[owner], owner.clone()))\n                .take_while(|(_, owner)| by_owner.get(owner).is_none_or(|slots| *slots < limit))"],
   ["add trials before the wait is over", pool, "let has_waited = row.state_until.is_none_or(|at| at <= now);", "let has_waited = true;"],
   ["ignore the trials after the pool has opened", pool, "row.state = PoolState::Open;\n        row.state_until = None;", "row.state = PoolState::Open;\n        row.epoch_slot = row.next_slot;\n        row.state_until = None;"],
   ["let every new owner go first", pool, "let turn = row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);", "let turn = -row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);"],

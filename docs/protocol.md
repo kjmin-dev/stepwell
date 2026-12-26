@@ -449,7 +449,8 @@ All requests require the `admin` scope.
   "route": "render-workers",
   "capacity": 15,
   "max_attempt_ms": 600000,
-  "reserved": [{ "class": 0, "slots": 3 }]
+  "reserved": [{ "class": 0, "slots": 3 }],
+  "max_per_owner": 12
 }
 ```
 
@@ -457,6 +458,9 @@ All requests require the `admin` scope.
 - `capacity` is the maximum number of concurrent attempts.
 - `max_attempt_ms` is the maximum duration an attempt may run.
 - `reserved` keeps slots free for a class. Less urgent classes cannot use them, while more urgent classes can. Reserved slots must add up to less than `capacity`, so that at least one slot is open to every class. When capacity is 0, `reserved` must be empty.
+- `max_per_owner` is the maximum number of slots that one owner may have at the same time, from 1 to 1,000, in all classes and graphs together. Slots stay free while only owners that have reached it are waiting. A value above `capacity` has no effect. Without this field, or with `null`, owners have no limit.
+
+A `PUT` replaces all settings, so leaving out `reserved` or `max_per_owner` removes them. A lower limit does not stop attempts that are already running.
 
 Every endpoint except the list returns the pool:
 
@@ -468,6 +472,7 @@ Every endpoint except the list returns the pool:
   "working": 10,
   "max_attempt_ms": 600000,
   "reserved": [{ "class": 0, "slots": 3 }],
+  "max_per_owner": 12,
   "state": "open",
   "resumes_in_ms": null,
   "used": 10,

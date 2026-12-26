@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS pool (
   capacity       int          NOT NULL,
   working        int          NOT NULL,
   max_attempt_ms bigint       NOT NULL,
+  max_per_owner  int,
   state          smallint     NOT NULL,
   state_until    bigint,
   failures       int          NOT NULL,
