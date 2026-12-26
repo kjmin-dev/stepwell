@@ -27,6 +27,16 @@ fn json(status: u16, body: &str) -> Answer {
     })
 }
 
+/// The answer to the start of an attempt that may run for an hour.
+fn started() -> String {
+    let example = include_str!("../../../fixtures/protocol/v1/start.response.json");
+    let mut answer: serde_json::Value = serde_json::from_str(example).unwrap();
+    answer["lease_ms"] = 60_000.into();
+    answer["heartbeat_ms"] = 20_000.into();
+    answer["remaining_ms"] = 3_600_000.into();
+    answer.to_string()
+}
+
 enum Answer {
     Response(Response),
     /// The connection is refused.
@@ -82,8 +92,6 @@ fn message() -> stepwell::protocol::AttemptMessage {
     serde_json::from_str(text).unwrap()
 }
 
-const STARTED: &str = r#"{"generation":1,"payload":null,"inputs":0,"tries":0,"max_tries":5,
-    "lease_ms":60000,"heartbeat_ms":20000,"remaining_ms":3600000}"#;
 const EXTENDED: &str = r#"{"lease_ms":60000,"remaining_ms":3600000}"#;
 const ACCEPTED: &str = r#"{"accepted":true}"#;
 const OVER: &str =
@@ -98,7 +106,7 @@ async fn survives(from: Duration, to: Duration, away: fn() -> Answer) -> bool {
             return away();
         }
         match request.path.rsplit('/').next() {
-            Some("start") => json(200, STARTED),
+            Some("start") => json(200, &started()),
             Some("heartbeat") if now < *lease_end.lock().unwrap() => {
                 *lease_end.lock().unwrap() = now + LEASE;
                 json(200, EXTENDED)
@@ -173,7 +181,7 @@ async fn reports(
     let sent = reports.clone();
     let (client, _) = client(move |now, request| {
         if request.path.ends_with("/start") {
-            return json(200, STARTED);
+            return json(200, &started());
         }
         let body = String::from_utf8(request.body.clone()).unwrap();
         let mut sent = sent.lock().unwrap();
@@ -297,7 +305,11 @@ async fn claims_follow_each_other_without_a_pause() {
             return json(200, &format!(r#"{{"attempts":[{message}]}}"#));
         }
         let is_start = request.path.ends_with("/start");
-        json(200, if is_start { STARTED } else { ACCEPTED })
+        if is_start {
+            json(200, &started())
+        } else {
+            json(200, ACCEPTED)
+        }
     });
     let executor = Executor::new(client, "r").handle_fn("k", async |_| Ok(Success::empty()));
     executor.run_until(is_enough.notified()).await.unwrap();
