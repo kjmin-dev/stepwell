@@ -358,6 +358,40 @@ async fn waiting_requests_are_answered_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_graph_is_not_listed_while_its_attempts_end() {
+    let server = Server::start(&[]).await;
+    let pool = Pool::new("work", 1);
+    server.admin().configure_pool("work", &pool).await.unwrap();
+    let client = server.client();
+    let listed = async || -> Vec<String> {
+        let list = server.admin().graphs(None).await.unwrap();
+        list.graphs.into_iter().map(|entry| entry.graph).collect()
+    };
+    // The executor does not notice the cancellation before its next heartbeat.
+    let (started, mut has_started) = tokio::sync::mpsc::unbounded_channel();
+    let executor = Executor::new(server.executor(), "work").handle_fn("work", move |_| {
+        started.send(()).unwrap();
+        std::future::pending()
+    });
+    let worker = tokio::spawn(executor.run());
+    client.submit("deleted", &wide(1, "work")).await.unwrap();
+    has_started.recv().await.unwrap();
+    client.submit("kept", &wide(1, "work")).await.unwrap();
+    let mut before = listed().await;
+    before.sort_unstable();
+    assert_eq!(before, ["deleted", "kept"]);
+    client.cancel("deleted").await.unwrap();
+    client.delete("deleted").await.unwrap();
+    assert_eq!(listed().await, ["kept"]);
+    // The client repeats a submission that comes too early, and that changes nothing here.
+    let graph = wide(2, "work");
+    let again = tokio::time::timeout(Duration::from_millis(300), client.submit("deleted", &graph));
+    assert!(again.await.is_err());
+    assert_eq!(listed().await, ["kept"]);
+    worker.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_request_that_waits_for_events_notices_every_change() {
     let server = Server::start(&[]).await;
     let pool = Pool::new("work", 1);

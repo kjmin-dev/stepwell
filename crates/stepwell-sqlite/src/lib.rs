@@ -18,7 +18,7 @@ mod view;
 
 pub use connection::{Connection, Error, Row, Value};
 pub use dump::{dump_graph, dump_pool};
-pub use graph::{granted, incarnation, interrupted_push};
+pub use graph::{deleting, granted, incarnation, interrupted_push};
 pub use view::view;
 
 use stepwell_core::graph::Graph;
@@ -85,7 +85,7 @@ impl Stored for Pool {
     fn load<C: Connection>(db: &C, loads: &[Self::Load]) -> Result<Self::Rows, Error<C::Error>> {
         let mut rows = Self::Rows::default();
         for pool::Load::Everything { graphs } in loads {
-            rows = pool_rows::load(db, Some(graphs))?;
+            rows = pool_rows::load(db, graphs.as_deref())?;
         }
         Ok(rows)
     }

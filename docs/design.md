@@ -201,7 +201,7 @@ The pool responds by granting slots to the graph, and the graph decides which re
 When a pool allocates capacity, it applies four rules:
 
 1. **Priority class.** Demand in the most urgent priority class is served ahead of less urgent classes.
-2. **Fair sharing.** Within a class, owners take turns, so one large graph cannot starve other owners. An owner goes to the end of the line after each grant, and a new owner starts there too. Among multiple graphs belonging to an owner, the one with the oldest waiting demand is served first.
+2. **Fair sharing.** Within a class, owners take turns, so one large graph cannot starve other owners. An owner goes to the end of the line after each grant, and a new owner starts there too. Among multiple graphs belonging to an owner, the oldest graph is served first. How long its tasks have waited does not matter: the last tasks of a graph may just come back from a retry, and must not wait until a newer graph has finished. For the same reason, an old graph that is amended goes before newer ones.
 3. **Reserved slots.** A class can reserve slots. Less urgent classes cannot use them, while more urgent ones can, ensuring urgent work starts immediately even when bulk work saturates the rest of the pool.
 4. **Limit per owner.** A pool can limit how many slots one owner has at the same time, in all classes and graphs together.
 

@@ -55,7 +55,7 @@ The release archive contains the compiled Worker and this configuration, which t
   "triggers": { "crons": ["* * * * *"] },
   "vars": {
     "STEPWELL_ROUTES": { "press": { "render-workers": "ROUTE_RENDER" } },
-    "STEPWELL_SINKS": { "press": { "app": { "service": "SINK_APP", "path": "/stepwell/events" } } },
+    "STEPWELL_SINKS": { "press": { "app": { "service": "SINK_APP", "path": "/stepwell/events", "secret_name": "SINK_APP_KEY" } } },
     "STEPWELL_LOCATION": "apac"
   },
   "observability": { "enabled": true }
@@ -66,6 +66,7 @@ The release archive contains the compiled Worker and this configuration, which t
 |---|---|---|
 | `STEPWELL_TOKENS` | Secret | [API tokens](operations.md#api-tokens) |
 | `STEPWELL_KEYS` | Secret | [Signing keys](operations.md#secrets) |
+| The `secret_name` of a sink | Secret | The signing key of its [events](#sinks) |
 | `STEPWELL_ROUTES` | Variable | For each namespace, the queue binding of each route |
 | `STEPWELL_SINKS` | Variable | For each namespace, the destination of each sink |
 | `STEPWELL_LOCATION` | Variable, optional | A [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/) for new objects. Graphs and pools talk to each other often, so they should be close together |
@@ -89,11 +90,13 @@ A route needs a queue, and a Worker can only send to queues that are bound in it
 | `service`, `path` | A request to `path` through a service binding. It does not leave Cloudflare |
 | `url` | An HTTPS request to this address |
 
-Both accept `secret_name`, the name of a secret with one or two signing keys in the format `whsec_…`, separated by a space. `url` requires it. Queues are not supported as sinks because they do not preserve message order.
+Both accept `secret_name`, the name of a secret with one or two signing keys in the format `whsec_…`, separated by a space. `stepwell-server key --sink` prints such a key. `url` requires it. With `service`, leave it out only if nobody else can reach the application. A Worker without routes has a public address by default, because [`workers_dev`](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/) is on, and without a signature anyone could send it forged events. Queues are not supported as sinks because they do not preserve message order.
 
 The binding of a sink is a [circular dependency](#first-deployment) if the application also has a binding to the engine, which matters only for the first deployment.
 
 One request can cause [32 invocations](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/#limits) of Workers, and each push through a service binding is one. If a graph has a long backlog of events, its object therefore makes 25 pushes in a row and continues in an alarm, which counts anew.
+
+Cloudflare does not say whether pushes also count toward the request that caused them. If they do, a push that follows a report takes one of the 32 invocations of the [consumer](#calls-of-a-consumer) that has sent this report. The local runtime does not enforce the limit, so this is open until the [test in a Cloudflare account](../ROADMAP.md#before-10). A `max_batch_size` of 1 is safe in both cases for all but the longest attempts, because one attempt sends few requests. If calls of an executor fail with a larger batch, reduce it.
 
 ## Requests
 
@@ -106,7 +109,7 @@ The Worker handles a request in this order:
 
 Before a submission or amendment, the Worker asks the pools named in the request whether they exist. Pools cannot be deleted, so the answer stays valid. The isolate caches it in memory.
 
-The Worker tries a call to an object up to three times with a new stub, because every request can be repeated. If the error is marked [`overloaded`](https://developers.cloudflare.com/durable-objects/best-practices/error-handling/), the Worker returns 503 with the code `overloaded` instead.
+The Worker tries a call to an object up to three times with a new stub, because every request can be repeated. The runtime also [repeats calls itself](https://developers.cloudflare.com/durable-objects/best-practices/automatic-retries/) if they did not reach the object, up to five times within ten seconds, so one request can cause up to 15 tries. If the error is marked [`overloaded`](https://developers.cloudflare.com/durable-objects/best-practices/error-handling/), the Worker returns 503 with the code `overloaded` instead.
 
 ## Transactions
 
@@ -132,7 +135,7 @@ An object has one alarm. An alarm that is too early does no harm, and leaving it
 
 A cron trigger runs once per minute and calls all 16 catalog objects. Each one wakes at most 500 units whose `check_at` has passed, 20 at a time, and stores the new times. If more are due, it continues in the next minute. [storage-sqlite.md](storage-sqlite.md#catalog-database) describes the entries.
 
-The sweep is independent of alarms on purpose. It repairs a graph whose alarm was lost, whatever the reason.
+The sweep is independent of alarms on purpose. It repairs a graph whose alarm was lost, whatever the reason. An object that still has the time of an alarm in its storage does not rely on it if the alarm is more than two and a half minutes late, and sets a new one. The runtime can delay an alarm by a minute, and its [retries](https://developers.cloudflare.com/durable-objects/api/alarms/) end after about two minutes.
 
 ## Executors
 
@@ -155,13 +158,18 @@ One invocation of a consumer can make [32 calls](https://developers.cloudflare.c
 
 `handle_batch` uses at most 28 calls and leaves the rest to the handlers:
 
-- An attempt begins only if enough calls are left for all of its heartbeats and three tries to report it. Before the first attempt of a kind has started, the SDK assumes that it runs for 15 minutes.
+- Every attempt that has begun keeps three calls for its report, and nothing else can use them. A finished result is therefore never lost because heartbeats, checkpoints, or other attempts have used up the calls.
+- An attempt begins only if enough calls are left for its report and all of its heartbeats. Before the first attempt of a kind has started, the SDK assumes that it runs for 15 minutes. Afterwards, it assumes the longest time seen for this kind in the batch.
+- If a kind is used in pools with different `max_attempt_ms`, an attempt can turn out to be longer than expected, and the heartbeats of the batch can run out of calls. An attempt without a heartbeat stops when its lease ends, is reported as `interrupted`, and runs again without losing a try.
+- A checkpoint is saved only if enough calls remain for the heartbeats and reports of the batch. Otherwise, `save_checkpoint` returns an `interrupted` failure and the attempt goes on. An attempt that is alone in its batch can save at least about one checkpoint in each [interval of heartbeats](core.md#constants), because the checkpoint replaces the heartbeat.
 - The other messages return to the queue when the batch ends. This also happens to messages that could not begin within 30 seconds.
-- If the engine cannot be reached, the pauses between the calls of an attempt grow up to 16 seconds, so an outage does not use up the calls for the report.
+- If the engine cannot be reached, the pauses between the calls of an attempt grow up to 16 seconds, so an outage does not use up the calls. When a report has only its last three calls left, the pauses grow up to four minutes.
 
 All messages of a batch are acknowledged when the last attempt has ended. Therefore, **set `max_batch_size` to 1 unless all tasks of the route finish within a few seconds.** About 12 attempts of a pool with a `max_attempt_ms` of one minute fit into a batch, but only two of a pool with ten minutes, unless they end early. If handlers call other Workers through service bindings, keep their number below four in each batch.
 
-These limits do not apply to `Binding::address`, which sends requests to the public address of the engine. Such requests count as [subrequests](https://developers.cloudflare.com/workers/platform/limits/#subrequests).
+`Binding::address` sends requests to the public address of the engine. They count as [subrequests](https://developers.cloudflare.com/workers/platform/limits/#subrequests) and not as calls, but they need connections. At most [six connections](https://developers.cloudflare.com/workers/platform/limits/#simultaneous-open-connections) of an invocation can wait for the headers of an answer at the same time, and every further request waits until one of them is free. Connections of handlers count as well. If handlers wait for slow services on all six, no heartbeat gets through, and all attempts of the batch lose their leases. Service bindings do not count.
+
+With `Binding::address`, `handle_batch` therefore runs at most four attempts at the same time, which leaves two connections to the SDK if each handler waits for one. The SDK cannot see how many connections a handler opens. If a handler sends several requests at once, choose a `max_batch_size` for which the handlers together wait for at most four. Use a service binding if the engine runs in the same account.
 
 ### Long tasks
 
@@ -207,7 +215,9 @@ If the pool allowed only five minutes, an attempt of almost five minutes would n
 - The tables use the prices for [Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/), [Queues](https://developers.cloudflare.com/queues/platform/pricing/), and [Workers](https://developers.cloudflare.com/workers/platform/pricing/) after the included amounts, checked on 2026-12-26. CPU time, the duration of active objects, and stored data are extra. The pricing page does not say whether an invocation of a queue consumer is billed as a request, so the table assumes that it is.
 - Rows written dominate, which is why the schemas have few indexes. Each index entry that a statement writes counts as a row, a deleted row counts as a written one, and so does each new alarm.
 - Requests through a service binding are not billed. An executor that uses the public address of the engine adds one request to the Worker for each start, heartbeat, page of inputs, and report.
-- Each graph adds about four requests and ten rows for its entry in the catalog. The sweep alone makes about 700,000 requests to the catalog objects in a month, whether there are graphs or not.
+- Each graph adds about five requests and eleven rows for its entry in the catalog. The sweep alone makes about 700,000 requests to the catalog objects in a month, whether there are graphs or not.
+- The logs are extra as well. The [configuration](#configuration) turns on Workers Logs, which store one log for each invocation, including each request to an object, each alarm, and each sweep. They are [billed by size](https://developers.cloudflare.com/observability/pricing/): $0.25 for each GB after the first 50 GB in a month, and $0.10 for each GB-month of storage after the first 10. A short task causes about eight invocations of the engine. If each log had 1 KB, which was not measured, one million tasks would write 8 GB. To write less, set `invocation_logs` to `false` in `observability.logs`, which keeps the [messages of the engine](operations.md#logs). `head_sampling_rate` also drops a part of these messages.
+- An application that waits for events with `GET …/events` keeps the object of its graph active, because the object looks for new events four times per second. One request after the other for a whole month uses about 332,000 GB-s of duration, which is most of the 400,000 GB-s that are included. Every further graph that is read like this costs about $4 a month. Use a [sink](#sinks) on Cloudflare. Its object sleeps while nothing happens.
 - Events cost one written row each when they are deleted, and about two for each push. A sink that is a Worker adds nothing for requests.
 
 The rows were counted on the local Workers runtime, which reports `rowsRead` and `rowsWritten` like the real one, with a graph of 101 tasks and a sink. The number of requests follows from the code.
@@ -234,8 +244,8 @@ An application that uses service bindings for its requests and for its events ne
    wrangler deploy -c first.jsonc
    ```
 
-3. Deploy the application with its binding to the engine.
-4. Deploy the engine again with its complete configuration: `wrangler deploy`.
+3. Deploy the application with its binding to the engine, and give it the signing key of its sink as a secret.
+4. Give the engine the same key with `wrangler secret put` and the `secret_name` of the sink. Then deploy it again with its complete configuration: `wrangler deploy`.
 5. Create the pools.
 
 Until step 4, the engine refuses graphs that name a sink with `unknown_sink`. A sink with a `url` needs none of this. The end-to-end test follows the same order.

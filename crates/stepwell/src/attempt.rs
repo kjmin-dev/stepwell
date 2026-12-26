@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use stepwell_protocol::{AttemptMessage, Checkpoint, ErrorCode, Input, Json, Started, TaskState};
 
+use crate::client::NO_CALLS_LEFT;
 use crate::executor::Port;
 use crate::graph::millis;
 use crate::{Error, MaybeSend};
@@ -46,8 +47,17 @@ struct Inner {
     started: Started,
     over: Signal,
     port: Box<dyn Port>,
-    /// The number and the text of the last checkpoint.
-    saved: futures_util::lock::Mutex<(u32, Json)>,
+    /// The number of the last checkpoint, and its value if it is certain that the engine has it.
+    saved: futures_util::lock::Mutex<(u32, Option<Json>)>,
+    inputs: futures_util::lock::Mutex<Pages>,
+}
+
+/// The inputs that were read so far.
+#[derive(Default)]
+struct Pages {
+    inputs: Vec<Input>,
+    next: Option<String>,
+    is_complete: bool,
 }
 
 impl fmt::Debug for Attempt {
@@ -70,13 +80,18 @@ impl Attempt {
         port: Box<dyn Port>,
     ) -> Self {
         let saved = started.checkpoint.clone();
-        let saved = saved.map_or((0, Json::null()), |last| (last.number, last.value));
+        let saved = saved.map_or((0, None), |last| (last.number, Some(last.value)));
         #[allow(
             clippy::arc_with_non_send_sync,
             reason = "on WebAssembly, nothing is sent"
         )]
         Self(Arc::new(Inner {
             saved: saved.into(),
+            inputs: Pages {
+                is_complete: started.inputs == 0,
+                ..Pages::default()
+            }
+            .into(),
             message,
             started,
             over,
@@ -186,15 +201,22 @@ impl Attempt {
     /// A typical use is the number of a job at an external service: the next attempt waits for
     /// the same job instead of paying for another one.
     ///
+    /// Saving also extends the lease, so it replaces a heartbeat.
+    ///
     /// # Errors
     ///
     /// Fails if the attempt is over or the engine cannot be reached. A value that is too large is
     /// a `permanent` failure.
+    ///
+    /// A queue consumer on Cloudflare can send only a few requests. If the rest is needed for
+    /// heartbeats and the report, saving is refused with an `interrupted` failure. The attempt
+    /// itself goes on, so a handler can ignore the error and save again some minutes later. If it
+    /// returns the error instead, another executor continues at once, which costs no try.
     pub async fn save_checkpoint<T: Serialize + ?Sized>(&self, value: &T) -> Result<(), Failure> {
         let value = Json::new(value).map_err(Failure::permanent)?;
         // One after the other, so that the last value also has the highest number.
         let mut saved = self.0.saved.lock().await;
-        if saved.0 > 0 && saved.1 == value {
+        if saved.1.as_ref() == Some(&value) {
             return Ok(());
         }
         let checkpoint = Checkpoint {
@@ -203,10 +225,10 @@ impl Attempt {
         };
         // If the outcome is unknown, the number must not be used for another value.
         saved.0 += 1;
-        saved.1 = Json::null();
+        saved.1 = None;
         match self.0.port.save(checkpoint).await {
             Ok(()) => {
-                saved.1 = value;
+                saved.1 = Some(value);
                 Ok(())
             }
             Err(Error::Api(info)) if info.code == ErrorCode::TooLarge => {
@@ -216,30 +238,30 @@ impl Attempt {
         }
     }
 
-    /// The outcomes of all dependencies in the order of their keys.
+    /// The outcomes of all dependencies in the order of their keys. They are read once and then
+    /// kept in memory.
+    ///
+    /// If the engine cannot be reached, this waits for it as long as the attempt may run.
     ///
     /// # Errors
     ///
-    /// Fails if the attempt is over or the engine cannot be reached.
+    /// Fails if the attempt is over. A queue consumer on Cloudflare can send only a few requests
+    /// and fails with an `interrupted` failure if there are more pages than that.
     pub async fn inputs(&self) -> Result<Vec<Input>, Failure> {
-        let mut inputs = Vec::new();
-        if self.0.started.inputs == 0 {
-            return Ok(inputs);
+        self.with_inputs(<[Input]>::to_vec).await
+    }
+
+    async fn with_inputs<R>(&self, read: impl FnOnce(&[Input]) -> R) -> Result<R, Failure> {
+        let mut pages = self.0.inputs.lock().await;
+        while !pages.is_complete {
+            let page = self.0.port.inputs(pages.next.clone());
+            let page = self.until_canceled(page).await?;
+            let page = page.map_err(Failure::of_engine)?;
+            pages.inputs.extend(page.inputs);
+            pages.is_complete = page.next.is_none();
+            pages.next = page.next;
         }
-        let mut cursor = None;
-        loop {
-            let page = self
-                .0
-                .port
-                .inputs(cursor)
-                .await
-                .map_err(Failure::of_engine)?;
-            inputs.extend(page.inputs);
-            cursor = page.next;
-            if cursor.is_none() {
-                return Ok(inputs);
-            }
-        }
+        Ok(read(&pages.inputs))
     }
 
     /// The result of a dependency that has succeeded.
@@ -249,10 +271,13 @@ impl Attempt {
     /// Fails like [`Attempt::inputs`]. A dependency that is missing, did not succeed, or has a
     /// result of another type is a `permanent` failure.
     pub async fn input<T: DeserializeOwned>(&self, key: &str) -> Result<T, Failure> {
-        let inputs = self.inputs().await?;
-        let input = inputs
-            .into_iter()
-            .find(|input| input.key == key && input.state == TaskState::Succeeded);
+        let find = |inputs: &[Input]| {
+            let mut inputs = inputs.iter();
+            inputs
+                .find(|input| input.key == key && input.state == TaskState::Succeeded)
+                .cloned()
+        };
+        let input = self.with_inputs(find).await?;
         let input = input
             .ok_or_else(|| Failure::permanent(format!("the dependency {key} has no result")))?;
         let result = input.result.unwrap_or_default();
@@ -482,9 +507,16 @@ impl Failure {
         }
     }
 
+    /// A request to the engine has failed. That is not the fault of the task, so it costs no try
+    /// if the same request can succeed later or in another invocation.
     fn of_engine(error: Error) -> Self {
+        let has_no_calls = error
+            .code()
+            .is_some_and(|code| code.as_str() == NO_CALLS_LEFT);
         if error.is(&ErrorCode::AttemptOver) {
             Self::canceled()
+        } else if has_no_calls || error.is_retryable() {
+            Self::interrupted(error)
         } else {
             Self::transient(error)
         }

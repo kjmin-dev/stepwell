@@ -59,6 +59,7 @@ Every load includes the graph or pool row itself. For a graph, it also includes 
 |---|---|
 | `Report`, `Gone` | All slots, all demand, all owner turns, the reservations, and the `pool_graph` rows of the sender and of every graph with demand or slots |
 | `Configure`, `Resume`, `Stop`, `Timer` | The same, without the row of a sender |
+| `Recover` | All rows |
 
 A pool loads all of its rows because deciding who gets a slot depends on all of them. There are at most 1,000 slots and one demand row per graph and class.
 

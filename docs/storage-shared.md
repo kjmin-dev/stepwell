@@ -59,6 +59,7 @@ After a failover, the old host may be gone without closing its connections, or i
 - PostgreSQL cancels a statement after 30 seconds, and both databases stop waiting for a lock after 10 seconds. If a statement has no answer after 40 seconds, the server therefore gives up the connection. Each statement has this time for itself, so a large submission can take longer. A rollback has 5 seconds. Only migrations wait without a limit.
 - An error that says that the database is read-only counts as a lost connection (`25006` on PostgreSQL; `1290`, `1836`, and `3100` on MySQL).
 - When a connection is lost, the server closes the idle ones too, and does not use those again that are busy at that moment. The next transactions open new connections, which lead to the new primary. Requests get the error `overloaded` in the meantime.
+- A connection that was not used for three minutes is closed. Databases, proxies, and firewalls also close idle connections, and MySQL reports this only when the next statement fails. On MySQL, the server also sets `wait_timeout` to ten minutes for its connections, in case the default of the database is shorter than three.
 - TCP keepalive checks a connection after 30 seconds without traffic, unless the address of the database contains another value.
 
 ## Timers
@@ -81,7 +82,7 @@ Because the main tables already track every graph and pool, shared-database depl
 
 An executor may wait on one server instance while a different instance grants an attempt, so granted attempts are routed through the `dispatch` table:
 
-1. When a transaction assigns a slot to a task, it inserts a `dispatch` row in the same transaction. The row holds everything that the attempt message needs, so a claim reads no other table.
+1. When a transaction assigns a slot to a task, it inserts a `dispatch` row in the same transaction. The row holds everything that the attempt message needs, so a claim reads no other table. When the core repeats the dispatch of an attempt, the existing row stays as it is, so an attempt that was claimed a moment ago is not offered to another executor.
 2. When an executor claims work on a route, the serving instance selects eligible rows with `FOR UPDATE SKIP LOCKED`, ordered by priority class and then by age, and advances `available_at` by 30 seconds on the first claim, doubling that interval on each subsequent claim.
 3. The transaction that admits an executor, ends an unstarted attempt, or supersedes it also deletes the `dispatch` row.
 4. If no executor starts the attempt before `available_at` arrives, the row can be claimed again.
@@ -121,6 +122,7 @@ Once the [core](core.md#settle) decides that a deleted graph is no longer needed
 |---|---|---|
 | Index for ready tasks | Partial index covering only ready tasks | Composite index placing `state` ahead of scheduling columns, since MySQL lacks partial indexes |
 | Insert or update | `ON CONFLICT … DO UPDATE` | `ON DUPLICATE KEY UPDATE` |
+| Insert unless the row exists | `ON CONFLICT … DO NOTHING` | `ON DUPLICATE KEY UPDATE` that changes nothing |
 | Returning changed rows | Omits `RETURNING` so both backends follow the same query flow | Clause not supported |
 | Writing many rows | Arrays with `unnest` | Lists of rows in statements of about 1 MiB, up to 5 MiB in one text; `max_allowed_packet` has to be at least 16 MiB |
 | Reading large values up to a limit | A running sum of the lengths, which are known without reading the values | A recursive query that stops at the limit, because MySQL reads a value to find its length |
@@ -318,7 +320,6 @@ CREATE TABLE demand (
   class    smallint         NOT NULL,
   owner    text COLLATE "C" NOT NULL,
   waiting  integer          NOT NULL,
-  since    bigint           NOT NULL,
   PRIMARY KEY (pool_no, graph_id, class)
 );
 
@@ -556,7 +557,6 @@ CREATE TABLE demand (
   class    smallint     NOT NULL,
   owner    varchar(128) NOT NULL,
   waiting  int          NOT NULL,
-  since    bigint       NOT NULL,
   PRIMARY KEY (pool_no, graph_id, class)
 ) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
 

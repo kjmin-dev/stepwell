@@ -73,7 +73,7 @@ impl Bench {
             graph: GraphRef {
                 namespace: name("n"),
                 id: name(graph),
-                incarnation: NOW,
+                incarnation: self.now,
             },
             pool: name("p"),
             owner: name(graph.split('.').next().unwrap()),
@@ -233,11 +233,26 @@ fn an_owner_with_many_graphs_gets_one_share() {
     }
     bench.configure(8, &[]);
     assert_eq!(bench.slots("b.1").len(), 4);
-    assert_eq!(
-        bench.slots("a.1").len(),
-        4,
-        "the graph that has waited longest comes first"
-    );
+    assert_eq!(bench.slots("a.1").len(), 4, "the oldest graph comes first");
+}
+
+#[test]
+fn the_oldest_graph_of_an_owner_comes_first_even_if_it_waits_again() {
+    let mut bench = Bench::new(1, &[]);
+    bench.wait("a.old", 0, 1);
+    // Its last task will be tried again later, so nothing waits for now.
+    bench.report("a.old", |report| {
+        report.waiting = Vec::new();
+        report.released = vec![(1, Outcome::Transient)];
+    });
+    bench.now += 1;
+    bench.wait("a.new", 0, 100);
+    assert_eq!(bench.slots("a.new"), [2]);
+    bench.now += 1;
+    bench.wait("a.old", 0, 1);
+    bench.finish("a.new", 2, Outcome::Succeeded);
+    assert_eq!(bench.slots("a.old"), [3]);
+    assert_eq!(bench.slots("a.new"), []);
 }
 
 #[test]
@@ -743,6 +758,8 @@ fn a_stopped_pool_ignores_outcomes_from_before_it_was_resumed() {
 fn recovery_keeps_only_the_settings() {
     let mut bench = Bench::new(2, &[(0, 1)]);
     bench.wait("g", 0, 5);
+    // This graph has neither demand nor slots.
+    bench.wait("idle", 0, 0);
     let (pool, classes) = (bench.pool().clone(), bench.rows.classes.clone());
     bench.run(Event::Recover);
     let expected = Rows {

@@ -315,3 +315,104 @@ async fn claims_follow_each_other_without_a_pause() {
     executor.run_until(is_enough.notified()).await.unwrap();
     assert!(fake.elapsed() < seconds(1), "{:?}", fake.elapsed());
 }
+
+/// The answer to the start of an attempt with one input.
+fn started_with_input() -> String {
+    let mut answer: serde_json::Value = serde_json::from_str(&started()).unwrap();
+    answer["inputs"] = 1.into();
+    answer.to_string()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_whose_answer_is_lost_is_repeated() {
+    let starts = Arc::new(AtomicU32::new(0));
+    let count = starts.clone();
+    let (client, fake) = client(move |_, request| {
+        if !request.path.ends_with("/start") {
+            return json(200, ACCEPTED);
+        }
+        match count.fetch_add(1, Ordering::Relaxed) {
+            0 | 1 => Answer::Silence,
+            _ => json(200, &started()),
+        }
+    });
+    let executor = Executor::new(client, "r").handle_fn("k", async |_| Ok(Success::empty()));
+    let processed = executor.process(message()).await;
+    assert_eq!(processed, Processed::Reported { accepted: true });
+    assert_eq!(starts.load(Ordering::Relaxed), 3);
+    assert!(fake.elapsed() < seconds(15), "{:?}", fake.elapsed());
+}
+
+/// Reads inputs while the engine is away from second 1 to `end`. Returns the outcome.
+async fn reads_inputs(end: u64) -> String {
+    let outcome = Arc::new(Mutex::new(String::new()));
+    let reported = outcome.clone();
+    let (client, _) = client(move |now, request| {
+        if (seconds(1)..seconds(end)).contains(&now) {
+            return Answer::Refused;
+        }
+        match request.path.rsplit('/').next() {
+            Some("start") => json(200, &started_with_input()),
+            Some("heartbeat") => json(200, EXTENDED),
+            Some("complete") => {
+                *reported.lock().unwrap() = String::from_utf8(request.body.clone()).unwrap();
+                json(200, ACCEPTED)
+            }
+            _ => json(200, r#"{"inputs":[],"next":null}"#),
+        }
+    });
+    let executor = Executor::new(client, "r").handle_fn("k", async |attempt: stepwell::Attempt| {
+        sleep(seconds(2)).await;
+        attempt.inputs().await?;
+        Ok(Success::empty())
+    });
+    executor.process(message()).await;
+    outcome.lock().unwrap().clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn reading_inputs_survives_an_outage() {
+    for end in [10, 35, 50] {
+        let outcome = reads_inputs(end).await;
+        assert!(outcome.contains("succeeded"), "{end} s: {outcome}");
+    }
+    // The lease ends first. That is not the fault of the task.
+    let outcome = reads_inputs(90).await;
+    assert!(outcome.contains(r#""class":"interrupted""#), "{outcome}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_checkpoint_is_sent_again_if_its_predecessor_may_be_stored() {
+    let saves = Arc::new(Mutex::new(Vec::new()));
+    let sent = saves.clone();
+    let (client, _) = client(move |_, request| {
+        let body = String::from_utf8(request.body.clone()).unwrap();
+        if request.path.ends_with("/start") {
+            return json(200, &started());
+        }
+        if !body.contains("checkpoint") {
+            return json(200, ACCEPTED);
+        }
+        let mut sent = sent.lock().unwrap();
+        sent.push(body);
+        // The engine has stored the first one, but its answer is lost.
+        if sent.len() == 1 {
+            json(400, "a broken answer")
+        } else {
+            json(200, EXTENDED)
+        }
+    });
+    let executor = Executor::new(client, "r").handle_fn("k", async |attempt: stepwell::Attempt| {
+        assert!(attempt.save_checkpoint("job-1").await.is_err());
+        attempt.save_checkpoint(&()).await?;
+        // This time it is certain that the engine has it.
+        attempt.save_checkpoint(&()).await?;
+        Ok(Success::empty())
+    });
+    let processed = executor.process(message()).await;
+    assert_eq!(processed, Processed::Reported { accepted: true });
+    let saves = saves.lock().unwrap();
+    assert_eq!(saves.len(), 2);
+    let expected = r#""checkpoint":{"number":5,"value":null}"#;
+    assert!(saves[1].contains(expected), "{}", saves[1]);
+}

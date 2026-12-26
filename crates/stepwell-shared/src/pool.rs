@@ -41,13 +41,12 @@ pub(crate) fn queries(no: i64, graphs: Option<&[Name]>) -> Vec<Query<'_, Rows>> 
             },
         ),
         Query::new(
-            "SELECT graph_id, class, owner, waiting, since FROM demand WHERE pool_no = $1",
+            "SELECT graph_id, class, owner, waiting FROM demand WHERE pool_no = $1",
             vec![no.into()],
             |row, rows| {
                 let value = DemandRow {
                     owner: name(row, 2, "demand.owner")?,
                     waiting: number(row, 3, "demand.waiting")?,
-                    since: int(row, 4, "demand.since")?,
                 };
                 rows.demand
                     .insert((name(row, 0, "demand.graph_id")?, class(row, 1)?), value);
@@ -145,7 +144,7 @@ impl Machine for Pool {
     fn queries(no: i64, loads: &[Load]) -> Vec<Query<'_, Rows>> {
         loads
             .iter()
-            .flat_map(|Load::Everything { graphs }| queries(no, Some(graphs)))
+            .flat_map(|Load::Everything { graphs }| queries(no, graphs.as_deref()))
             .collect()
     }
 
@@ -178,7 +177,6 @@ impl Machine for Pool {
                     (*class).into(),
                     row.owner.as_str().into(),
                     row.waiting.into(),
-                    row.since.into(),
                 ],
             ),
             Change::DeleteDemand(graph, class) => {

@@ -453,6 +453,7 @@ impl Data<Pool> for PoolData {
     fn load(&self, loads: &[pool::Load]) -> PoolData {
         let mut rows = self.clone();
         for pool::Load::Everything { graphs } in loads {
+            let Some(graphs) = graphs else { continue };
             rows.graphs.retain(|id, _| {
                 graphs.contains(id)
                     || self.demand.keys().any(|(graph, _)| graph == id)

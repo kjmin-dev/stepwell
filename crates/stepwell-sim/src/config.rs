@@ -1,6 +1,6 @@
 //! What happens in a run, derived from a seed.
 
-use stepwell_core::constants::FOLLOW_UP_BYTES;
+use stepwell_core::constants::{FOLLOW_UP_BYTES, RESOLVE_BATCH};
 
 use crate::rng::Rng;
 
@@ -69,6 +69,8 @@ pub struct Config {
     pub timer_rows: u32,
     /// Bytes of reused results after which follow-ups move to the next transaction.
     pub follow_up_bytes: usize,
+    /// Tasks that are resolved with one load.
+    pub resolve_batch: usize,
     /// How long a unit collects events before it handles them together.
     pub collect_ms: i64,
     /// Probabilities of faults.
@@ -118,6 +120,11 @@ impl Config {
             faults,
             timer_rows: if rng.chance(50) { 1 } else { 1_000 },
             cancel_at_end: !exact && rng.chance(20),
+            resolve_batch: if rng.chance(50) {
+                1 + rng.below(5)
+            } else {
+                RESOLVE_BATCH
+            },
             waits: if rng.chance(30) {
                 u32::try_from(rng.below(60)).unwrap_or(0)
             } else {
@@ -161,6 +168,7 @@ impl Config {
         with(&|c| c.follow_up_rows = 1_000);
         with(&|c| c.timer_rows = 1_000);
         with(&|c| c.follow_up_bytes = FOLLOW_UP_BYTES);
+        with(&|c| c.resolve_batch = RESOLVE_BATCH);
         with(&|c| c.faults.loss = 0);
         with(&|c| c.faults.repeat = 0);
         with(&|c| c.faults.delay = 0);

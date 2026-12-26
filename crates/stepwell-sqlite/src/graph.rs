@@ -2,7 +2,7 @@
 
 use stepwell_core::graph::{Change, Dispatch, Load, Rows};
 use stepwell_core::message::GraphRef;
-use stepwell_core::model::{GraphSlotRow, Outcome, TaskRow, TaskState};
+use stepwell_core::model::{GraphSlotRow, GraphState, Outcome, TaskRow, TaskState};
 use stepwell_core::{Bytes, Millis, Name};
 
 use crate::rows::{
@@ -623,6 +623,17 @@ fn update_task<C: Connection>(db: &C, row: &TaskRow, timer: bool) -> Result<(), 
 /// Fails if the statement fails.
 pub fn incarnation<C: Connection>(db: &C) -> Result<Option<Millis>, Error<C::Error>> {
     read_int(db, "SELECT max(incarnation) FROM graph", &[])
+}
+
+/// The incarnation of the graph, if its deletion has begun and it still has rows. The host may have
+/// stopped before it [told the catalog](crate::catalog::hide_graph).
+///
+/// # Errors
+///
+/// Fails if the statement fails.
+pub fn deleting<C: Connection>(db: &C) -> Result<Option<Millis>, Error<C::Error>> {
+    let sql = "SELECT max(incarnation) FROM graph WHERE state = ?1";
+    read_int(db, sql, &[(GraphState::Deleting as i64).into()])
 }
 
 /// The incarnation of a graph whose events were being pushed when the host stopped. A host that is
