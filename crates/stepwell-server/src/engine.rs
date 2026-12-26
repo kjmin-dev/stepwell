@@ -91,7 +91,11 @@ pub struct Engine {
     active: AtomicUsize,
     idle: Notify,
     is_ready: AtomicBool,
-    stop: watch::Sender<bool>,
+    /// When the engine has started to stop.
+    stop: watch::Sender<Option<tokio::time::Instant>>,
+    /// Lets the next transaction panic.
+    #[cfg(test)]
+    panics: AtomicBool,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -190,7 +194,9 @@ impl Engine {
             active: AtomicUsize::new(0),
             idle: Notify::new(),
             is_ready: AtomicBool::new(false),
-            stop: watch::Sender::new(false),
+            stop: watch::Sender::new(None),
+            #[cfg(test)]
+            panics: AtomicBool::new(false),
         }))
     }
 
@@ -219,19 +225,28 @@ impl Engine {
 
     /// Whether the engine is stopping.
     pub fn is_stopping(&self) -> bool {
-        *self.stop.borrow()
+        self.stop.borrow().is_some()
     }
 
     /// Resolves when the engine starts to stop.
     pub async fn stopped(&self) {
         let mut stop = self.stop.subscribe();
         // An error means that the engine is gone, which is the same for the caller.
-        let _ = stop.wait_for(|stopping| *stopping).await;
+        let _ = stop.wait_for(Option::is_some).await;
+    }
+
+    /// Resolves some time after the engine has started to stop.
+    pub async fn stopped_for(&self, time: Duration) {
+        self.stopped().await;
+        let stopped_at = *self.stop.borrow();
+        if let Some(at) = stopped_at {
+            tokio::time::sleep_until(at + time).await;
+        }
     }
 
     /// Ends waiting requests and waits until all work is done.
     pub async fn shut_down(&self, time: Duration) {
-        self.stop.send_replace(true);
+        self.stop.send_replace(Some(tokio::time::Instant::now()));
         let finished = async {
             loop {
                 let idle = self.idle.notified();
