@@ -46,6 +46,7 @@ After each step, the simulator checks the [invariants](design.md#invariants) and
 - `open_tasks` and `deps_left` agree with the task states.
 - A `granted` or `running` task has a current attempt in the same state, a slot in use, and a timer.
 - A slot in use belongs to a current attempt or has a `wake_at`.
+- A task with a delay becomes ready when it is over, and not before. A new delay counts from the same moment.
 - `tries` and `attempts` of a task agree with its attempts and stay within `max_tries` and `max_attempts`.
 - An executor that starts an attempt gets the newest checkpoint of its generation that the engine has confirmed.
 - A `canceled` graph has at least one `canceled` task, because a graph without open tasks settles.
@@ -91,6 +92,8 @@ In half of the runs, executors compute their results from the payload and inputs
 | Accept a grant of any age | Simulation |
 | Run a task again if its result is beyond `FOLLOW_UP_BYTES` | Unit test |
 | Ignore the incarnation in the pool | Simulation |
+| Ignore the delay of a task | Simulation |
+| Start the delay of a task again when it changes | Simulation |
 | Ignore `max_attempts` | Simulation |
 | Bring back an older checkpoint | Simulation |
 | Use the checkpoint of an earlier generation | Simulation |

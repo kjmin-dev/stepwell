@@ -42,6 +42,8 @@ const errors = [
   ["look after a job only when its time is over", `${graph}/attempt.rs`, "let end = if now < last { last } else { deadline };", "let end = deadline.max(last);"],
   ["give up attempts whose lease ended while the engine was away", `${graph}/attempt.rs`, "if was_away && !is_over {", "if false && was_away && !is_over {"],
   ["count a time that ended while the engine was away as a try", `${graph}/attempt.rs`, "let (class, message) = if was_away {", "let (class, message) = if false {"],
+  ["ignore the delay of a task", `${graph}/machine.rs`, "let Some(delay) = row.delay_ms else {", "let Some(delay) = row.delay_ms.filter(|_| false) else {"],
+  ["start the delay of a task again when it changes", `${graph}/amend.rs`, "let wake_at = task.wake_at.map(|at| at + difference);", "let wake_at = task.wake_at.map(|_| self.now() + spec.delay_ms.unwrap_or(0) + 0 * difference);"],
   ["ignore max_attempts", `${graph}/attempt.rs`, "if is_final || attempts >= task.max_attempts {", "if is_final {"],
   ["count an interruption as a try", `${graph}/attempt.rs`, "task.tries += u32::from(class.is_try());", "task.tries += u32::from(class.is_try() || class == Outcome::Interrupted);"],
   ["handle a due task without its attempt", `${graph}/machine.rs`, "&& has_attempt(task))", "&& (true || has_attempt(task)))"],

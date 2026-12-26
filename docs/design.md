@@ -149,7 +149,7 @@ Canceling a graph moves every task that has not yet finished to `canceled`.
 | `ready` | Waiting for a pool slot | The graph assigns it a slot |
 | `granted` | Slot assigned and attempt dispatched to executors, or waiting for a [job outside](protocol.md#jobs-outside) | An executor starts, or five minutes pass without a start. For a job outside, only its time limit ends this state |
 | `running` | An executor has started the attempt | The executor reports an outcome, or the lease expires |
-| `retry_wait` | Waiting for backoff before the next attempt | The retry delay elapses |
+| `retry_wait` | Waiting for its [delay](protocol.md#delays) before the first attempt, or for the backoff before the next one | The delay elapses |
 | `succeeded` | A result was accepted | An amendment changes the task or something it depends on, or reruns it |
 | `failed` | Tries or the 1,000 attempts were exhausted, or the error is permanent | An amendment changes the task or something it depends on, or reruns it |
 | `skipped` | An upstream dependency did not succeed | An amendment changes the task or something it depends on, or reruns it |

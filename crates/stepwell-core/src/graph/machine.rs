@@ -812,6 +812,17 @@ impl Graph {
         }
     }
 
+    /// Starts a generation whose dependencies have finished.
+    pub(super) fn begin(&mut self, task: u32) {
+        let now = self.now();
+        let row = self.work.task_mut(task);
+        let Some(delay) = row.delay_ms else {
+            return self.become_ready(task);
+        };
+        row.state = TaskState::RetryWait;
+        row.wake_at = Some(now + delay);
+    }
+
     pub(super) fn become_ready(&mut self, task: u32) {
         let now = self.now();
         let row = self.work.task_mut(task);
@@ -944,7 +955,7 @@ impl Graph {
                 continue;
             }
             self.work.task_mut(*no).inputs_hash = Some(inputs);
-            self.become_ready(*no);
+            self.begin(*no);
         }
     }
 
@@ -968,7 +979,7 @@ impl Graph {
             self.work.task_mut(*no).inputs_hash = Some(*inputs);
             match body {
                 Some(body) => self.finish(*no, TaskState::Succeeded, "task.succeeded", body),
-                None => self.become_ready(*no),
+                None => self.begin(*no),
             }
         }
     }

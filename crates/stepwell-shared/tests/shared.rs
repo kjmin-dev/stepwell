@@ -207,6 +207,7 @@ async fn a_database_of_the_first_version_is_upgraded_with_its_rows() {
         let first = [
             "ALTER TABLE pool DROP COLUMN rate_slots, DROP COLUMN rate_ms, DROP COLUMN rate_until",
             "DROP TABLE pool_rate",
+            "ALTER TABLE task DROP COLUMN delay_ms",
             "DELETE FROM migration WHERE version = 2",
             "UPDATE meta SET schema_version = 1",
         ];
@@ -216,11 +217,11 @@ async fn a_database_of_the_first_version_is_upgraded_with_its_rows() {
         let shared = Shared::new(&options).unwrap();
         let error = shared.check().await.unwrap_err();
         assert!(matches!(&error, Error::Unsuitable(text) if text.contains("migrate")));
-        assert_eq!(migrate(&options).await.unwrap(), 2, "{server}");
+        assert_eq!(migrate(&options).await.unwrap(), 3, "{server}");
         // An interruption can separate a step of MySQL from the row that records it.
         if !server.starts_with("postgres") {
             execute(&options.url, "DELETE FROM migration WHERE version = 2").await;
-            assert_eq!(migrate(&options).await.unwrap(), 2, "{server}");
+            assert_eq!(migrate(&options).await.unwrap(), 3, "{server}");
         }
         shared.check().await.unwrap();
         assert_eq!(shared.pool(&id).await.unwrap(), before);
@@ -315,6 +316,7 @@ async fn many_large_payloads_change_in_one_transaction() {
                 class: 0,
                 max_tries: 1,
                 max_attempts: 50,
+                delay_ms: None,
                 after: Vec::new(),
                 payload: vec![byte; 64 << 10].into(),
                 known: None,

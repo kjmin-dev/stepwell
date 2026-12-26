@@ -132,6 +132,7 @@ tables! { ALL;
         inputs_hash: Option<Hash>,
         result_hash: Option<Hash>,
         result_digest: Option<Hash>,
+        delay_ms: Option<Millis>,
     }
 
     /// Payloads, results, errors, and checkpoints of tasks.

@@ -97,15 +97,15 @@ part! {
 }
 
 record! { TaskRow in task {
-    task_no, task_key, kind, pool_id, class, max_tries, max_attempts, spec_hash, generation, state,
-    deps_left, tries, attempts, last_attempt, ready_at, wake_at, inputs_hash, result_hash,
-    result_digest,
+    task_no, task_key, kind, pool_id, class, max_tries, max_attempts, delay_ms, spec_hash,
+    generation, state, deps_left, tries, attempts, last_attempt, ready_at, wake_at, inputs_hash,
+    result_hash, result_digest,
 } }
 
 part! {
     /// What an amendment changes in the row of a task.
     TaskDefinition of TaskRow in task {
-        task_no, kind, pool_id, class, max_tries, max_attempts, spec_hash,
+        task_no, kind, pool_id, class, max_tries, max_attempts, delay_ms, spec_hash,
     }
 }
 

@@ -1,0 +1,13 @@
+{
+  "owner": "user-42",
+  "tasks": [
+    {
+      "key": "reminder",
+      "kind": "send",
+      "pool": "mail",
+      "class": 5,
+      "delay_ms": 86400000,
+      "payload": { "to": "user-42" }
+    }
+  ]
+}

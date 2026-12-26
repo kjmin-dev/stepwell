@@ -225,6 +225,95 @@ pub(crate) fn pool(memory: &Memory, unit: &UnitId) -> Result<(), String> {
     Ok(())
 }
 
+/// The delays of the tasks of a graph.
+#[derive(Debug, Default)]
+pub(crate) struct Delays {
+    /// The time at which the dependencies of each task had finished, and its delay, for each
+    /// generation in each incarnation of the graph.
+    waiting: BTreeMap<(i64, u32, u32), (i64, i64)>,
+}
+
+impl Delays {
+    /// The tasks that waited when a backup was made.
+    pub fn restored(data: &GraphData) -> Self {
+        let created_at = data.graph.as_ref().map_or(0, |graph| graph.created_at);
+        let waiting = data.tasks.values().filter(|task| task.is_delayed());
+        let waiting = waiting.filter_map(|task| {
+            let key = (created_at, task.task_no, task.generation);
+            let delay = task.delay_ms.unwrap_or(0);
+            Some((key, (task.wake_at? - delay, delay)))
+        });
+        Self {
+            waiting: waiting.collect(),
+        }
+    }
+
+    /// Checks that no task becomes ready before its delay is over, and that the timer of a task
+    /// that waits comes at this moment.
+    pub fn check(
+        &mut self,
+        memory: &Memory,
+        unit: &UnitId,
+        now: i64,
+    ) -> Result<Vec<&'static str>, String> {
+        let mut seen = Vec::new();
+        let Some((data, graph)) = memory
+            .graphs
+            .get(unit)
+            .and_then(|data| Some((data, data.graph.as_ref()?)))
+        else {
+            return Ok(seen);
+        };
+        for task in data.tasks.values() {
+            let key = (graph.created_at, task.task_no, task.generation);
+            if task.is_delayed() {
+                let delay = task
+                    .delay_ms
+                    // An amendment can remove the delay. The timer then follows at once.
+                    .or_else(|| self.waiting.contains_key(&key).then_some(0));
+                let delay = delay.ok_or_else(|| format!("{} waits for nothing", task.task_key))?;
+                let (began_at, before) = *self.waiting.entry(key).or_insert((now, delay));
+                if delay != before {
+                    seen.push("delay changed");
+                    self.waiting.insert(key, (began_at, delay));
+                }
+                if task.wake_at != Some(began_at + delay) {
+                    return Err(format!(
+                        "{} waits until {:?} instead of {began_at} + {delay}",
+                        task.task_key, task.wake_at
+                    ));
+                }
+                continue;
+            }
+            let Some(ready_at) = task.ready_at else {
+                continue;
+            };
+            match self.waiting.get(&key) {
+                Some((began_at, delay)) if ready_at == now => {
+                    seen.push("delayed");
+                    // The transaction that made it ready may also have changed the delay.
+                    let delay = task.delay_ms.unwrap_or(0).min(*delay);
+                    if ready_at < began_at + delay {
+                        return Err(format!(
+                            "{} was ready at {ready_at} instead of {began_at} + {delay}",
+                            task.task_key
+                        ));
+                    }
+                }
+                // This generation has just become ready.
+                None if ready_at == now
+                    && task.delay_ms.is_some()
+                    && graph.revision == task.generation =>
+                {
+                    return Err(format!("{} did not wait for its delay", task.task_key));
+                }
+                _ => {}
+            }
+        }
+        Ok(seen)
+    }
+}
+
 /// When a pool granted its slots.
 #[derive(Debug, Default)]
 pub(crate) struct Grants {

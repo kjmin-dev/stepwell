@@ -144,7 +144,7 @@ fn a_report_reads_only_as_many_ready_tasks_as_it_counts() {
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
              INSERT INTO task SELECT i, 't' || i, 'k', CASE i % 5 WHEN 0 THEN 'a' WHEN 1 THEN 'z' \
              ELSE 'p' END, CASE i % 5 WHEN 2 THEN 2 WHEN 3 THEN 5 WHEN 4 THEN 9 ELSE 0 END, \
-             5, 50, x'01', 1, 1, 0, 0, 0, NULL, 1, NULL, NULL, NULL, NULL FROM n",
+             5, 50, x'01', 1, 1, 0, 0, 0, NULL, 1, NULL, NULL, NULL, NULL, NULL FROM n",
             [tasks],
         )
         .unwrap();

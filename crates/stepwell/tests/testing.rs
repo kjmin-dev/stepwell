@@ -566,6 +566,43 @@ async fn a_pool_with_a_rate_starts_a_few_attempts_per_period() {
     assert!(error.is(&ErrorCode::InvalidRequest));
 }
 
+#[tokio::test]
+async fn a_task_can_start_some_time_after_its_dependencies() {
+    let day = Duration::from_hours(24);
+    let engine = Engine::new().pool("work", &Pool::new("work", 1));
+    let client = engine.client();
+    let executor =
+        Executor::new(engine.client(), "work").handle_fn("send", async |_| Ok(Success::empty()));
+    let graph = Graph::new("o")
+        .task(Task::new("invoice", "send", "work"))
+        .task(
+            Task::new("reminder", "send", "work")
+                .after("invoice")
+                .delay(day),
+        );
+    client.submit("g", &graph).await.unwrap();
+    assert!(engine.run_until_settled(&executor).await);
+    let status = client.graph("g").await.unwrap();
+    let took = status.settled_at.unwrap() - status.created_at;
+    assert!((86_400_000..86_401_000).contains(&took), "{took} ms");
+    let task = client.task("g", "reminder").await.unwrap();
+    assert_eq!(task.delay_ms, Some(86_400_000));
+    let events = client.events("g", 0, Duration::ZERO).await.unwrap().events;
+    let timing = events.iter().find_map(|event| match event.kind() {
+        EventKind::Succeeded {
+            task: "reminder",
+            timing,
+            ..
+        } => timing,
+        _ => None,
+    });
+    assert_eq!(
+        timing.unwrap().wait_ms,
+        0,
+        "the delay does not count as waiting"
+    );
+}
+
 /// A service that works on jobs for ten minutes and counts how many run at the same time.
 #[derive(Default)]
 struct Outside {

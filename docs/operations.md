@@ -111,7 +111,7 @@ Graph and task names are never used as labels. Gauges are read from storage at m
 | `ready` | The pool: its state, `working`, `used`, and whether more urgent classes are using all slots, the owner has reached `max_per_owner`, or the pool has used up its `rate` |
 | `granted` | The executors on the route; they are not starting attempts. A task whose last attempts are `waited` waits for a job outside |
 | `running` | The task's `history`. Long attempts are normal up to `max_attempt_ms` |
-| `retry_wait` | The task's `history` for the error classes |
+| `retry_wait` | The task's `history` for the error classes. A task without attempts waits for its `delay_ms` |
 | `blocked` only | A bug. Report it with the output of `GET …/tasks` |
 
 **A graph is not deleted.** Its last events have not been acknowledged. Compare `last_seq` and `acked_seq`.

@@ -64,6 +64,7 @@ fn types() -> BTreeMap<&'static str, Check> {
         ("pool.tripped.response", check::<PoolView>),
         ("pools.response", check::<PoolList>),
         ("start.response", check::<Started>),
+        ("submit.delay.request", check::<Submission>),
         ("submit.minimal.request", check::<Submission>),
         ("submit.request", check::<Submission>),
         ("submit.response", check::<Applied>),

@@ -6,6 +6,7 @@ This project follows [semantic versioning](https://semver.org). [ROADMAP.md](ROA
 
 The databases get a new version of the schema. The server and the Worker migrate SQLite on their own. With PostgreSQL or MySQL, run `stepwell-server migrate` before the new version starts. An engine of version 0.1.0 can still use the databases afterwards.
 
+- Tasks can start some time after their dependencies have finished
 - Pools can have a rate, a limit for the number of attempts that start in a period
 - A graph whose database does not answer no longer collects the slots of a pool
 - Attempts and jobs at other services survive when the engine was away for longer than their lease

@@ -260,6 +260,8 @@ pub struct TaskRow {
     pub max_tries: u32,
     /// Started attempts before the task fails.
     pub max_attempts: u32,
+    /// Time between the end of the last dependency and the moment when the task becomes ready.
+    pub delay_ms: Option<Millis>,
     /// Hash of the definition.
     pub spec_hash: Hash,
     /// Revision that last made the task run.
@@ -284,6 +286,13 @@ pub struct TaskRow {
     pub result_hash: Option<Hash>,
     /// Digest of the stored result.
     pub result_digest: Option<Hash>,
+}
+
+impl TaskRow {
+    /// Whether the task waits for its delay. A task that waits for a retry was ready before.
+    pub fn is_delayed(&self) -> bool {
+        self.state == TaskState::RetryWait && self.ready_at.is_none()
+    }
 }
 
 /// Payload, result and error of a task.

@@ -46,6 +46,8 @@ pub struct TaskSpec {
     pub max_tries: u32,
     /// Started attempts before the task fails.
     pub max_attempts: u32,
+    /// How long each generation waits after its last dependency has finished.
+    pub delay_ms: Option<Millis>,
     /// Dependencies in any order.
     pub after: Vec<Dependency>,
     /// The exact JSON bytes.

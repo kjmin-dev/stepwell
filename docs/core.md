@@ -143,6 +143,8 @@ The transitions below refer to these steps by name.
 
 **become ready(task).** Sets the state to `ready`, clears `wake_at`, sets `ready_at` to `now` if it is null, and runs touch(pool, now).
 
+**begin(task).** Starts a generation whose dependencies have finished. Without a `delay_ms`, the task becomes ready. With one, it becomes `retry_wait` with `wake_at = now + delay_ms`, and becomes ready when that time comes. `ready_at` stays null until then, which tells this wait apart from the wait for a retry. The pool does not hear of the task before.
+
 **finish(task, state).** Runs once for each generation of a task:
 
 1. If the task was `ready`, touch(pool, later).
@@ -165,10 +167,10 @@ A submission is an amendment of an empty graph with revision 0. Both follow the 
 2. **Recognize a repeated request.** The `revision` table stores the request hash for each revision. If `base_revision + 1` exists and matches this request's hash, reply with the current revision and `replayed: true`. If it exists with a different hash, or if `base_revision` is higher than the current revision, reply `revision_conflict`. For a submission, `base_revision` is 0 and the error is `graph_exists`. Otherwise, if the graph is `canceled`, reply `graph_canceled`.
 3. **Validate the resulting graph.** Every removed or rerun key exists, no key appears twice in `put` or in both `put` and `remove`, every dependency exists, there is no cycle, and the [limits](protocol.md#limits) hold. The host has already checked that the pools and the sink exist.
 4. **Remove tasks.** For each removed task, supersede the current attempt, touch the pool if the task was `ready`, and delete the task's rows in `task`, `task_body`, `edge`, and `attempt`.
-5. **Store new and changed tasks.** A new task gets the next `task_no`. If a `ready` task changes its pool or class, touch both pools now. An attempt that is already granted or running keeps the slot it has.
+5. **Store new and changed tasks.** A new task gets the next `task_no`. If a `ready` task changes its pool or class, touch both pools now. If a task waits for its delay and the delay changes, move its `wake_at` by the difference, so that the new delay counts from the same moment. An attempt that is already granted or running keeps the slot it has.
 6. **Find the affected tasks.** These are all new tasks, all tasks whose `spec_hash` changed, all tasks in `rerun`, and every task that depends on any of them directly or indirectly.
 7. **Reset the affected tasks.** For each affected task, supersede the current attempt and touch the pool if the task was `ready`. Then set `state = blocked`, `generation` to the new revision, `tries = 0`, and `attempts = 0`, and clear `ready_at`, `wake_at`, and `inputs_hash`. For tasks in `rerun`, also clear `result_hash`.
-8. **Count dependencies.** For each affected task, set `deps_left` to the number of unfinished dependencies. If it is zero, [resolve](#resolve) the task, in `task_no` order. A task without any dependency becomes `ready` in the same step.
+8. **Count dependencies.** For each affected task, set `deps_left` to the number of unfinished dependencies. If it is zero, [resolve](#resolve) the task, in `task_no` order. A task without any dependency [begins](#shared-steps) in the same step.
 9. Increase `revision`, store the request hash, set the graph to `active`, clear `settled_at`, and recompute `open_tasks`.
 
 A task in `put` can carry a [result from before](protocol.md#results-from-before). If the task is new or its `spec_hash` changes, step 5 stores the result with its digest and sets `result_hash` to the `inputs_hash` that came with it. [Resolve](#resolve) then treats it like any other stored result. Otherwise, it is ignored.
@@ -184,7 +186,7 @@ This step runs when a task's last dependency has finished, loading the state and
 | The task is no longer `blocked`, or `deps_left` is not zero | Nothing |
 | A dependency with the condition `succeeded` did not succeed | finish(`skipped`). The event names the first such dependency in key order |
 | `inputs_hash` equals `result_hash` | finish(`succeeded`) with the stored result and `reused: true` |
-| Otherwise | Store `inputs_hash`; the task becomes ready |
+| Otherwise | Store `inputs_hash` and [begin](#shared-steps) the task |
 
 Many tasks can reuse a result at once, and each result is read from storage and written into an event. The core therefore compares the hashes first and then loads the results of the matching tasks only, in `task_no` order. A task whose turn comes after `FOLLOW_UP_BYTES` of results were reused in this transaction does not change and is resolved again in the next one. The last result may exceed the limit, so every transaction finishes at least one task.
 
@@ -516,8 +518,8 @@ All hashes in the table are SHA-256 over a field list. The digest of a result is
 |---|---|
 | `spec_hash` | `stepwell.spec.1`, kind, payload bytes, then for each dependency in key order: key, condition code |
 | `inputs_hash` | `stepwell.inputs.1`, the 33 bytes of `spec_hash`, then for each dependency in key order: key, state code, result digest or missing |
-| Request hash of a submission | `stepwell.submit.1`, owner, sink or missing, `retain_ms`, then for each task in order: key, pool, class, `max_tries`, `max_attempts`, `spec_hash`, and the fields of `known` |
-| Request hash of an amendment | `stepwell.amend.1`, `base_revision`, then for each task in `put`: `put`, key, pool, class, `max_tries`, `max_attempts`, `spec_hash`, and the fields of `known`; for each key in `remove`: `remove`, key; for each key in `rerun`: `rerun`, key |
+| Request hash of a submission | `stepwell.submit.1`, owner, sink or missing, `retain_ms`, then for each task in order: key, pool, class, `max_tries`, `max_attempts`, `spec_hash`, then `delay` and `delay_ms` if it has a delay, and the fields of `known` |
+| Request hash of an amendment | `stepwell.amend.1`, `base_revision`, then for each task in `put`: `put` and the fields of a task as in a submission; for each key in `remove`: `remove`, key; for each key in `rerun`: `rerun`, key |
 
 The fields of `known` are `known`, the SHA-256 of the exact bytes of the result, its digest, and its `inputs_hash`, the last three with 33 bytes each. They are left out if the task has no result from before.
 
@@ -556,6 +558,7 @@ The field list of the first row, before hashing:
 | `inputs_hash` of B | `page-1/render` succeeded with the digest above | `017e2e560818da3ad6c9fe97a346b402b663eaa685931a9747538528d0e7979479` |
 | `inputs_hash` of B | `page-1/render` failed | `014baeaeed7438e91608bbd58a155383630c5c5bfecdaa0252965446c1efa371e4` |
 | Submission | Owner `user-42`, sink `app`, `retain_ms` 604800000, then task A `page-1/render` in pool `render-api` and task B `book` in pool `cpu`, both with class 2, `max_tries` 5, and `max_attempts` 50 | `01f9dc1ac7320ba89eb56dfb756f2103a2d80e95407b9f576ba14a9b995d82342f` |
+| The same submission | Task A has a `delay_ms` of 60000 | `0170b911753ef485c97a17809fe240f2bebbd7e03c30ef59466bbd55db852a5529` |
 | Amendment | `base_revision` 1, `put` of task A with class 0, `rerun` of `book` | `0101dadbe713579b31477ee9238483a15f30b5501aa1c8486848ea6c71078bff0b` |
 
 The run token for namespace `press`, graph `book-9`, incarnation 1798243200000, task `page-1/render`, and attempt 311, signed with key 1, whose 32 bytes are `00 01 02 … 1f`:
