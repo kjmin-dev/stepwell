@@ -132,7 +132,7 @@ An object has one alarm. An alarm that is too early does no harm, and leaving it
 
 A cron trigger runs once per minute and calls all 16 catalog objects. Each one wakes at most 500 units whose `check_at` has passed, 20 at a time, and stores the new times. If more are due, it continues in the next minute. [storage-sqlite.md](storage-sqlite.md#catalog-database) describes the entries.
 
-The sweep is independent of alarms on purpose. It repairs a graph whose alarm was lost, whatever the reason.
+The sweep is independent of alarms on purpose. It repairs a graph whose alarm was lost, whatever the reason. An object that still has the time of an alarm in its storage does not rely on it if the alarm is more than two and a half minutes late, and sets a new one. The runtime can delay an alarm by a minute, and its [retries](https://developers.cloudflare.com/durable-objects/api/alarms/) end after about two minutes.
 
 ## Executors
 
