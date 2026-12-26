@@ -27,7 +27,12 @@ const REPORT_FOR: Duration = Duration::from_mins(10);
 const SAVE_FOR: Duration = Duration::from_mins(5);
 /// Time for which the start of an attempt is repeated.
 const START_FOR: Duration = Duration::from_secs(20);
-/// Longest time for the answer to a heartbeat.
+/// Longest time for one answer to a start. An answer that got lost must leave time for further
+/// tries, because the engine may already count the attempt as running.
+const START_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time for which reading inputs is repeated. The attempt always ends earlier.
+const INPUTS_FOR: Duration = Duration::from_hours(24);
+/// Longest time for the answer to a request of a running attempt, except for its report.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shortest pause after a heartbeat that failed. The longest one is twice as long.
 const HEARTBEAT_RETRY: Duration = Duration::from_secs(1);
@@ -86,6 +91,7 @@ struct Session<T> {
     client: Client<T>,
     message: AttemptMessage,
     executor: String,
+    lease: Arc<Mutex<LeaseTimes>>,
 }
 
 impl<T> Clone for Session<T> {
@@ -94,6 +100,7 @@ impl<T> Clone for Session<T> {
             client: self.client.clone(),
             message: self.message.clone(),
             executor: self.executor.clone(),
+            lease: self.lease.clone(),
         }
     }
 }
@@ -116,9 +123,10 @@ impl<T: Transport> Session<T> {
     }
 
     async fn start(&self) -> Result<Started, Error> {
-        let request = self
+        let mut request = self
             .client
             .request("POST", self.path("start"), Some(&self.body()))?;
+        request.timeout = START_TIMEOUT;
         let response = self.client.send(request, START_FOR).await?;
         Ok(serde_json::from_slice(&response.body)?)
     }
@@ -172,8 +180,14 @@ impl<T: Transport> Port for Session<T> {
             };
             let path = self.path("heartbeat");
             let mut request = self.client.request("POST", path, Some(&body))?;
-            request.timeout = Duration::from_secs(10);
-            self.client.send(request, SAVE_FOR).await.map(drop)
+            request.timeout = HEARTBEAT_TIMEOUT;
+            let sent = self.client.0.transport.elapsed();
+            let response = self.client.send(request, SAVE_FOR).await?;
+            // The engine has extended the lease, so the next heartbeat can wait.
+            if let Ok(answer) = serde_json::from_slice::<Lease>(&response.body) {
+                lock(&self.lease).extend(sent, answer);
+            }
+            Ok(())
         })
     }
 
@@ -189,11 +203,12 @@ impl<T: Transport> Port for Session<T> {
                 encode(&self.executor),
             );
             let mut request = self.client.request::<()>("GET", path, None)?;
+            request.timeout = HEARTBEAT_TIMEOUT;
             let token = self.message.token.clone();
             request
                 .headers
                 .push((stepwell_protocol::RUN_TOKEN_HEADER, token));
-            let response = self.client.send(request, START_FOR).await?;
+            let response = self.client.send(request, INPUTS_FOR).await?;
             Ok(serde_json::from_slice(&response.body)?)
         })
     }
@@ -367,6 +382,7 @@ impl<T: Transport> Executor<T> {
             client: self.0.client.clone(),
             message: message.clone(),
             executor: format!("{:016x}{:016x}", random(), random()),
+            lease: Arc::default(),
         };
         let sent = transport.elapsed();
         let started = match session.start().await {
@@ -382,21 +398,20 @@ impl<T: Transport> Executor<T> {
             }
         };
         let (cancel, over) = Signal::new();
-        let lease = LeaseTimes::new(sent, started.lease_ms, started.remaining_ms);
-        let lease = Mutex::new(lease);
+        *lock(&session.lease) = LeaseTimes::new(sent, started.lease_ms, started.remaining_ms);
         let interval = Duration::from_millis(u64::try_from(started.heartbeat_ms).unwrap_or(20_000));
         let attempt = Attempt::new(message, started, over, Box::new(session.clone()));
         let result = {
             // A handler can panic before it returns its future.
             let work = async { handler.run(&attempt).await };
             let work = pin!(AssertUnwindSafe(work).catch_unwind());
-            let watch = pin!(keep_alive(&session, &lease, interval, stop));
+            let watch = pin!(keep_alive(&session, interval, stop));
             match select(work, watch).await {
                 Either::Left((result, _)) => result,
                 Either::Right((reason, work)) => {
                     tracing::info!(?attempt, reason, "the attempt was canceled");
                     let _ = cancel.send(());
-                    let LeaseTimes { lease_end, end, .. } = *lock(&lease);
+                    let LeaseTimes { lease_end, end, .. } = *lock(&session.lease);
                     let left = end.min(lease_end).saturating_sub(transport.elapsed());
                     let failure = if end <= lease_end && left <= GRACE && !stop.is_set() {
                         Failure::timeout()
@@ -487,7 +502,7 @@ fn failed(failure: &Failure) -> Outcome {
 }
 
 /// Until when an executor may work, by its own clock.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct LeaseTimes {
     /// When the last successful request was sent.
     sent: Duration,
@@ -506,6 +521,13 @@ impl LeaseTimes {
         }
     }
 
+    /// Applies the answer to a heartbeat or a saved checkpoint, which can overtake each other.
+    fn extend(&mut self, sent: Duration, answer: Lease) {
+        if sent >= self.sent {
+            *self = Self::new(sent, answer.lease_ms, answer.remaining_ms);
+        }
+    }
+
     /// When another executor may get the slot.
     fn limit(&self) -> Duration {
         self.lease_end.min(self.end)
@@ -519,19 +541,19 @@ fn lock(lease: &Mutex<LeaseTimes>) -> MutexGuard<'_, LeaseTimes> {
 /// Sends heartbeats. Returns the reason when the attempt has to stop.
 async fn keep_alive<T: Transport>(
     session: &Session<T>,
-    lease: &Mutex<LeaseTimes>,
     interval: Duration,
     stop: &Signal,
 ) -> &'static str {
-    let transport = &session.client.0.transport;
+    let (transport, lease) = (&session.client.0.transport, &*session.lease);
     let limit = lock(lease).limit();
     // Short attempts leave less time to their handlers.
     let grace = GRACE.min(limit.saturating_sub(transport.elapsed()) / 10);
     let time_left =
         || (lock(lease).limit().saturating_sub(grace)).saturating_sub(transport.elapsed());
     let beat = async {
-        let mut next = lock(lease).sent + interval;
+        let mut next = Duration::ZERO;
         loop {
+            next = next.max(lock(lease).sent + interval);
             let pause = next.saturating_sub(transport.elapsed());
             transport.sleep(pause.min(time_left())).await;
             let sent = transport.elapsed();
@@ -539,7 +561,8 @@ async fn keep_alive<T: Transport>(
             if left.is_zero() {
                 return "a time limit was reached";
             }
-            if sent < next {
+            // A checkpoint that was saved in the meantime has extended the lease as well.
+            if sent < next.max(lock(lease).sent + interval) {
                 continue;
             }
             // A request that hangs must leave time for another one.
@@ -547,8 +570,7 @@ async fn keep_alive<T: Transport>(
             let request = pin!(session.heartbeat(timeout));
             match select(request, pin!(transport.sleep(timeout))).await {
                 Either::Left((Ok(answer), _)) => {
-                    *lock(lease) = LeaseTimes::new(sent, answer.lease_ms, answer.remaining_ms);
-                    next = sent + interval;
+                    lock(lease).extend(sent, answer);
                     continue;
                 }
                 Either::Left((Err(error), _)) if error.is(&ErrorCode::AttemptOver) => {

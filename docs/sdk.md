@@ -85,8 +85,8 @@ impl Handler for Render {
 
 | Item | Behavior |
 |---|---|
-| `Attempt` | Exposes the task, kind, attempt number, payload, and `inputs()`, which reads dependencies page by page |
-| `checkpoint()`, `save_checkpoint(&value)` | Reads what an earlier attempt of this generation has saved, and saves something for the next one. A handler that orders an expensive job elsewhere saves its number, so that a retry waits for the same job instead of ordering another one |
+| `Attempt` | Exposes the task, kind, attempt number, payload, and the results of the dependencies: `inputs()` returns all of them, and `input(key)` one. Both read all pages once and keep them in memory, so further calls send nothing. [Inputs](#inputs) describes the limits |
+| `checkpoint()`, `save_checkpoint(&value)` | Reads what an earlier attempt of this generation has saved, and saves something for the next one. A handler that orders an expensive job elsewhere saves its number, so that a retry waits for the same job instead of ordering another one. Saving also extends the lease and replaces a heartbeat |
 | `idempotency_key()` | A key for external services that recognize repeated requests. All attempts of a generation share it, so a retry does not pay twice for a request whose answer was lost. A handler that sends several requests adds something that tells them apart |
 | `until_canceled(future)` | Runs a future until it finishes or the attempt is over. If the attempt ends first, the future is dropped to cancel its requests, and a failure is returned that `?` passes on |
 | `canceled()`, `is_canceled()` | Resolves, or tells, when the attempt is over, for handlers that need to clean up |
@@ -95,15 +95,29 @@ impl Handler for Render {
 
 For each message, the SDK:
 
-1. Generates a random `executor` value and calls `start`. If the attempt is over or was started elsewhere, it stops here.
+1. Generates a random `executor` value and calls `start`. If the attempt is over or was started elsewhere, it stops here. If the engine does not answer within five seconds, the request is repeated for up to 20 seconds, because the engine may have started the attempt already.
 2. Runs the handler while sending heartbeats concurrently. Time limits are measured from the moment before each request is sent. A heartbeat that fails is repeated after 1 to 2 seconds until the lease ends, whatever `Retry-After` says. Each one may take 10 seconds, but at most half of the time that is left, so a request that hangs leaves time for another one. An attempt therefore survives every outage that ends a few seconds before the handler has to stop.
 3. Cancels the attempt if a heartbeat returns `attempt_over`, or shortly before a time limit is reached: five seconds, or a tenth of the time if an attempt may run for less than 50 seconds. A handler that does not finish in this time is dropped, so it never works longer than its lease.
 4. Reports the outcome, retrying until acknowledged for up to 10 minutes. If the handler finishes even though the attempt was canceled, a success is still reported. Otherwise, the SDK reports why it has canceled the attempt: `timeout` if the attempt has run out of time, and `interrupted` if the executor stops or could not reach the engine.
 5. Converts a handler panic into a `transient` failure.
 
+An unreachable engine costs no try. Reading inputs is repeated as long as the attempt may run, and `save_checkpoint` for up to five minutes. If the lease ends first, the attempt is `interrupted`.
+
 Heartbeats are sent by the same Tokio task that runs the handler. A long computation therefore has to run on another thread, for example with `tokio::task::spawn_blocking`. Otherwise no heartbeat is sent, and the engine gives the attempt to another executor when the lease ends, after [one or three minutes](core.md#constants).
 
 If the engine or a proxy rejects a result, for example with `too_large`, the SDK reports a `permanent` failure instead, because the work would only run again with the same end. A result above the [limit](protocol.md#limits) of 64 KiB is not sent at all.
+
+### Inputs
+
+A page has at most 500 inputs and ends at 1 MiB, so the size of the results decides how many requests are needed:
+
+| Transport | Most inputs of a task |
+|---|---|
+| `Http` | As many as a graph can have |
+| `Binding::service` | 24 pages: 12,000 inputs with results of up to 2 KB, or 24 MiB of results. Each heartbeat that is sent before the last page leaves one page less, and so do the [other attempts](cloudflare.md#calls-of-a-consumer) of the batch |
+| `Binding::address` | As many as a graph can have on the paid plan of Workers. An invocation on the free plan can send only [50 requests](https://developers.cloudflare.com/workers/platform/limits/#subrequests) |
+
+All inputs of an attempt have to fit into memory, which is 128 MB on Workers. If the calls of a service binding are not enough, `inputs()` returns an `interrupted` failure, because another invocation may have more of them. A task that always needs more fails when it reaches `max_attempts`. Combine such results in a layer of tasks in between, or let an executor with another transport run the task.
 
 ### Running executors
 
