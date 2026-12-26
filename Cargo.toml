@@ -14,10 +14,13 @@ publish = false
 [workspace.dependencies]
 base64 = "0.23"
 form_urlencoded = "1.2"
+futures-channel = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 futures-util = { version = "0.3", default-features = false }
+getrandom = "0.4"
 hmac = "0.13"
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
 percent-encoding = "2.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
@@ -25,11 +28,14 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.145", features = ["raw_value"] }
 sha2 = "0.11"
 stepwell-core = { path = "crates/stepwell-core", version = "0.0.0" }
+stepwell-host = { path = "crates/stepwell-host", version = "0.0.0" }
 stepwell-protocol = { path = "crates/stepwell-protocol", version = "0.0.0" }
 stepwell-sim = { path = "crates/stepwell-sim" }
 tokio = "1.55"
 tokio-postgres = "0.7.19"
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
+tracing = "0.1"
+worker = "0.10"
 
 [workspace.lints.rust]
 missing_docs = "warn"

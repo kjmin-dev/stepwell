@@ -1,6 +1,6 @@
 # SDK
 
-This document specifies the `stepwell` crate, the Rust SDK for applications and executors. It wraps the [protocol](protocol.md) and implements the [obligations of an executor](protocol.md#obligations-of-an-executor). Nothing here is implemented yet. Signatures can change before the first release, but the behavior specified here is required.
+This document specifies the `stepwell` crate, the Rust SDK for applications and executors. It wraps the [protocol](protocol.md) and implements the [obligations of an executor](protocol.md#obligations-of-an-executor).
 
 Other languages use the protocol directly. SDKs for other languages are not part of 1.0.
 
@@ -9,7 +9,8 @@ Other languages use the protocol directly. SDKs for other languages are not part
 | Cargo feature | Contents |
 |---|---|
 | `http` (default) | `reqwest` transport and the executor claim loop. Requires Tokio |
-| `worker` | Transport over a Cloudflare Workers service binding or `fetch`, and the queue message handler |
+| `worker` | For Cloudflare Workers: a transport over a service binding or `fetch`, reading events, and the queue message handler |
+| `testing` | An [engine in memory](#testing) |
 
 Without these features, the crate provides the types, the `Transport` trait, and runtime-independent logic. It compiles for `wasm32-unknown-unknown`.
 
@@ -17,6 +18,7 @@ Without these features, the crate provides the types, the `Transport` trait, and
 pub trait Transport {
     async fn send(&self, request: Request) -> Result<Response, TransportError>;
     async fn sleep(&self, duration: Duration);
+    fn elapsed(&self) -> Duration;
 }
 ```
 
@@ -41,19 +43,21 @@ let amended = client
 
 - The client provides one method for each request in the [client API](protocol.md#client-api) and the [pool API](protocol.md#pool-api), and one for the [engine information](protocol.md#engine-information).
 - Requests that fail with a retryable error or a connection failure are retried for up to 60 seconds by default. Retrying is safe because all requests can be repeated.
-- `Error` has three variants: `Api` (with the code and details), `Transport`, and `Decode`. Unknown codes are kept as text.
+- `Error` has the variants `Api` (with the code and details), `Transport`, `Decode`, and `Configuration`. `error.is(&ErrorCode::NotFound)` checks for a code. Unknown codes are kept as text.
 - A payload is serialized once when the task is created. Retries send the same bytes because the engine compares bytes.
 
 ### Events
 
 ```rust
-let batch = EventBatch::verify(&keys, &headers, &body, now)?;
-for event in batch.events() {
-    // store the outcome and event.key() in one transaction
+let request = SinkRequest::new(|name| headers.get(name)?.to_str().ok(), &body);
+let batch = stepwell::verify(&secrets, &request, now_in_seconds)?;
+for event in &batch.events {
+    let key = EventKey::of(&batch.graph, event);
+    // store the outcome and the key in one transaction
 }
 ```
 
-`verify` checks the request's signature and age. For task events, `event.key()` returns the graph, task, and generation, forming the key for [processing an event once](protocol.md#processing-events-exactly-once). For applications without a sink, `Client::events` streams events using long polling.
+`verify` checks the request's signature and age. `event.kind()` gives access to the fields of each type of event. For task events, `EventKey::of` returns the graph, task, and generation, forming the key for [processing an event once](protocol.md#processing-events-exactly-once). An application without a sink reads events with `Client::read_events`: `next()` waits for the next ones, and `ack()` acknowledges them.
 
 ## Executor
 
@@ -68,7 +72,7 @@ impl Handler for Render {
         let file = attempt.until_canceled(self.api.render(&page)).await??;
         let name = format!("{}-{}.png", attempt.task(), attempt.number());
         self.storage.put(&name, &file).await.map_err(Failure::transient)?;
-        Ok(Success::json(&Output { name })?.digest_of(&file))
+        Success::json(&Output { name }).map(|success| success.digest_of(&file))
     }
 }
 ```
@@ -76,20 +80,22 @@ impl Handler for Render {
 | Item | Behavior |
 |---|---|
 | `Attempt` | Exposes the task, kind, attempt number, payload, and `inputs()`, which reads dependencies page by page |
-| `until_canceled(future)` | Runs a future until it finishes or the attempt is over. If the attempt ends first, the future is dropped to cancel its requests, and `Canceled` is returned |
-| `canceled()` | Resolves when the attempt is over, for handlers that need to clean up |
+| `until_canceled(future)` | Runs a future until it finishes or the attempt is over. If the attempt ends first, the future is dropped to cancel its requests, and a failure is returned that `?` passes on |
+| `canceled()`, `is_canceled()` | Resolves, or tells, when the attempt is over, for handlers that need to clean up |
 | `Failure` | One constructor per error class. `transient` accepts any error type, so `?` cannot accidentally pick a class that affects the pool |
-| `Failure::from_status` | Selects a class from an HTTP status: 429 is `throttled`; 401 and 402 are `operator`; 502, 503, and 504 are `unavailable`; other 5xx are `transient`; and other 4xx are `permanent`. Carries over `Retry-After` |
+| `Failure::from_status` | Selects a class from an HTTP status: 429 is `throttled`; 401 and 402 are `operator`; 502, 503, and 504 are `unavailable`; 408 and other 5xx are `transient`; and other 4xx are `permanent`. If the service sent `Retry-After`, add it with `.retry_after(duration)` |
 
 For each message, the SDK:
 
 1. Generates a random `executor` value and calls `start`. If the attempt is over or was started elsewhere, it stops here.
 2. Runs the handler while sending heartbeats concurrently. Time limits are measured from the moment before each request is sent.
-3. Cancels the attempt if a heartbeat returns `attempt_over` or a time limit is reached.
+3. Cancels the attempt if a heartbeat returns `attempt_over`, or shortly before a time limit is reached: five seconds, or a tenth of the time if an attempt may run for less than 50 seconds. A handler that does not finish in this time is dropped, so it never works longer than its lease.
 4. Reports the outcome, retrying until acknowledged for up to 10 minutes. If the handler finishes even though the attempt was canceled, a success is still reported.
 5. Converts a handler panic into a `transient` failure.
 
-If the engine rejects a result with `too_large`, the SDK reports a `permanent` failure instead.
+Heartbeats are sent by the same Tokio task that runs the handler. A long computation therefore has to run on another thread, for example with `tokio::task::spawn_blocking`. Otherwise no heartbeat is sent, and the engine gives the attempt to another executor after 60 seconds.
+
+If the engine rejects a result, for example with `too_large`, the SDK reports a `permanent` failure instead.
 
 ### Running executors
 
@@ -99,26 +105,27 @@ With the `http` feature:
 Executor::new(client, "render-workers")
     .concurrency(8)
     .handle("render", Render::new())
-    .handle("bind", Bind::new())
+    .handle_fn("bind", async |attempt| bind(attempt).await)
     .run_until(shutdown_signal())
     .await?;
 ```
 
 - The loop claims at most as many attempts as it can start at once.
+- `run` and `run_until` return an error if the engine refuses the first claim, for example because the token has the wrong scope. Later errors are logged, and the loop tries again.
 - If an attempt's kind has no handler, the SDK logs an error without starting it, and the engine offers the attempt again. This allows new kinds to be introduced while older executors are still running.
 - After the shutdown signal arrives, no more attempts are claimed. Running attempts may finish within a configurable grace period, 60 seconds by default; any remaining attempts are reported as `transient`.
 
-With the `worker` feature, `Executor::handle_batch(batch)` processes a queue batch and acknowledges each message [when it is finished](cloudflare.md#executors).
+With the `worker` feature, `worker::Binding` is the transport, `worker::read_events` reads the events of a request, and `Executor::handle_batch(batch)` processes a queue batch and acknowledges each message [when it is finished](cloudflare.md#executors).
 
 ## Testing
 
 `stepwell::testing::Engine` runs the core in memory with a test-controlled clock. An application can test its graphs, handlers, and event processing without a server:
 
 ```rust
-let engine = Engine::new().pool("render-api", 2).pool("cpu", 1).sink("app");
+let engine = Engine::new().pool("render-api", &Pool::new("workers", 2)).sink("app");
 engine.client().submit("book-9", &graph).await?;
 engine.run_until_settled(&executor).await;
-assert_eq!(engine.state("book-9", "book"), State::Succeeded);
+assert_eq!(engine.state("book-9", "book"), Some(TaskState::Succeeded));
 ```
 
-It is available under the `testing` feature, which adds a dependency on `stepwell-core`.
+`run_until_settled` takes one executor, or a list with one for each route. The clock stands still while handlers run and jumps to the next timer when nothing else is left to do, so a test never waits for retries. `engine.advance(duration)` moves it by hand, `engine.set_reachable(false)` interrupts the connection, and `engine.delivered()` returns the events that the sink has received.

@@ -1,0 +1,431 @@
+//! What a handler sees of its attempt, and what it returns.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use futures_util::future::{Either, Shared, select};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
+use stepwell_protocol::{AttemptMessage, Input, Json, Started, TaskState};
+
+use crate::executor::Port;
+use crate::graph::millis;
+use crate::{Error, MaybeSend};
+
+/// Resolves when an attempt is over.
+#[derive(Clone)]
+pub(crate) struct Signal(Shared<oneshot::Receiver<()>>);
+
+impl Signal {
+    pub fn new() -> (oneshot::Sender<()>, Self) {
+        let (sender, receiver) = oneshot::channel();
+        (sender, Self(receiver.shared()))
+    }
+
+    pub async fn wait(&self) {
+        // The sender is dropped only after the attempt has ended.
+        let _ = self.0.clone().await;
+    }
+
+    pub fn is_set(&self) -> bool {
+        // `peek` would only answer if something else waits for the signal.
+        self.0.clone().now_or_never().is_some()
+    }
+}
+
+/// One attempt to run a task. Cloning it is cheap.
+#[derive(Clone)]
+pub struct Attempt(Arc<Inner>);
+
+struct Inner {
+    message: AttemptMessage,
+    started: Started,
+    over: Signal,
+    port: Box<dyn Port>,
+}
+
+impl fmt::Debug for Attempt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "attempt {} of {}/{}",
+            self.number(),
+            self.graph(),
+            self.task()
+        )
+    }
+}
+
+impl Attempt {
+    pub(crate) fn new(
+        message: AttemptMessage,
+        started: Started,
+        over: Signal,
+        port: Box<dyn Port>,
+    ) -> Self {
+        #[allow(
+            clippy::arc_with_non_send_sync,
+            reason = "on WebAssembly, nothing is sent"
+        )]
+        Self(Arc::new(Inner {
+            message,
+            started,
+            over,
+            port,
+        }))
+    }
+
+    /// ID of the graph.
+    pub fn graph(&self) -> &str {
+        &self.0.message.graph
+    }
+
+    /// Key of the task.
+    pub fn task(&self) -> &str {
+        &self.0.message.task
+    }
+
+    /// Kind of the task.
+    pub fn kind(&self) -> &str {
+        &self.0.message.kind
+    }
+
+    /// Number of the attempt, unique in the graph. Use it in the names of files and other
+    /// outputs, because two attempts of a task can overlap in storage.
+    pub fn number(&self) -> u32 {
+        self.0.message.attempt
+    }
+
+    /// Generation of the task.
+    pub fn generation(&self) -> u32 {
+        self.0.started.generation
+    }
+
+    /// Tries that were used up before this attempt.
+    pub fn tries(&self) -> u32 {
+        self.0.started.tries
+    }
+
+    /// Tries before the task fails.
+    pub fn max_tries(&self) -> u32 {
+        self.0.started.max_tries
+    }
+
+    /// Whether a failure that counts as a try is final.
+    pub fn is_last_try(&self) -> bool {
+        self.0.started.tries + 1 >= self.0.started.max_tries
+    }
+
+    /// A key that is different for every attempt, for external services that recognize repeated
+    /// requests.
+    pub fn idempotency_key(&self) -> String {
+        let text = format!("{}|{}", self.graph(), self.0.message.token);
+        format!("{:x}", Hex(&Sha256::digest(text.as_bytes())[..16]))
+    }
+
+    /// The payload of the task.
+    ///
+    /// # Errors
+    ///
+    /// A payload of another type is a `permanent` failure, because it would never fit.
+    pub fn payload<T: DeserializeOwned>(&self) -> Result<T, Failure> {
+        let payload = &self.0.started.payload;
+        payload.parse().map_err(|error| {
+            Failure::permanent(format!(
+                "the payload does not have the expected form: {error}"
+            ))
+        })
+    }
+
+    /// The outcomes of all dependencies in the order of their keys.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the attempt is over or the engine cannot be reached.
+    pub async fn inputs(&self) -> Result<Vec<Input>, Failure> {
+        let mut inputs = Vec::new();
+        if self.0.started.inputs == 0 {
+            return Ok(inputs);
+        }
+        let mut cursor = None;
+        loop {
+            let page = self
+                .0
+                .port
+                .inputs(cursor)
+                .await
+                .map_err(Failure::of_engine)?;
+            inputs.extend(page.inputs);
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(inputs);
+            }
+        }
+    }
+
+    /// The result of a dependency that has succeeded.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Attempt::inputs`]. A dependency that is missing, did not succeed, or has a
+    /// result of another type is a `permanent` failure.
+    pub async fn input<T: DeserializeOwned>(&self, key: &str) -> Result<T, Failure> {
+        let inputs = self.inputs().await?;
+        let input = inputs
+            .into_iter()
+            .find(|input| input.key == key && input.state == TaskState::Succeeded);
+        let input = input
+            .ok_or_else(|| Failure::permanent(format!("the dependency {key} has no result")))?;
+        let result = input.result.unwrap_or_default();
+        result.parse().map_err(|error| {
+            Failure::permanent(format!(
+                "the result of {key} does not have the expected form: {error}"
+            ))
+        })
+    }
+
+    /// Runs a future until it finishes or the attempt is over. In the second case, the future is
+    /// dropped, which cancels its requests.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the attempt is over.
+    pub async fn until_canceled<F: Future + MaybeSend>(
+        &self,
+        future: F,
+    ) -> Result<F::Output, Failure> {
+        let (future, over) = (std::pin::pin!(future), std::pin::pin!(self.0.over.wait()));
+        match select(future, over).await {
+            Either::Left((output, _)) => Ok(output),
+            Either::Right(_) => Err(Failure::canceled()),
+        }
+    }
+
+    /// Resolves when the attempt is over, for handlers that have to clean up. They have up to five
+    /// seconds to finish.
+    pub async fn canceled(&self) {
+        self.0.over.wait().await;
+    }
+
+    /// Whether the attempt is over.
+    pub fn is_canceled(&self) -> bool {
+        self.0.over.is_set()
+    }
+}
+
+struct Hex<'a>(&'a [u8]);
+
+impl fmt::LowerHex for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+/// The result of a task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Success {
+    pub(crate) result: Json,
+    pub(crate) digest: Option<String>,
+}
+
+impl Success {
+    /// A result of up to 64 KiB of JSON. Larger data belongs in the application's own storage,
+    /// and the result refers to it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the value cannot be represented in JSON.
+    pub fn json<T: Serialize + ?Sized>(result: &T) -> Result<Self, Failure> {
+        Ok(Self {
+            result: Json::new(result).map_err(Failure::permanent)?,
+            digest: None,
+        })
+    }
+
+    /// A result without data.
+    pub fn empty() -> Self {
+        Self {
+            result: Json::null(),
+            digest: None,
+        }
+    }
+
+    /// The content that the task has produced. If a later run produces the same content, the
+    /// tasks that depend on this one keep their results, even if the JSON result differs.
+    #[must_use]
+    pub fn digest_of(mut self, content: &[u8]) -> Self {
+        self.digest = Some(format!("sha256:{:x}", Hex(&Sha256::digest(content))));
+        self
+    }
+
+    /// The digest of the content, as `sha256:` and 64 hexadecimal digits.
+    #[must_use]
+    pub fn digest(mut self, digest: impl Into<String>) -> Self {
+        self.digest = Some(digest.into().to_ascii_lowercase());
+        self
+    }
+}
+
+/// Why an attempt failed.
+///
+/// The operator `?` turns every error into a `transient` failure. The classes `throttled`,
+/// `unavailable` and `operator` slow down or stop the whole pool, so they have to be chosen
+/// explicitly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub(crate) class: &'static str,
+    pub(crate) message: String,
+    pub(crate) retry_after_ms: Option<i64>,
+    pub(crate) is_canceled: bool,
+}
+
+impl Failure {
+    fn new(class: &'static str, message: impl fmt::Display) -> Self {
+        Self {
+            class,
+            message: message.to_string(),
+            retry_after_ms: None,
+            is_canceled: false,
+        }
+    }
+
+    /// A timeout, a broken connection, or another error that may go away. Counts as a try.
+    pub fn transient(message: impl fmt::Display) -> Self {
+        Self::new("transient", message)
+    }
+
+    /// The external service asked to slow down. The pool lowers its limit.
+    pub fn throttled(message: impl fmt::Display) -> Self {
+        Self::new("throttled", message)
+    }
+
+    /// The external service is down. After ten such failures, the pool pauses.
+    pub fn unavailable(message: impl fmt::Display) -> Self {
+        Self::new("unavailable", message)
+    }
+
+    /// The input is invalid. The task fails without another try.
+    pub fn permanent(message: impl fmt::Display) -> Self {
+        Self::new("permanent", message)
+    }
+
+    /// A person has to act, for example because credentials have expired. The pool stops until an
+    /// operator resumes it.
+    pub fn operator(message: impl fmt::Display) -> Self {
+        Self::new("operator", message)
+    }
+
+    /// The usual class for the HTTP status of an external service: 429 is `throttled`, 401 and
+    /// 402 are `operator`, 502, 503 and 504 are `unavailable`, 408 and the other 5xx are
+    /// `transient`, and the rest is `permanent`. If the service has sent `Retry-After`, pass it to
+    /// [`Failure::retry_after`].
+    pub fn from_status(status: u16, message: impl fmt::Display) -> Self {
+        let class = match status {
+            429 => "throttled",
+            401 | 402 => "operator",
+            502..=504 => "unavailable",
+            408 | 500..=599 => "transient",
+            _ => "permanent",
+        };
+        Self::new(class, format!("HTTP {status}: {message}"))
+    }
+
+    /// The task does not run again before this time has passed.
+    #[must_use]
+    pub fn retry_after(mut self, time: Duration) -> Self {
+        self.retry_after_ms = Some(millis(time));
+        self
+    }
+
+    /// The error class.
+    pub fn class(&self) -> &'static str {
+        self.class
+    }
+
+    /// The text for people.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(crate) fn canceled() -> Self {
+        Self {
+            is_canceled: true,
+            ..Self::transient("the attempt was canceled")
+        }
+    }
+
+    fn of_engine(error: Error) -> Self {
+        if error.is(&stepwell_protocol::ErrorCode::AttemptOver) {
+            Self::canceled()
+        } else {
+            Self::transient(error)
+        }
+    }
+}
+
+/// [`Failure`] is not an error itself, because `?` could not convert every error otherwise.
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.class, self.message)
+    }
+}
+
+impl<E: std::error::Error> From<E> for Failure {
+    fn from(error: E) -> Self {
+        use std::fmt::Write;
+
+        let mut message = error.to_string();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            let _ = write!(message, ": {cause}");
+            source = cause.source();
+        }
+        Self::transient(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statuses_have_the_documented_classes() {
+        for (status, class) in [
+            (429, "throttled"),
+            (401, "operator"),
+            (402, "operator"),
+            (403, "permanent"),
+            (408, "transient"),
+            (500, "transient"),
+            (501, "transient"),
+            (502, "unavailable"),
+            (503, "unavailable"),
+            (504, "unavailable"),
+            (404, "permanent"),
+        ] {
+            assert_eq!(Failure::from_status(status, "x").class(), class, "{status}");
+        }
+    }
+
+    #[test]
+    fn every_error_becomes_a_transient_failure() {
+        fn fails() -> Result<(), Failure> {
+            "x".parse::<u32>()?;
+            Ok(())
+        }
+        assert_eq!(fails().unwrap_err().class(), "transient");
+        let later = Failure::throttled("429").retry_after(Duration::from_secs(2));
+        assert_eq!(later.retry_after_ms, Some(2_000));
+    }
+
+    #[test]
+    fn a_digest_describes_the_content() {
+        let success = Success::json(&1).unwrap().digest_of(b"abc");
+        let expected = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(success.digest.as_deref(), Some(expected));
+    }
+}
