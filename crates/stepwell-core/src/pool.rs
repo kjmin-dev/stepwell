@@ -22,6 +22,8 @@ const REDUCTION_PAUSE: Millis = 5_000;
 const RECOVERY_STEP: Millis = 30_000;
 /// Consecutive failures of the service that open the circuit breaker.
 const FAILURES: u32 = 10;
+/// Time after which a probing pool may grant more trials.
+const PROBE_STEP: Millis = 60_000;
 
 /// Settings of a pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -434,6 +436,14 @@ impl Pool {
         }
     }
 
+    /// Ends probing. The trials stay in the current epoch, so their outcomes still count.
+    fn reopen(&mut self) {
+        let row = self.row();
+        row.state = PoolState::Open;
+        row.state_until = None;
+        self.notes.push(Note::State(PoolState::Open));
+    }
+
     /// Deletes everything that belongs to a graph.
     fn forget(&mut self, graph: &Name) {
         self.rows.graphs.remove(graph);
@@ -526,21 +536,23 @@ impl Pool {
             }
         }
         let row = self.row();
-        if row.state == PoolState::Stopped || slot < row.epoch_slot {
+        let probing = row.state == PoolState::Probing;
+        let is_older = slot < row.epoch_slot;
+        if row.state == PoolState::Stopped || is_older && !probing {
             return;
         }
-        let probing = row.state == PoolState::Probing;
         match outcome {
             Outcome::Succeeded | Outcome::Throttled | Outcome::Permanent => {
                 row.failures = 0;
                 if probing {
-                    self.set_state(PoolState::Open, None);
+                    self.reopen();
                 }
             }
             Outcome::Transient if probing => {
                 row.failures = 0;
-                self.set_state(PoolState::Open, None);
+                self.reopen();
             }
+            Outcome::Unavailable if is_older => row.state_until = Some(now + PROBE_STEP),
             Outcome::Unavailable => {
                 row.failures += 1;
                 if probing || row.failures >= FAILURES {
@@ -548,8 +560,11 @@ impl Pool {
                     self.set_state(PoolState::Tripped, Some(until));
                 }
             }
-            Outcome::Operator => self.set_state(PoolState::Stopped, None),
-            Outcome::Transient | Outcome::Lost | Outcome::Unused => {}
+            Outcome::Operator if !is_older => self.set_state(PoolState::Stopped, None),
+            Outcome::Lost | Outcome::Unused if probing && !is_older => {
+                row.state_until = Some(now + PROBE_STEP);
+            }
+            Outcome::Transient | Outcome::Operator | Outcome::Lost | Outcome::Unused => {}
         }
     }
 
@@ -578,8 +593,11 @@ impl Pool {
             }
         }
         let row = self.row();
-        if row.state == PoolState::Tripped && row.state_until.is_some_and(|at| at <= now) {
-            self.set_state(PoolState::Probing, None);
+        if row.state_until.is_some_and(|at| at <= now) {
+            row.state_until = None;
+            if row.state == PoolState::Tripped {
+                self.set_state(PoolState::Probing, None);
+            }
         }
         let row = self.row();
         if row.recover_at.is_some_and(|at| at <= now) {
@@ -607,23 +625,69 @@ impl Pool {
         }
     }
 
+    /// The free slots, how many of them the state allows to grant now, and whether that is the
+    /// first trial of a probing pool. Opens a probing pool that needs no further trials.
+    fn allowance(&mut self) -> (u32, u32, bool) {
+        let used = count(self.rows.slots.len());
+        let now = self.context.now;
+        let row = self.row();
+        let free = row.working.saturating_sub(used);
+        let (state, epoch_slot) = (row.state, row.epoch_slot);
+        let has_waited = row.state_until.is_none_or(|at| at <= now);
+        match state {
+            PoolState::Open => return (free, free, false),
+            PoolState::Tripped | PoolState::Stopped => return (free, 0, false),
+            PoolState::Probing => {}
+        }
+        let mut trials = self.rows.slots.range(epoch_slot..).map(|(_, slot)| slot);
+        let number = count(trials.clone().count());
+        if number == 0 {
+            (free, 1, true)
+        } else if !has_waited || trials.any(|slot| slot.offered) {
+            (free, 0, false)
+        } else if free <= number {
+            self.reopen();
+            (free, free, false)
+        } else {
+            (free, number, false)
+        }
+    }
+
+    /// Offers a new slot to a graph and sends its owner to the end of the line. Returns the new
+    /// turn of the owner.
+    fn offer(&mut self, graph: Name, class: u8, owner: Name) -> i64 {
+        let now = self.context.now;
+        let row = self.row();
+        let (slot, turn) = (row.next_slot, row.next_turn);
+        row.next_slot += 1;
+        row.next_turn += 1;
+        if row.state == PoolState::Probing {
+            row.state_until = Some(now + PROBE_STEP);
+        }
+        let expires_at = now + START_WINDOW + row.max_attempt_ms + SLOT_MARGIN;
+        self.rows.turns.insert(owner.clone(), turn);
+        if let Some(row) = self.rows.graphs.get(&graph) {
+            self.grants.insert(graph.clone(), *row);
+        }
+        self.rows.slots.insert(
+            slot,
+            PoolSlotRow {
+                graph_id: graph,
+                class,
+                owner,
+                offered: true,
+                granted_at: now,
+                expires_at,
+                wake_at: Some(now + OFFER_REPEAT),
+            },
+        );
+        turn
+    }
+
     /// Hands out free slots by class, then by the turn of the owner, then by waiting time.
     fn allocate(&mut self) {
-        let now = self.context.now;
-        let pool = self
-            .rows
-            .pool
-            .clone()
-            .expect("the caller has checked that the pool exists");
-        let used = count(self.rows.slots.len());
-        let probing = pool.state == PoolState::Probing;
-        let mut free = match pool.state {
-            PoolState::Open => pool.working.saturating_sub(used),
-            PoolState::Probing if self.rows.slots.keys().any(|no| *no >= pool.epoch_slot) => 0,
-            PoolState::Probing => pool.working.saturating_sub(used).min(1),
-            PoolState::Tripped | PoolState::Stopped => 0,
-        };
-        if free == 0 {
+        let (mut free, mut allowed, is_first_trial) = self.allowance();
+        if free.min(allowed) == 0 {
             return;
         }
         let mut in_class = [0u32; CLASSES as usize];
@@ -636,7 +700,6 @@ impl Pool {
                     .or_default() += 1;
             }
         }
-        let expires_at = now + START_WINDOW + pool.max_attempt_ms + SLOT_MARGIN;
         let mut kept_free = 0;
         for class in 0..CLASSES {
             // Graphs that still want a slot, as a queue for each owner. The next graph is last.
@@ -659,7 +722,7 @@ impl Pool {
                 .keys()
                 .map(|owner| (self.rows.turns[owner], owner.clone()))
                 .collect();
-            while free > kept_free {
+            while allowed > 0 && free > kept_free {
                 let Some((_, owner)) = line.pop_first() else {
                     break;
                 };
@@ -674,33 +737,15 @@ impl Pool {
                     queue.pop();
                 }
                 let has_more = !queue.is_empty();
-                let row = self.row();
-                let (slot, turn) = (row.next_slot, row.next_turn);
-                row.next_slot += 1;
-                row.next_turn += 1;
-                self.rows.turns.insert(owner.clone(), turn);
+                let turn = self.offer(graph, class, owner.clone());
                 if has_more {
-                    line.insert((turn, owner.clone()));
+                    line.insert((turn, owner));
                 }
-                if let Some(row) = self.rows.graphs.get(&graph) {
-                    self.grants.insert(graph.clone(), *row);
-                }
-                self.rows.slots.insert(
-                    slot,
-                    PoolSlotRow {
-                        graph_id: graph,
-                        class,
-                        owner,
-                        offered: true,
-                        granted_at: now,
-                        expires_at,
-                        wake_at: Some(now + OFFER_REPEAT),
-                    },
-                );
                 in_class[usize::from(class)] += 1;
                 free -= 1;
+                allowed -= 1;
             }
-            if !probing {
+            if !is_first_trial {
                 let reserved = self.rows.classes.get(&class).copied().unwrap_or(0);
                 kept_free += reserved.saturating_sub(in_class[usize::from(class)]);
             }

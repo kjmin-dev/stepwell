@@ -408,7 +408,11 @@ pub fn pool(status: &Status, now: Millis) -> Response {
                 PoolState::Probing => wire::PoolState::Probing,
                 PoolState::Stopped => wire::PoolState::Stopped,
             },
-            resumes_in_ms: row.state_until.map(|at| (at - now).max(0)),
+            // While probing, the same column holds the time of the next trials.
+            resumes_in_ms: row
+                .state_until
+                .filter(|_| row.state == PoolState::Tripped)
+                .map(|at| (at - now).max(0)),
             used: status.used,
             waiting: status.waiting.clone(),
             graphs: status.graphs,
@@ -466,4 +470,37 @@ pub fn info(host: &str) -> Response {
             features: Vec::new(),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use stepwell_core::memory::transact;
+    use stepwell_core::{Context, UnitId};
+
+    use super::*;
+
+    #[test]
+    fn only_a_tripped_pool_says_when_it_resumes() {
+        let name = |text| Name::new(text).unwrap();
+        let settings = pool::Settings {
+            route: name("r"),
+            capacity: 1,
+            max_attempt_ms: 1_000,
+            reserved: Vec::new(),
+        };
+        let mut rows = pool::Rows::default();
+        let id = UnitId::pool(name("n"), name("p"));
+        let configure = vec![pool::Event::Configure(settings)];
+        transact::<pool::Pool, _>(&mut rows, id, configure, Context::new(0, 0, 1));
+        let mut status = rows.status().unwrap();
+        status.pool.state_until = Some(9_000);
+        for (state, expected) in [
+            (PoolState::Tripped, Some(8_000)),
+            (PoolState::Probing, None),
+        ] {
+            status.pool.state = state;
+            let body: wire::PoolView = serde_json::from_slice(&pool(&status, 1_000).body).unwrap();
+            assert_eq!(body.resumes_in_ms, expected);
+        }
+    }
 }

@@ -217,7 +217,7 @@ The graph releases the slot when the attempt reports an outcome, fails to start 
 | Signal | Reaction |
 |---|---|
 | `throttled` | Working capacity drops by 30% (at most once every 5 seconds) and recovers by 5% of full capacity (at least one slot) every 30 seconds without throttling |
-| 10 `unavailable` without a success in between | The circuit breaker trips, pausing grants for 30 seconds before sending one trial grant. Each failed trial doubles the pause, capped at 5 minutes |
+| 10 `unavailable` without a success in between | The circuit breaker trips, pausing grants for 30 seconds before [trying again](core.md#probing) with a single attempt. A failed trial trips it again and doubles the pause, capped at 5 minutes. The first sign that the service answers opens the pool. Until then, the number of trials doubles every minute, so long tasks do not hold up recovery |
 | `operator` | The pool stops granting slots until an operator resumes it |
 
 While a pool is paused or stopped, waiting tasks remain `ready` and consume no tries.

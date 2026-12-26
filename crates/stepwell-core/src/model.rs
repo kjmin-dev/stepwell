@@ -395,7 +395,7 @@ pub struct PoolRow {
     pub max_attempt_ms: Millis,
     /// State of the pool.
     pub state: PoolState,
-    /// End of the pause while tripped.
+    /// End of the pause while tripped, or of the wait before more trials while probing.
     pub state_until: Option<Millis>,
     /// Consecutive failures of the service.
     pub failures: u32,
@@ -403,7 +403,7 @@ pub struct PoolRow {
     pub throttled_at: Option<Millis>,
     /// Time of the next increase.
     pub recover_at: Option<Millis>,
-    /// First slot number after the last change of the state.
+    /// First slot number after the last change of the state, except from probing to open.
     pub epoch_slot: i64,
     /// Number of the next slot.
     pub next_slot: i64,

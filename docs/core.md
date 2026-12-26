@@ -290,12 +290,12 @@ The pool's state determines how many slots may be handed out. `used` is the numb
 | State | Free slots |
 |---|---|
 | `open` | `working − used` |
-| `probing` | One, if `working − used` is at least one and no slot numbered `epoch_slot` or higher exists. Otherwise none |
+| `probing` | `working − used`, but no more than the [trials](#probing) that may be added |
 | `tripped`, `stopped` | None |
 
 Then, for each class from 0 to 9:
 
-1. Compute the number of slots that must stay free: the sum of `max(0, reserved − used in that class)` across all more urgent classes. Skip this step while `probing`.
+1. Compute the number of slots that must stay free: the sum of `max(0, reserved − used in that class)` across all more urgent classes. For the first trial of a `probing` pool, this number is 0.
 2. While more slots are free than must stay free, choose a graph. A graph qualifies if its waiting tasks in this class outnumber its open offers in this class. Take the owner with the lowest `turn`, then the graph with the oldest `since`, then the lowest graph ID in byte order.
 3. Create a slot numbered `next_slot` with `offered = 1`, `wake_at = now + OFFER_REPEAT`, and `expires_at = now + START_WINDOW + max_attempt_ms + SLOT_MARGIN`. Set the owner's `turn` to `next_turn`, and increment `next_slot` and `next_turn`.
 
@@ -303,7 +303,7 @@ Then, for each class from 0 to 9:
 
 ### Outcomes
 
-Outcomes adjust how many slots the pool hands out. State changes apply only to slots numbered `epoch_slot` or higher. Whenever the pool's state changes, `epoch_slot` is set to `next_slot`, so outcomes from attempts granted before the change cannot stop a pool that was just resumed.
+Outcomes adjust how many slots the pool hands out. State changes apply only to slots numbered `epoch_slot` or higher, except [while `probing`](#probing). Whenever the pool's state changes, `epoch_slot` is set to `next_slot`, so outcomes from attempts granted before the change cannot stop a pool that was just resumed. The change from `probing` to `open` is the exception: it keeps `epoch_slot`, because the outcomes of the trials still say how the service is doing.
 
 | Outcome | Capacity | State |
 |---|---|---|
@@ -313,9 +313,33 @@ Outcomes adjust how many slots the pool hands out. State changes apply only to s
 | `unavailable` | | `failures` increases. At 10, or while `probing`, the pool becomes `tripped` until `now + min(5 min, 30 s × 2^(failures − 10))` |
 | `permanent` | | As for `succeeded` |
 | `operator` | | The pool becomes `stopped` |
-| `lost`, `unused` | | Nothing. While `probing`, another trial slot can be granted |
+| `lost`, `unused` | | Nothing. While `probing`, the [wait](#probing) for more trials starts again |
 
 While a pool is `stopped`, outcomes do not change its state.
+
+### Probing
+
+A pool that was `tripped` tests the service with a few attempts before it grants all slots again. While it is `probing`, slots numbered `epoch_slot` or higher are its trials.
+
+| Trials | How many may be added |
+|---|---|
+| None | One |
+| Some are still offered, or `state_until` is in the future | None |
+| All are held, and `state_until` is empty or has passed | As many as there are now. If `working − used` is not higher than that, the pool becomes `open` instead |
+
+Whenever trials are granted, `state_until` is set to `now + 60 s`. An attempt that has run for a minute without reporting `unavailable` is a weak sign that the service answers, so the number of trials doubles about once a minute. Without this rule, a short outage would leave a pool with a single running attempt for as long as that attempt takes.
+
+A pool that opens this way keeps its `failures`, because no attempt has proven anything yet. The next `unavailable` of a trial or a later attempt therefore trips it again at once, with a longer pause.
+
+Attempts that were granted before the pool tripped can still be running while it is `probing`:
+
+| Outcome of an older attempt | Effect |
+|---|---|
+| `succeeded`, `transient`, `throttled`, `permanent` | The service answers, so the pool becomes `open` with `failures = 0`, as after the same outcome of a trial |
+| `unavailable` | `state_until = now + 60 s` |
+| `operator`, `lost`, `unused` | Nothing |
+
+A trial that nobody started or whose executor disappeared proves nothing. It stops counting when its slot is returned, and `lost` and `unused` set `state_until = now + 60 s`. The pool does not know whether a held slot has been started. Without executors, trials are returned after `START_WINDOW`, so their number stops growing after a few minutes and then falls back to one, unless the pool had so few free slots that it opened before.
 
 ### Pool timer
 
@@ -323,7 +347,7 @@ While a pool is `stopped`, outcomes do not change its state.
 |---|---|
 | A slot has reached `expires_at` | Delete it |
 | An offered slot has reached `wake_at` | Send the grant again and set `wake_at = now + OFFER_REPEAT` |
-| `tripped` and `state_until` reached | The pool becomes `probing` |
+| `state_until` reached | Clear it. If the pool is `tripped`, it becomes `probing` |
 | `recover_at` reached | Increase `working` by `ceil(capacity / 20)`, up to `capacity`. Set `recover_at = now + 30 s`, or clear it if `capacity` is reached |
 
 ### Configure, stop and resume
