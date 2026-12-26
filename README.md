@@ -8,8 +8,8 @@ stepwell is a small, durable task-graph engine in Rust that runs as a separate s
 
 stepwell is made for workloads that fan out into many slow, rate-limited, or unreliable calls:
 
-- **Durable graphs:** task dependencies, retries, timeouts, and cancellation survive crashes and duplicate messages.
-- **Shared pools:** concurrency limits apply across graphs, with priority classes, fair sharing between owners, and an optional limit per owner.
+- **Durable graphs:** task dependencies, delays, retries, timeouts, and cancellation survive crashes and duplicate messages.
+- **Shared pools:** limits for concurrency and for the rate of attempts apply across graphs, with priority classes, fair sharing between owners, and an optional limit per owner.
 - **Partial re-runs:** when an amendment changes an input, only the tasks affected by that change run again.
 - **Ordered events:** each graph produces a numbered event stream so an application can record outcomes such as metered usage exactly once.
 

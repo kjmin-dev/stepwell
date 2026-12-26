@@ -166,7 +166,7 @@ Reference hardware for the standalone server and for each database is 4 virtual 
 
 ### Results
 
-These results do not come from the reference hardware. They were measured on 2026-12-26 on a laptop with an Apple M1 (8 cores), where one server, the database, and the benchmark ran next to other programs. Expect differences of up to a factor of two between runs. On macOS, SQLite and PostgreSQL do not wait until the drive has emptied its own cache, so commits are faster than on a server with the same settings.
+These results do not come from the reference hardware. They were measured on 2026-12-26 with version 0.1.0 on a laptop with an Apple M1 (8 cores), where one server, the database, and the benchmark ran next to other programs. Expect differences of up to a factor of two between runs. On macOS, SQLite and PostgreSQL do not wait until the drive has emptied its own cache, so commits are faster than on a server with the same settings.
 
 | Scenario | SQLite | PostgreSQL 19 | MySQL 9.7 |
 |---|---|---|---|
