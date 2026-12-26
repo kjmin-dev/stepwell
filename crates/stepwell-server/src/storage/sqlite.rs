@@ -429,7 +429,8 @@ impl Files {
     pub async fn wake(self: &Arc<Self>, id: UnitId) -> Result<Option<Woken>> {
         let unit = id.clone();
         self.blocking_in_turn(&unit, move |files| {
-            let was_open = lock(&files.open).contains_key(&id);
+            let slot = lock(&files.open).get(&id).cloned();
+            let was_open = slot.is_some_and(|slot| lock(&slot.database).is_some());
             let woken = files.with(&id, false, |database| {
                 if identity(database, id.kind)?.is_none() {
                     return Ok(None);
@@ -762,6 +763,31 @@ mod tests {
             .transact::<Graph>(id.clone(), events, 1)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restored_graph_without_work_is_closed_at_once() {
+        let directory =
+            std::env::temp_dir().join(format!("stepwell-restored-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let [active, settled] = ["active", "settled"].map(|id| UnitId::graph(name("n"), name(id)));
+        let files = Files::open(&directory, 8).unwrap();
+        submit(&files, &active, 1).await;
+        submit(&files, &settled, 0).await;
+        files.close();
+        drop(files);
+        let files = Files::open(&directory, 8).unwrap();
+        for id in [&active, &settled] {
+            assert!(files.wake(id.clone()).await.unwrap().is_some());
+        }
+        let is_open = |id: &UnitId| lock(&files.open).contains_key(id);
+        assert!(is_open(&active) && !is_open(&settled));
+        // One that was open already stays open.
+        submit(&files, &settled, 0).await;
+        files.wake(settled.clone()).await.unwrap();
+        assert!(is_open(&settled));
+        files.close();
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[tokio::test]

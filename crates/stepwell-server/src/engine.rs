@@ -116,6 +116,8 @@ pub struct Engine {
     pub requests: Semaphore,
     /// Requests that wait for attempts or events.
     pub waiting: Semaphore,
+    /// Memory for large bodies in KiB.
+    pub bodies: Semaphore,
     pub(crate) http: reqwest::Client,
     /// Events that are on their way to sinks.
     pub(crate) pushes: Pushes,
@@ -236,6 +238,7 @@ impl Engine {
             offers: Offers::default(),
             requests: Semaphore::new(limits.requests),
             waiting: Semaphore::new(limits.waiting_requests),
+            bodies: Semaphore::new(crate::http::BODIES),
             http,
             pushes: Pushes::default(),
             access: RwLock::new(Arc::new(access)),

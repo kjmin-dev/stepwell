@@ -17,7 +17,7 @@ use stepwell_core::{Name, UnitId};
 use stepwell_host::response::{self, EventKind, Response};
 use stepwell_host::{ApiError, Call, Endpoint, MAX_BODY, PoolCall};
 use stepwell_protocol::{Claimed, ErrorCode, REQUEST_ID_HEADER, RUN_TOKEN_HEADER};
-use tokio::sync::SemaphorePermit;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::engine::Engine;
 use crate::listener::Connection;
@@ -30,6 +30,13 @@ const POLL: Duration = Duration::from_millis(500);
 const BODY_PAUSE: Duration = Duration::from_secs(30);
 /// Bytes of a body that have to arrive in each second after that time, on average.
 const BODY_RATE: usize = 1_024;
+/// Memory in KiB for the large parts of all bodies together, 256 MiB.
+pub const BODIES: usize = 256 * 1_024;
+/// Bytes at the beginning of each body that do not count, so that only large submissions wait for
+/// each other. Results and checkpoints are smaller.
+const SMALL: usize = 128 * 1_024;
+/// How long a body waits for memory.
+const MEMORY_WAIT: Duration = Duration::from_secs(5);
 
 /// The router of the public protocol.
 pub fn public(engine: Arc<Engine>) -> Router {
@@ -150,7 +157,13 @@ fn overloaded() -> ApiError {
     )
 }
 
-async fn read_body(headers: &HeaderMap, body: Body) -> Result<Bytes, ApiError> {
+/// Reads a body. The permit belongs to its memory. A large body takes all of it at once. Otherwise,
+/// many of them could each hold a part of the memory, and none of them would end.
+async fn read_body<'a>(
+    headers: &HeaderMap,
+    body: Body,
+    memory: &'a Semaphore,
+) -> Result<(Bytes, SemaphorePermit<'a>), ApiError> {
     let is_json = text(headers, "content-type").is_some_and(|value| {
         value
             .split(';')
@@ -172,6 +185,9 @@ async fn read_body(headers: &HeaderMap, body: Body) -> Result<Bytes, ApiError> {
     if length.is_some_and(|length| length > MAX_BODY) {
         return Err(too_large());
     }
+    let large = length.unwrap_or(MAX_BODY).saturating_sub(SMALL);
+    let large = u32::try_from(large.div_ceil(1_024)).unwrap_or(u32::MAX);
+    let mut held = memory.try_acquire_many(0).map_err(|_| overloaded())?;
     let mut bytes = Vec::with_capacity(length.unwrap_or(0));
     let mut parts = body.into_data_stream();
     let started = tokio::time::Instant::now();
@@ -185,11 +201,15 @@ async fn read_body(headers: &HeaderMap, body: Body) -> Result<Bytes, ApiError> {
             ApiError::new(ErrorCode::RequestTimeout, "the body did not arrive in time")
         })?;
         let Some(part) = part else {
-            return Ok(bytes.into());
+            return Ok((bytes.into(), held));
         };
         let part = part.map_err(|_| ApiError::invalid("the body is not complete"))?;
         if bytes.len() + part.len() > MAX_BODY {
             return Err(too_large());
+        }
+        if held.num_permits() == 0 && bytes.len() + part.len() > SMALL {
+            let all = tokio::time::timeout(MEMORY_WAIT, memory.acquire_many(large)).await;
+            held.merge(all.ok().and_then(Result::ok).ok_or_else(overloaded)?);
         }
         bytes.extend_from_slice(&part);
     }
@@ -226,10 +246,11 @@ async fn answer(
     let (endpoint, label) = Endpoint::parse(method, head.uri.path())?;
     outcome.label = label;
     token.require(endpoint.scopes())?;
-    let body = if endpoint.has_body() {
-        read_body(&head.headers, body).await?
+    let (body, memory) = if endpoint.has_body() {
+        let (body, memory) = read_body(&head.headers, body, &engine.bodies).await?;
+        (body, Some(memory))
     } else {
-        Bytes::new()
+        (Bytes::new(), None)
     };
     let run_token = text(&head.headers, RUN_TOKEN_HEADER);
     let namespace = &token.namespace;
@@ -243,6 +264,8 @@ async fn answer(
         &access.keys,
     )?;
     drop(body);
+    // The payloads of a graph stay in memory until they are stored.
+    let _memory = memory.filter(|_| matches!(call, Call::Graph { .. }));
     match call {
         Call::Graph {
             graph,
@@ -481,8 +504,49 @@ mod tests {
     async fn read_slowly(body: Body) -> Result<usize, ErrorCode> {
         let headers = [(header::CONTENT_TYPE, "application/json")];
         let headers = headers.map(|(name, value)| (name, HeaderValue::from_static(value)));
-        let result = read_body(&HeaderMap::from_iter(headers), body).await;
-        result.map(|bytes| bytes.len()).map_err(|error| error.code)
+        let memory = Semaphore::new(BODIES);
+        let result = read_body(&HeaderMap::from_iter(headers), body, &memory).await;
+        result
+            .map(|(bytes, _)| bytes.len())
+            .map_err(|error| error.code)
+    }
+
+    /// Reads a body of this many KiB, with a header that says so. It takes a second.
+    async fn read_large(kibibytes: usize, memory: &Semaphore) -> Result<(usize, usize), ErrorCode> {
+        let json = HeaderValue::from_static("application/json");
+        let length = HeaderValue::from(kibibytes * 1_024);
+        let headers = [
+            (header::CONTENT_TYPE, json),
+            (header::CONTENT_LENGTH, length),
+        ];
+        let body = slow(4, kibibytes * 256, Duration::from_millis(250));
+        let result = read_body(&HeaderMap::from_iter(headers), body, memory).await;
+        let (bytes, held) = result.map_err(|error| error.code)?;
+        Ok((bytes.len(), held.num_permits()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_bodies_wait_for_each_other_and_small_ones_do_not() {
+        let memory = Semaphore::new(2_048);
+        let started = tokio::time::Instant::now();
+        // Two of them fit at the same time, and each group takes a second.
+        let all = [(); 8].map(|()| read_large(1_024, &memory));
+        let (all, small) = tokio::join!(futures_util::future::join_all(all), async {
+            let small = read_large(128, &memory).await;
+            (small, started.elapsed().as_secs())
+        });
+        let expected = Ok((1_024 * 1_024, 1_024 - 128));
+        assert!(all.iter().all(|read| *read == expected), "{all:?}");
+        // The first quarter of each body is read before it needs the memory.
+        assert_eq!(started.elapsed().as_millis(), 4 * 1_000 + 250);
+        assert_eq!(small, (Ok((SMALL, 0)), 1));
+        assert_eq!(memory.available_permits(), 2_048);
+        // Nobody waits longer than a few seconds.
+        let _held = memory.acquire_many(2_000).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let refused = read_large(1_024, &memory).await;
+        assert_eq!(refused, Err(ErrorCode::Overloaded));
+        assert_eq!(started.elapsed(), Duration::from_millis(250) + MEMORY_WAIT);
     }
 
     #[tokio::test(start_paused = true)]
