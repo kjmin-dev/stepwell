@@ -297,11 +297,7 @@ impl Files {
         let Some(open) = database.as_ref() else {
             return Ok(true);
         };
-        let sql = match id.kind {
-            UnitKind::Graph => "SELECT count(*) FROM graph",
-            UnitKind::Pool => "SELECT count(*) FROM pool",
-        };
-        if open.query_row(sql, [], |row| row.get::<_, i64>(0))? > 0 {
+        if identity(open, id.kind)?.is_some() {
             return Ok(false);
         }
         *database = None;

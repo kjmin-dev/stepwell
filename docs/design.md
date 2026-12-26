@@ -310,6 +310,7 @@ The same seeded runs execute against [every supported database](storage.md#tests
 |---|---|
 | Library or service? | Separate service; both hosts embed the shared core library |
 | Who runs SQL? | Only the hosts, through one storage crate per database |
+| Why no ORM? | The compiler and the databases [check plain SQL](storage.md#statements) without one, and no library covers all databases and hosts |
 | Which databases? | SQLite, PostgreSQL, and MySQL. Supporting another database requires its own schema, migrations, and simulator tests, and further databases would add little |
 | Where does execution history go for analysis? | To the application via the event feed; the application can forward it to an analytical store |
 | How is state encoded? | Explicit columns with permanent integer codes, never serialized structs |

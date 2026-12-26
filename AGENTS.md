@@ -36,7 +36,7 @@ When you change behavior, update its spec doc in the same change. If a spec leav
 3. **Leave scheduling in the core.** Hosts never pick between tasks; if a host needs to choose which task goes next, move that rule into `stepwell-core`.
 4. **Keep user domain concepts out.** Payloads and results are opaque bytes to the engine. Product-specific concepts such as billing, upstream providers, or business terms never appear in any crate.
 5. **Never edit or reuse released formats.** Once shipped in a release, integer codes, migrations, and protocol examples are never modified or reused.
-6. **Give every engine field its own column.** Engine state is never stored as a serialized blob or struct.
+6. **Give every engine field its own column.** Engine state is never stored as a serialized blob or struct. Enter each column in `stepwell_core::columns::tables`, and define every statement with `statements!`, as [docs/storage.md](docs/storage.md#statements) describes.
 7. **Keep behavior identical across databases.** Every schema uses the same names and integer codes for the same data. A database-specific feature may improve speed, but it must never change results.
 8. **Cover new transitions in the simulator.** Changing a state machine requires extending the simulator's fault injection or invariant checks to exercise the change. Add a [deliberate error](docs/testing.md#testing-the-tests) that the new check must catch.
 9. **No `unsafe`.** Workspace lints forbid it.

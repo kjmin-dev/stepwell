@@ -8,10 +8,10 @@ use std::fmt::Write as _;
 
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, SslOpts, Value as MyValue};
-use stepwell_core::columns::Value;
+use stepwell_core::columns::{Column, Mismatch, Type, Value};
 
 use crate::Error;
-use crate::batch::{Param, Statement, Write};
+use crate::batch::{BEGIN_READ, Param, Statement, Write};
 use crate::driver::{KEEPALIVE, Options, Row, answer};
 use crate::error::Result;
 use crate::tables::Kind;
@@ -23,20 +23,31 @@ const ROWS: usize = 1 << 20;
 /// From this number of rows on, an update joins a list of rows.
 const JOINED: usize = 8;
 
-pub(crate) fn bytes(row: &mysql_async::Row, column: usize) -> Option<&[u8]> {
-    match row.as_ref(column)? {
-        MyValue::Bytes(bytes) => Some(bytes),
-        _ => None,
+pub(crate) fn bytes(
+    row: &mysql_async::Row,
+    column: usize,
+) -> std::result::Result<Option<&[u8]>, Mismatch> {
+    match row.as_ref(column) {
+        Some(MyValue::NULL) => Ok(None),
+        Some(MyValue::Bytes(bytes)) => Ok(Some(bytes)),
+        _ => Err(Mismatch),
     }
 }
 
-pub(crate) fn int(row: &mysql_async::Row, column: usize) -> Option<i64> {
-    match row.as_ref(column)? {
-        MyValue::Int(value) => Some(*value),
-        MyValue::UInt(value) => i64::try_from(*value).ok(),
-        MyValue::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.parse().ok(),
+pub(crate) fn int(
+    row: &mysql_async::Row,
+    column: usize,
+) -> std::result::Result<Option<i64>, Mismatch> {
+    let value = match row.as_ref(column) {
+        Some(MyValue::NULL) => return Ok(None),
+        Some(MyValue::Int(value)) => Some(*value),
+        Some(MyValue::UInt(value)) => i64::try_from(*value).ok(),
+        Some(MyValue::Bytes(bytes)) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.parse().ok()),
         _ => None,
-    }
+    };
+    value.map(Some).ok_or(Mismatch)
 }
 
 impl From<mysql_async::Error> for Error {
@@ -149,9 +160,8 @@ fn push_list<T>(sql: &mut String, list: &[T], push: impl Fn(&mut String, &T)) {
     sql.push(')');
 }
 
-/// Translates the common dialect.
+/// Puts the values into the text.
 fn push_sql(out: &mut String, sql: &str, params: &[Param<'_>]) {
-    let sql = sql.replace('{', "(").replace('}', ")");
     let mut parts = sql.split('$');
     out.push_str(parts.next().unwrap_or_default());
     for part in parts {
@@ -189,6 +199,12 @@ fn push_row(sql: &mut String, parent: Option<i64>, row: &[Value<'_>]) {
         push_value(sql, value);
     }
     sql.push(')');
+}
+
+/// The names of the columns with commas.
+fn names(columns: &[Column]) -> String {
+    let names: Vec<&str> = columns.iter().map(|column| column.name).collect();
+    names.join(", ")
 }
 
 /// Collects statements, and sends them when there is enough text.
@@ -229,8 +245,7 @@ impl Batch<'_> {
     }
 
     async fn insert(&mut self, parent: Option<i64>, write: &Write<'_>) -> Result<()> {
-        let table = write.table;
-        let columns = write.columns.join(", ");
+        let (table, columns) = (write.shape.table, names(write.shape.columns));
         let number = parent.map_or_else(String::new, |_| format!("{}, ", table.parent));
         let (mut is_first, mut start) = (true, 0);
         for (index, row) in write.rows.iter().enumerate() {
@@ -248,20 +263,17 @@ impl Batch<'_> {
             let is_last = index + 1 == write.rows.len();
             is_first = is_last || self.sql.len() - start >= ROWS;
             if is_first {
-                if write.kind == Kind::InsertNew {
+                if write.shape.kind == Kind::InsertNew {
                     // INSERT IGNORE would hide other errors as well.
                     let (table, number) = (table.name, table.parent);
                     let _ = write!(
                         self.sql,
                         " ON DUPLICATE KEY UPDATE {number} = {table}.{number}"
                     );
-                } else if write.kind == Kind::Upsert {
+                } else if write.shape.kind == Kind::Upsert {
                     self.sql.push_str(" AS v ON DUPLICATE KEY UPDATE ");
-                    let changing = write
-                        .columns
-                        .iter()
-                        .filter(|name| !table.key.contains(name));
-                    for (index, name) in changing.enumerate() {
+                    let changing = write.shape.columns.iter().filter(|column| !column.key);
+                    for (index, Column { name, .. }) in changing.enumerate() {
                         let comma = if index > 0 { ", " } else { "" };
                         let _ = write!(self.sql, "{comma}{name} = v.{name}");
                     }
@@ -273,30 +285,20 @@ impl Batch<'_> {
     }
 
     async fn update(&mut self, parent: i64, write: &Write<'_>) -> Result<()> {
-        let table = write.table;
-        let is_key = |name: &&str| table.key.contains(name);
+        let (table, columns) = (write.shape.table, write.shape.columns);
         if write.rows.len() < JOINED {
             for (index, row) in write.rows.iter().enumerate() {
                 let _ = write!(self.sql, "UPDATE {} SET ", table.name);
+                let values = || columns.iter().zip(row);
                 let mut comma = "";
-                for (name, value) in write
-                    .columns
-                    .iter()
-                    .zip(row)
-                    .filter(|(name, _)| !is_key(name))
-                {
-                    let _ = write!(self.sql, "{comma}{name} = ");
+                for (column, value) in values().filter(|(column, _)| !column.key) {
+                    let _ = write!(self.sql, "{comma}{} = ", column.name);
                     push_value(&mut self.sql, value);
                     comma = ", ";
                 }
                 let _ = write!(self.sql, " WHERE {} = {parent}", table.parent);
-                for (name, value) in write
-                    .columns
-                    .iter()
-                    .zip(row)
-                    .filter(|(name, _)| is_key(name))
-                {
-                    let _ = write!(self.sql, " AND {name} = ");
+                for (column, value) in values().filter(|(column, _)| column.key) {
+                    let _ = write!(self.sql, " AND {} = ", column.name);
                     push_value(&mut self.sql, value);
                 }
                 self.end(index + 1 == write.rows.len()).await?;
@@ -316,19 +318,16 @@ impl Batch<'_> {
                     break;
                 }
             }
-            let columns = write.columns.join(", ");
             let _ = write!(
                 self.sql,
-                ") AS v({columns}) ON t.{} = {parent}",
+                ") AS v({}) ON t.{} = {parent}",
+                names(columns),
                 table.parent
             );
-            for (column, name) in write.columns.iter().enumerate() {
-                if !is_key(name) {
-                    continue;
-                }
+            for Column { name, kind, .. } in columns.iter().filter(|column| column.key) {
                 // Without this, MySQL would compare names in the character set of the connection,
                 // where upper and lower case are equal.
-                if matches!(write.rows[0][column], Value::Text(_)) {
+                if *kind == Type::Text {
                     let _ = write!(
                         self.sql,
                         " AND t.{name} = CONVERT(v.{name} USING ascii) COLLATE ascii_bin"
@@ -338,12 +337,8 @@ impl Batch<'_> {
                 }
             }
             self.sql.push_str(" SET ");
-            for (index, name) in write
-                .columns
-                .iter()
-                .filter(|name| !is_key(name))
-                .enumerate()
-            {
+            let changing = columns.iter().filter(|column| !column.key);
+            for (index, Column { name, .. }) in changing.enumerate() {
                 let comma = if index > 0 { ", " } else { "" };
                 let _ = write!(self.sql, "{comma}t.{name} = v.{name}");
             }
@@ -355,14 +350,14 @@ impl Batch<'_> {
     async fn delete(&mut self, parent: i64, write: &Write<'_>) -> Result<()> {
         let parts = write.rows.chunks(1_000);
         let count = parts.len();
+        let (table, columns) = (write.shape.table, names(write.shape.columns));
         for (index, rows) in parts.enumerate() {
-            let table = write.table;
             let _ = write!(
                 self.sql,
                 "DELETE FROM {} WHERE {} = {parent}",
                 table.name, table.parent
             );
-            let _ = write!(self.sql, " AND ({}) IN (", write.columns.join(", "));
+            let _ = write!(self.sql, " AND ({columns}) IN (");
             for (index, row) in rows.iter().enumerate() {
                 if index > 0 {
                     self.sql.push(',');
@@ -377,10 +372,10 @@ impl Batch<'_> {
 
     async fn add(&mut self, statement: &Statement<'_>) -> Result<()> {
         match statement {
-            Statement::Sql(sql, params) => push_sql(&mut self.sql, sql.mysql(), params),
+            Statement::Sql(spec, params) => push_sql(&mut self.sql, spec.mysql, params),
             Statement::Write(parent, write) => {
-                return match write.kind {
-                    Kind::Insert | Kind::InsertNew | Kind::Upsert => {
+                return match write.shape.kind {
+                    Kind::Insert | Kind::InsertParent | Kind::InsertNew | Kind::Upsert => {
                         self.insert(Some(*parent), write).await
                     }
                     Kind::Update => self.update(*parent, write).await,
@@ -392,18 +387,12 @@ impl Batch<'_> {
                 self.out_last_is_not_a_result();
                 self.sql.push_str("SELECT LAST_INSERT_ID()");
             }
-            Statement::Begin => self.sql.push_str("START TRANSACTION"),
             Statement::BeginRead => {
                 self.sql
                     .push_str("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
                 self.end(false).await?;
-                self.sql
-                    .push_str("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+                self.sql.push_str(BEGIN_READ.spec.mysql);
             }
-            Statement::Commit => self.sql.push_str("COMMIT"),
-            Statement::Clock => self
-                .sql
-                .push_str("SELECT CAST(ROUND(UNIX_TIMESTAMP(SYSDATE(3)) * 1000) AS SIGNED)"),
         }
         self.end(true).await
     }
@@ -456,7 +445,7 @@ mod tests {
         ];
         push_sql(
             &mut sql,
-            "a = $1 b = $2 c = ANY($3) d = ANY($4) AND e = $5 AND f IN {SELECT 1};",
+            "a = $1 b = $2 c = ANY($3) d = ANY($4) AND e = $5 AND f IN (SELECT 1);",
             &params,
         );
         assert_eq!(

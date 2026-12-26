@@ -7,6 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use stepwell_core::Bytes;
+use stepwell_core::columns::Mismatch;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
@@ -66,24 +67,30 @@ pub enum Row {
 }
 
 impl stepwell_core::columns::Row for Row {
-    fn int(&self, column: usize) -> Option<i64> {
+    fn int(&self, column: usize) -> std::result::Result<Option<i64>, Mismatch> {
         match self {
             Self::Postgres(row) => postgres::int(row, column),
             Self::Mysql(row) => mysql::int(row, column),
         }
     }
 
-    fn text(&self, column: usize) -> Option<String> {
+    fn text(&self, column: usize) -> std::result::Result<Option<String>, Mismatch> {
         match self {
-            Self::Postgres(row) => row.try_get(column).ok(),
-            Self::Mysql(row) => String::from_utf8(mysql::bytes(row, column)?.to_vec()).ok(),
+            Self::Postgres(row) => row.try_get(column).map_err(|_| Mismatch),
+            Self::Mysql(row) => {
+                let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).map_err(|_| Mismatch);
+                mysql::bytes(row, column)?.map(text).transpose()
+            }
         }
     }
 
-    fn blob(&self, column: usize) -> Option<Bytes> {
+    fn blob(&self, column: usize) -> std::result::Result<Option<Bytes>, Mismatch> {
         match self {
-            Self::Postgres(row) => row.try_get::<_, &[u8]>(column).ok().map(Bytes::from),
-            Self::Mysql(row) => mysql::bytes(row, column).map(Bytes::from),
+            Self::Postgres(row) => {
+                let bytes: Option<&[u8]> = row.try_get(column).map_err(|_| Mismatch)?;
+                Ok(bytes.map(Bytes::from))
+            }
+            Self::Mysql(row) => Ok(mysql::bytes(row, column)?.map(Bytes::from)),
         }
     }
 }
@@ -291,6 +298,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::batch::CLOCK;
 
     /// Knows just enough of the protocol of PostgreSQL to open a connection, and then stays
     /// silent. Reports when a statement arrives.
@@ -359,7 +367,7 @@ mod tests {
         let mut used = connections.get().await.unwrap();
         let other = connections.get().await.unwrap();
         connections.get().await.unwrap().release();
-        let hangs = async { used.run(&[Statement::Clock]).await.unwrap_err() };
+        let hangs = async { used.run(&[CLOCK.with(())]).await.unwrap_err() };
         let silence = async {
             statements.recv().await.unwrap();
             // From here on, nothing happens until the time is over.

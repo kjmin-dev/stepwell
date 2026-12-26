@@ -1,6 +1,8 @@
 //! Creating databases and migrating them to the current version.
 
-use crate::rows::{int, read};
+use stepwell_core::columns::Computed;
+
+use crate::statement::{Sql, statements};
 use crate::{Connection, Error};
 
 /// What a database contains.
@@ -27,6 +29,21 @@ const META: &str = "CREATE TABLE IF NOT EXISTS meta (
   schema_version  INTEGER NOT NULL,
   compatible_from INTEGER NOT NULL
 ) STRICT";
+
+type Versions = (Computed<i64>, Computed<i64>);
+
+statements! { ALL;
+    /// Whether the table `meta` exists.
+    HAS_META: () => Computed<bool> =
+        "SELECT count(*) FROM sqlite_master WHERE name = 'meta'";
+
+    /// The version of the database, and the oldest one that an engine has to know.
+    FOUND: () => Versions = "SELECT schema_version, compatible_from FROM meta";
+
+    PUT_FOUND: Versions => () =
+        "INSERT INTO meta (id, schema_version, compatible_from) VALUES (1, ?1, ?2) \
+         ON CONFLICT (id) DO UPDATE SET schema_version = ?1, compatible_from = ?2";
+}
 
 /// All versions of the schema in their order.
 pub const fn versions(kind: Kind) -> &'static [Version] {
@@ -58,19 +75,8 @@ pub fn open_with<C: Connection>(
     versions: &[Version],
     target: i64,
 ) -> Result<(), Error<C::Error>> {
-    db.execute(META, &[])?;
-    let stored = read(
-        db,
-        "SELECT schema_version, compatible_from FROM meta",
-        &[],
-        |row| {
-            Ok((
-                int(row, 0, "meta.schema_version")?,
-                int(row, 1, "meta.compatible_from")?,
-            ))
-        },
-    )?;
-    let (current, compatible_from) = stored.first().copied().unwrap_or((0, 0));
+    db.execute(Sql(META), &[])?;
+    let (current, compatible_from) = FOUND.first(db, ())?.unwrap_or((0, 0));
     if compatible_from > target {
         return Err(Error::Outdated { compatible_from });
     }
@@ -78,20 +84,25 @@ pub fn open_with<C: Connection>(
         if *version <= current || *version > target {
             continue;
         }
-        for statement in statements(sql) {
-            db.execute(statement, &[])?;
+        for statement in split(sql) {
+            db.execute(Sql(statement), &[])?;
         }
-        db.execute(
-            "INSERT INTO meta (id, schema_version, compatible_from) VALUES (1, ?1, ?2) \
-             ON CONFLICT (id) DO UPDATE SET schema_version = ?1, compatible_from = ?2",
-            &[(*version).into(), (*compatible_from).into()],
-        )?;
+        PUT_FOUND.run(db, (version, compatible_from))?;
     }
     Ok(())
 }
 
+/// Whether the database was created already.
+///
+/// # Errors
+///
+/// Fails if the statement fails.
+pub fn exists<C: Connection>(db: &C) -> Result<bool, Error<C::Error>> {
+    Ok(HAS_META.first(db, ())?.unwrap_or(false))
+}
+
 /// Splits a script. The schema contains no semicolon inside of a statement.
-fn statements(sql: &str) -> impl Iterator<Item = &str> {
+fn split(sql: &'static str) -> impl Iterator<Item = &'static str> {
     sql.split(';')
         .map(str::trim)
         .filter(|statement| !statement.is_empty())

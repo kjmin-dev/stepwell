@@ -1,5 +1,6 @@
 //! Sending statements to PostgreSQL.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::future::poll_fn;
@@ -10,28 +11,38 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use stepwell_core::columns::Value;
+use stepwell_core::columns::{Column, Mismatch, Type, Value};
 use tokio_postgres::types::{ToSql, Type as PgType};
 use tokio_postgres::{Client, Config, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use crate::batch::{Param, Statement, Write};
+use crate::Error;
+use crate::batch::{BEGIN_READ, Param, Statement, Write};
 use crate::driver::{ANSWER, KEEPALIVE, Options, Row, answer};
 use crate::error::Result;
-use crate::tables::{Kind, Type, type_of};
-use crate::{Error, tables};
+use crate::statement::{ParamType, Spec};
+use crate::tables::{Kind, Shape, Table};
 
 /// Statements that are sent before the first answer is read.
 const PIPELINE: usize = 512;
 
 type Parameter<'a> = Box<dyn ToSql + Sync + Send + 'a>;
 
-pub(crate) fn int(row: &tokio_postgres::Row, column: usize) -> Option<i64> {
-    match *row.columns().get(column)?.type_() {
-        PgType::INT2 => row.try_get::<_, i16>(column).ok().map(i64::from),
-        PgType::INT4 => row.try_get::<_, i32>(column).ok().map(i64::from),
-        _ => row.try_get(column).ok(),
-    }
+pub(crate) fn int(
+    row: &tokio_postgres::Row,
+    column: usize,
+) -> std::result::Result<Option<i64>, Mismatch> {
+    let kind = row.columns().get(column).ok_or(Mismatch)?.type_();
+    let value = match *kind {
+        PgType::INT2 => row
+            .try_get::<_, Option<i16>>(column)
+            .map(|value| value.map(i64::from)),
+        PgType::INT4 => row
+            .try_get::<_, Option<i32>>(column)
+            .map(|value| value.map(i64::from)),
+        _ => row.try_get(column),
+    };
+    value.map_err(|_| Mismatch)
 }
 
 impl From<tokio_postgres::Error> for Error {
@@ -148,7 +159,8 @@ impl Connector {
 
 pub(crate) struct Connection {
     client: Client,
-    prepared: HashMap<String, tokio_postgres::Statement>,
+    /// The statements that this connection has used, by the address of their description.
+    prepared: HashMap<usize, tokio_postgres::Statement>,
 }
 
 impl std::fmt::Debug for Connection {
@@ -157,205 +169,185 @@ impl std::fmt::Debug for Connection {
     }
 }
 
-/// A statement with typed parameters.
-struct Prepared<'a> {
-    sql: String,
-    types: Vec<PgType>,
+/// The description of a statement. Its text is needed only once for each connection.
+#[derive(Clone, Copy)]
+enum Source {
+    Sql(&'static Spec),
+    Write(&'static Shape),
+}
+
+impl Source {
+    fn address(self) -> usize {
+        match self {
+            Self::Sql(spec) => std::ptr::from_ref(spec).addr(),
+            Self::Write(shape) => std::ptr::from_ref(shape).addr(),
+        }
+    }
+
+    fn text(self) -> Cow<'static, str> {
+        match self {
+            Self::Sql(spec) => spec.postgres.into(),
+            Self::Write(shape) => shape.postgres().into(),
+        }
+    }
+
+    fn types(self) -> Vec<PgType> {
+        match self {
+            Self::Sql(spec) => {
+                let types = spec.params.iter().map(|param| match param {
+                    ParamType::Int => PgType::INT8,
+                    ParamType::Text => PgType::TEXT,
+                    ParamType::Ints => PgType::INT8_ARRAY,
+                    ParamType::Texts => PgType::TEXT_ARRAY,
+                });
+                types.collect()
+            }
+            Self::Write(shape) => {
+                let parent = (shape.kind != Kind::InsertParent).then_some(PgType::INT8);
+                let lists = shape.columns.iter().map(|column| match column.kind {
+                    Type::Int => PgType::INT8_ARRAY,
+                    Type::Text => PgType::TEXT_ARRAY,
+                    Type::Blob => PgType::BYTEA_ARRAY,
+                });
+                parent.into_iter().chain(lists).collect()
+            }
+        }
+    }
+}
+
+/// A statement with its parameters.
+struct Call<'a> {
+    source: Source,
     params: Vec<Parameter<'a>>,
 }
 
-impl<'a> Prepared<'a> {
-    fn plain(sql: &str) -> Self {
-        Self {
-            sql: sql.to_owned(),
-            types: Vec::new(),
-            params: Vec::new(),
-        }
-    }
+/// The values of one column as an array.
+fn list<'a, T>(
+    write: &Write<'a>,
+    column: usize,
+    convert: impl Fn(Value<'a>) -> Option<T>,
+) -> Vec<Option<T>> {
+    let values = write.rows.iter().map(|row| match row[column] {
+        Value::Null => None,
+        // The types of a shape are those of its values.
+        value => Some(convert(value).expect("a value has the type of its column")),
+    });
+    values.collect()
+}
 
-    fn push(&mut self, kind: PgType, value: Parameter<'a>) {
-        self.types.push(kind);
-        self.params.push(value);
-    }
-
-    fn push_param(&mut self, param: &Param<'a>) {
-        match param {
-            Param::One(Value::Null) => self.push(PgType::INT8, Box::new(None::<i64>)),
-            Param::One(Value::Int(value)) => self.push(PgType::INT8, Box::new(*value)),
-            Param::One(Value::Text(text)) => self.push(PgType::TEXT, Box::new(*text)),
-            Param::One(Value::Blob(blob)) => self.push(PgType::BYTEA, Box::new(*blob)),
-            Param::Ints(list) => self.push(PgType::INT8_ARRAY, Box::new(list.clone())),
-            Param::Texts(list) => self.push(PgType::TEXT_ARRAY, Box::new(list.clone())),
-        }
-    }
-
-    /// Adds the values of one column as an array.
-    fn push_column(&mut self, name: &str, write: &Write<'a>, column: usize) {
-        let values = write.rows.iter().map(|row| row[column]);
-        match type_of(name) {
-            Type::Int => {
-                let list: Vec<Option<i64>> = values
-                    .map(|value| {
-                        if let Value::Int(value) = value {
-                            Some(value)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                self.push(PgType::INT8_ARRAY, Box::new(list));
-            }
-            Type::Text => {
-                let list: Vec<Option<&'a str>> = values
-                    .map(|value| {
-                        if let Value::Text(value) = value {
-                            Some(value)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                self.push(PgType::TEXT_ARRAY, Box::new(list));
-            }
-            Type::Blob => {
-                let list: Vec<Option<&'a [u8]>> = values
-                    .map(|value| {
-                        if let Value::Blob(value) = value {
-                            Some(value)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                self.push(PgType::BYTEA_ARRAY, Box::new(list));
-            }
-        }
-    }
-
+impl<'a> Call<'a> {
     fn write(parent: Option<i64>, write: &Write<'a>) -> Self {
-        let mut prepared = Self::plain("");
-        let mut arrays = String::new();
-        if let Some(parent) = parent {
-            prepared.push(PgType::INT8, Box::new(parent));
-        }
-        let first = prepared.params.len() + 1;
-        for (column, name) in write.columns.iter().enumerate() {
-            let comma = if column > 0 { ", " } else { "" };
-            let _ = write!(arrays, "{comma}${}", column + first);
-            prepared.push_column(name, write, column);
-        }
-        let table = write.table.name;
-        let columns = write.columns.join(", ");
-        let tables::Table {
-            parent: number,
-            key,
-            ..
-        } = write.table;
-        prepared.sql = match write.kind {
-            Kind::Insert | Kind::InsertNew | Kind::Upsert => {
-                let mut sql = if parent.is_some() {
-                    format!(
-                        "INSERT INTO {table} ({number}, {columns}) \
-                         SELECT $1, v.* FROM unnest({arrays}) v"
-                    )
-                } else {
-                    format!("INSERT INTO {table} ({columns}) SELECT * FROM unnest({arrays}) v")
-                };
-                if write.kind != Kind::Insert {
-                    let key = [&[*number], *key].concat().join(", ");
-                    let _ = write!(sql, " ON CONFLICT ({key}) DO ");
-                }
-                if write.kind == Kind::InsertNew {
-                    sql.push_str("NOTHING");
-                } else if write.kind == Kind::Upsert {
-                    sql.push_str("UPDATE SET ");
-                    push_assignments(&mut sql, write, "excluded");
-                }
-                sql
+        let parent = parent.map(|parent| -> Parameter<'a> { Box::new(parent) });
+        let columns = write.shape.columns.iter().enumerate();
+        let lists = columns.map(|(at, column)| -> Parameter<'a> {
+            match column.kind {
+                Type::Int => Box::new(list(write, at, |value| match value {
+                    Value::Int(value) => Some(value),
+                    _ => None,
+                })),
+                Type::Text => Box::new(list(write, at, |value| match value {
+                    Value::Text(value) => Some(value),
+                    _ => None,
+                })),
+                Type::Blob => Box::new(list(write, at, |value| match value {
+                    Value::Blob(value) => Some(value),
+                    _ => None,
+                })),
             }
-            Kind::Update | Kind::Delete => {
-                // The subquery finds each row through the primary key. A join could start with
-                // all rows of the graph instead.
-                let (source, found) = if key.is_empty() {
-                    (
-                        format!("unnest({arrays}) v({columns})"),
-                        format!("t.{number} = $1"),
-                    )
-                } else {
-                    let mut find = format!("SELECT r.ctid FROM {table} r WHERE r.{number} = $1");
-                    push_conditions(&mut find, write);
-                    let source = format!(
-                        "(SELECT v.*, ({find}) AS found FROM unnest({arrays}) v({columns})) v"
-                    );
-                    (source, "t.ctid = v.found".to_owned())
-                };
-                if write.kind == Kind::Update {
-                    let mut sql = format!("UPDATE {table} t SET ");
-                    push_assignments(&mut sql, write, "v");
-                    let _ = write!(sql, " FROM {source} WHERE {found}");
-                    sql
-                } else if write.columns.len() == 1 {
-                    // Several rows can belong to each value. Besides, a claim of another instance
-                    // can move a row of `dispatch` at any time, so its place is not enough.
-                    format!("DELETE FROM {table} WHERE {number} = $1 AND {columns} = ANY({arrays})")
-                } else {
-                    format!("DELETE FROM {table} t USING {source} WHERE {found}")
-                }
+        });
+        Self {
+            source: Source::Write(write.shape),
+            params: parent.into_iter().chain(lists).collect(),
+        }
+    }
+
+    fn sql(spec: &'static Spec, params: &[Param<'a>]) -> Self {
+        let params = params.iter().map(|param| -> Parameter<'a> {
+            match param {
+                Param::One(Value::Null) => Box::new(None::<i64>),
+                Param::One(Value::Int(value)) => Box::new(*value),
+                Param::One(Value::Text(text)) => Box::new(*text),
+                Param::One(Value::Blob(blob)) => Box::new(*blob),
+                Param::Ints(list) => Box::new(list.clone()),
+                Param::Texts(list) => Box::new(list.clone()),
             }
-        };
-        prepared
+        });
+        Self {
+            source: Source::Sql(spec),
+            params: params.collect(),
+        }
     }
 
     fn new(statement: &Statement<'a>) -> Self {
         match statement {
-            Statement::Sql(sql, params) => {
-                let sql = sql
-                    .postgres()
-                    .replace("IN {", "= ANY(ARRAY(")
-                    .replace('}', "))");
-                let mut prepared = Self::plain(&sql);
-                for param in params {
-                    prepared.push_param(param);
-                }
-                prepared
-            }
+            Statement::Sql(spec, params) => Self::sql(spec, params),
             Statement::Write(parent, write) => Self::write(Some(*parent), write),
-            Statement::InsertParent(write) => {
-                let mut prepared = Self::write(None, write);
-                let _ = write!(prepared.sql, " RETURNING {}", write.table.parent);
-                prepared
-            }
-            Statement::Begin => Self::plain("BEGIN"),
-            Statement::BeginRead => {
-                Self::plain("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            }
-            Statement::Commit => Self::plain("COMMIT"),
-            Statement::Clock => {
-                Self::plain("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint")
-            }
+            Statement::InsertParent(write) => Self::write(None, write),
+            Statement::BeginRead => Self::sql(&BEGIN_READ.spec, &[]),
         }
     }
 }
 
-fn push_assignments(sql: &mut String, write: &Write<'_>, source: &str) {
-    let changing = write
-        .columns
-        .iter()
-        .filter(|name| !write.table.key.contains(name));
-    for (index, name) in changing.enumerate() {
-        let comma = if index > 0 { ", " } else { "" };
-        let _ = write!(sql, "{comma}{name} = {source}.{name}");
+impl Shape {
+    /// The text for PostgreSQL. `$1` is the number of the graph or pool, unless it is inserted. The
+    /// other parameters are arrays with the values of each column.
+    pub fn postgres(&self) -> String {
+        let Table { name, parent, .. } = self.table;
+        let first = if self.kind == Kind::InsertParent {
+            1
+        } else {
+            2
+        };
+        let names = join(self.columns, ", ", |column| column.name.into());
+        let arrays: Vec<String> = (first..)
+            .take(self.columns.len())
+            .map(|number| format!("${number}"))
+            .collect();
+        let arrays = arrays.join(", ");
+        let keys: Vec<Column> = self.columns.iter().copied().filter(|c| c.key).collect();
+        let others: Vec<Column> = self.columns.iter().copied().filter(|c| !c.key).collect();
+        let set = |source| join(&others, ", ", |c| format!("{0} = {source}.{0}", c.name));
+        // The subquery finds each row through the primary key. A join could start with all rows of
+        // the graph instead.
+        let found = || {
+            let is_same = join(&keys, "", |c| format!(" AND r.{0} = v.{0}", c.name));
+            format!(
+                "(SELECT v.*, (SELECT r.ctid FROM {name} r WHERE r.{parent} = $1{is_same}) \
+                 AS found FROM unnest({arrays}) v({names})) v WHERE t.ctid = v.found"
+            )
+        };
+        let insert = || {
+            format!("INSERT INTO {name} ({parent}, {names}) SELECT $1, v.* FROM unnest({arrays}) v")
+        };
+        let conflict = || {
+            let keys = join(&keys, "", |c| format!(", {}", c.name));
+            format!("{} ON CONFLICT ({parent}{keys}) DO", insert())
+        };
+        match self.kind {
+            Kind::Insert => insert(),
+            Kind::InsertNew => format!("{} NOTHING", conflict()),
+            Kind::Upsert => format!("{} UPDATE SET {}", conflict(), set("excluded")),
+            Kind::InsertParent => format!(
+                "INSERT INTO {name} ({names}) SELECT * FROM unnest({arrays}) v RETURNING {parent}"
+            ),
+            Kind::Update if keys.is_empty() => format!(
+                "UPDATE {name} t SET {} FROM unnest({arrays}) v({names}) WHERE t.{parent} = $1",
+                set("v")
+            ),
+            Kind::Update => format!("UPDATE {name} t SET {} FROM {}", set("v"), found()),
+            // Several rows can belong to each value. Besides, a claim of another instance can move
+            // a row of `dispatch` at any time, so its place is not enough.
+            Kind::Delete if keys.len() == 1 => {
+                format!("DELETE FROM {name} WHERE {parent} = $1 AND {names} = ANY({arrays})")
+            }
+            Kind::Delete => format!("DELETE FROM {name} t USING {}", found()),
+        }
     }
 }
 
-fn push_conditions(sql: &mut String, write: &Write<'_>) {
-    for name in write
-        .columns
-        .iter()
-        .filter(|name| write.table.key.contains(name))
-    {
-        let _ = write!(sql, " AND r.{name} = v.{name}");
-    }
+fn join(columns: &[Column], separator: &str, text: impl Fn(&Column) -> String) -> String {
+    let texts: Vec<String> = columns.iter().map(text).collect();
+    texts.join(separator)
 }
 
 impl Connection {
@@ -374,26 +366,33 @@ impl Connection {
     }
 
     /// Prepares the statements that this connection has not used yet, with one round trip.
-    async fn prepare(&mut self, list: &[Prepared<'_>]) -> Result<()> {
-        let mut missing: Vec<&Prepared<'_>> = Vec::new();
-        for prepared in list {
-            if !self.prepared.contains_key(&prepared.sql)
-                && missing.iter().all(|other| other.sql != prepared.sql)
+    async fn prepare(&mut self, calls: &[Call<'_>]) -> Result<()> {
+        let mut missing: Vec<Source> = Vec::new();
+        for Call { source, .. } in calls {
+            let address = source.address();
+            if !self.prepared.contains_key(&address)
+                && missing.iter().all(|other| other.address() != address)
             {
-                missing.push(prepared);
+                missing.push(*source);
             }
         }
-        let client = &self.client;
-        let running = missing
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let texts: Vec<_> = missing
             .iter()
-            .map(|prepared| -> BoxFuture<'_, _> {
-                Box::pin(client.prepare_typed(&prepared.sql, &prepared.types))
+            .map(|source| (source.text(), source.types()))
+            .collect();
+        let client = &self.client;
+        let running = texts
+            .iter()
+            .map(|(text, types)| -> BoxFuture<'_, _> {
+                Box::pin(client.prepare_typed(text, types))
             })
             .collect();
         let statements = in_order(running).await?;
-        for (prepared, statement) in missing.into_iter().zip(statements) {
-            self.prepared.insert(prepared.sql.clone(), statement);
-        }
+        let addresses = missing.into_iter().map(Source::address);
+        self.prepared.extend(addresses.zip(statements));
         Ok(())
     }
 
@@ -402,12 +401,12 @@ impl Connection {
     pub async fn run(&mut self, statements: &[Statement<'_>]) -> Result<Vec<Vec<Row>>> {
         let mut out = Vec::with_capacity(statements.len());
         for part in statements.chunks(PIPELINE) {
-            let list: Vec<Prepared<'_>> = part.iter().map(Prepared::new).collect();
-            self.prepare(&list).await?;
-            let mut running: Vec<BoxFuture<'_, _>> = Vec::with_capacity(list.len());
-            for prepared in &list {
-                let statement = &self.prepared[&prepared.sql];
-                let params: Vec<&(dyn ToSql + Sync)> = prepared
+            let calls: Vec<Call<'_>> = part.iter().map(Call::new).collect();
+            self.prepare(&calls).await?;
+            let mut running: Vec<BoxFuture<'_, _>> = Vec::with_capacity(calls.len());
+            for call in &calls {
+                let statement = &self.prepared[&call.source.address()];
+                let params: Vec<&(dyn ToSql + Sync)> = call
                     .params
                     .iter()
                     .map(|param| &**param as &(dyn ToSql + Sync))

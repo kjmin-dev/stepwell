@@ -69,6 +69,30 @@ An update of a task leaves out `wake_at` if it has not changed, because writing 
 
 Finishing a task with many dependents updates one row per dependent. A task may have thousands of dependents, so a host that reaches its database over a network reads and writes them in batches.
 
+### Statements
+
+The storage crates contain plain SQL and no ORM. The queries need window functions, recursive queries, and hints for the planner, the server sends many statements in one round trip, and Durable Objects have an interface of their own, which no library covers. Two mechanisms check the SQL instead:
+
+1. **The compiler checks what a statement takes and returns.** `stepwell_core::columns::tables` lists every column once, with its name, its Rust type, and whether it can be `NULL`. The rows of the core, the parameters, and the results of statements are made from these entries. A field that is missing, a misspelled column, a value of another type, or a wrong number of parameters does not compile.
+2. **The databases check the text.** All statements are known at compile time and are entered into a list. A test [prepares each of them](testing.md#storage-tests) on every supported database.
+
+A statement is defined together with its types. The words in braces stand for lists of columns, which the compiler writes into the text:
+
+```rust
+statements! { ALL;
+    TASK: task::task_key => TaskRow = "SELECT {columns} FROM task t WHERE t.task_key = ?1";
+    UPDATE_DEPS_LEFT: (task::task_no, task::deps_left) => () =
+        "UPDATE task SET {set} WHERE task_no = ?1";
+}
+```
+
+Rules for changes:
+
+- **Every statement is constant.** Only the macro `statements!` creates one, so no text is put together at run time. If a condition is optional, there are two statements. Text for MySQL is the exception: the server writes values into it, because MySQL [accepts several statements only as text](storage-shared.md#round-trips).
+- **A column is entered in `tables` once**, in the same change as the schemas. A test compares the entries with every database.
+- **A value of another type is an error.** Reading never treats it as `NULL`, and writing has no such case, because the types of a column and of its values are the same entry.
+- Migrations and the checks at the start of the server run once and are not in the list.
+
 ### Tests for every database
 
 `stepwell-sim` runs against any implementation of the storage interface. Every database backend must pass the same seeded runs and finish in the same state as the in-memory implementation.

@@ -1,145 +1,74 @@
 //! Reading and writing the rows of a pool.
 
 use stepwell_core::Name;
-use stepwell_core::columns::{POOL, Row as _, Value, class, int, name, number, pool};
+use stepwell_core::columns::tables::{demand, owner_turn, pool_class, pool_graph, pool_slot};
 use stepwell_core::model::{DemandRow, PoolGraphRow, PoolRow, PoolSlotRow};
 use stepwell_core::pool::{Change, Command, Load, Pool, Rows};
 
-use crate::batch::{Param, Query, Writes};
-use crate::database::Machine;
-use crate::tables::{CLASSES, DEMANDS, POOL_GRAPHS, POOL_SLOTS, POOLS, TURNS, Table};
+use crate::batch::{Query, Write, Writes};
+use crate::database::{Machine, Parent, pools};
+use crate::statement::{Int, Select, Texts, statements};
+use crate::tables::{
+    DELETE_CLASS, DELETE_DEMAND, DELETE_POOL_GRAPH, DELETE_POOL_SLOT, DELETE_TURN, INSERT_POOL,
+    PUT_CLASS, PUT_DEMAND, PUT_POOL_GRAPH, PUT_POOL_SLOT, PUT_TURN, UPDATE_POOL,
+};
 
-fn add_graph(row: &crate::Row, rows: &mut Rows) -> stepwell_core::columns::Read<()> {
-    let value = PoolGraphRow {
-        incarnation: int(row, 1, "pool_graph.incarnation")?,
-        seq: int(row, 2, "pool_graph.seq")?,
-    };
-    rows.graphs
-        .insert(name(row, 0, "pool_graph.graph_id")?, value);
-    Ok(())
+type Graph = (pool_graph::graph_id, PoolGraphRow);
+
+statements! { ALL;
+    POOL: Int => PoolRow = "SELECT {columns} FROM pool WHERE pool_no = $1";
+    /// Stores the time of the next timer, together with `WAKE_SELF`.
+    WAKE: Int => () =
+        "UPDATE pool SET wake_at = (SELECT min(at) FROM ( \
+         SELECT min(wake_at) AS at FROM pool_slot WHERE pool_no = $1 \
+         UNION ALL SELECT min(expires_at) FROM pool_slot WHERE pool_no = $1) w) \
+         WHERE pool_no = $1";
+    WAKE_SELF: Int => () =
+        "UPDATE pool SET wake_at = nullif(least( \
+         coalesce(wake_at, 9223372036854775807), coalesce(state_until, 9223372036854775807), \
+         coalesce(recover_at, 9223372036854775807)), 9223372036854775807) WHERE pool_no = $1";
+    CLASSES: Int => (pool_class::class, pool_class::reserved) =
+        "SELECT {columns} FROM pool_class WHERE pool_no = $1";
+    DEMAND: Int => ((demand::graph_id, demand::class), DemandRow) =
+        "SELECT {columns} FROM demand WHERE pool_no = $1";
+    TURNS: Int => (owner_turn::owner, owner_turn::turn) =
+        "SELECT {columns} FROM owner_turn WHERE pool_no = $1";
+    SLOTS: Int => (pool_slot::slot_no, PoolSlotRow) =
+        "SELECT {columns} FROM pool_slot WHERE pool_no = $1";
+    GRAPHS: Int => Graph = "SELECT {columns} FROM pool_graph WHERE pool_no = $1";
+    /// The graphs in the list, and those with demand or slots.
+    ACTIVE_GRAPHS: (Int, Texts) => Graph =
+        "SELECT {columns} FROM pool_graph WHERE pool_no = $1 \
+         AND (graph_id = ANY($2) \
+         OR graph_id IN (SELECT graph_id FROM demand WHERE pool_no = $1) \
+         OR graph_id IN (SELECT graph_id FROM pool_slot WHERE pool_no = $1))";
 }
 
 /// The queries for all rows. With `graphs`, rows of `pool_graph` are left out unless the graph is
 /// in the list or has demand or slots.
 pub(crate) fn queries(no: i64, graphs: Option<&[Name]>) -> Vec<Query<'_, Rows>> {
-    let all = vec![
-        Query::new(
-            format!("SELECT {POOL} FROM pool WHERE pool_no = $1"),
-            vec![no.into()],
-            |row, rows: &mut Rows| {
-                rows.pool = Some(pool(row)?);
-                Ok(())
-            },
-        ),
-        Query::new(
-            "SELECT class, reserved FROM pool_class WHERE pool_no = $1",
-            vec![no.into()],
-            |row, rows| {
-                rows.classes
-                    .insert(class(row, 0)?, number(row, 1, "pool_class.reserved")?);
-                Ok(())
-            },
-        ),
-        Query::new(
-            "SELECT graph_id, class, owner, waiting FROM demand WHERE pool_no = $1",
-            vec![no.into()],
-            |row, rows| {
-                let value = DemandRow {
-                    owner: name(row, 2, "demand.owner")?,
-                    waiting: number(row, 3, "demand.waiting")?,
-                };
-                rows.demand
-                    .insert((name(row, 0, "demand.graph_id")?, class(row, 1)?), value);
-                Ok(())
-            },
-        ),
-        Query::new(
-            "SELECT owner, turn FROM owner_turn WHERE pool_no = $1",
-            vec![no.into()],
-            |row, rows| {
-                let turn = int(row, 1, "owner_turn.turn")?;
-                rows.turns.insert(name(row, 0, "owner_turn.owner")?, turn);
-                Ok(())
-            },
-        ),
-        Query::new(
-            "SELECT slot_no, graph_id, class, owner, offered, granted_at, expires_at, wake_at \
-             FROM pool_slot WHERE pool_no = $1",
-            vec![no.into()],
-            |row, rows| {
-                let value = PoolSlotRow {
-                    graph_id: name(row, 1, "pool_slot.graph_id")?,
-                    class: class(row, 2)?,
-                    owner: name(row, 3, "pool_slot.owner")?,
-                    offered: int(row, 4, "pool_slot.offered")? != 0,
-                    granted_at: int(row, 5, "pool_slot.granted_at")?,
-                    expires_at: int(row, 6, "pool_slot.expires_at")?,
-                    wake_at: row.int(7),
-                };
-                rows.slots.insert(int(row, 0, "pool_slot.slot_no")?, value);
-                Ok(())
-            },
-        ),
-        match graphs {
-            None => Query::new(
-                "SELECT graph_id, incarnation, seq FROM pool_graph WHERE pool_no = $1",
-                vec![no.into()],
-                add_graph,
-            ),
-            Some(graphs) => Query::new(
-                "SELECT graph_id, incarnation, seq FROM pool_graph WHERE pool_no = $1 \
-                 AND (graph_id = ANY($2) \
-                 OR graph_id IN (SELECT graph_id FROM demand WHERE pool_no = $1) \
-                 OR graph_id IN (SELECT graph_id FROM pool_slot WHERE pool_no = $1))",
-                vec![
-                    no.into(),
-                    Param::Texts(graphs.iter().map(Name::as_str).collect()),
-                ],
-                add_graph,
-            ),
-        },
-    ];
-    all
-}
-
-fn all_columns(row: &PoolRow) -> Vec<Value<'_>> {
-    let names = [row.namespace.as_str(), row.pool_id.as_str()];
-    names
-        .into_iter()
-        .map(Value::from)
-        .chain(changing_columns(row))
-        .collect()
-}
-
-fn changing_columns(row: &PoolRow) -> Vec<Value<'_>> {
+    let add_graph = |(graph, row), rows: &mut Rows| {
+        rows.graphs.insert(graph, row);
+    };
     vec![
-        row.route.as_str().into(),
-        row.capacity.into(),
-        row.working.into(),
-        row.max_attempt_ms.into(),
-        row.max_per_owner.into(),
-        row.state.code().into(),
-        row.state_until.into(),
-        row.failures.into(),
-        row.throttled_at.into(),
-        row.recover_at.into(),
-        row.epoch_slot.into(),
-        row.next_slot.into(),
-        row.next_turn.into(),
+        POOL.each(no, |row, rows: &mut Rows| rows.pool = Some(row)),
+        CLASSES.each(no, |row, rows: &mut Rows| rows.classes.extend([row])),
+        DEMAND.each(no, |row, rows: &mut Rows| rows.demand.extend([row])),
+        TURNS.each(no, |row, rows: &mut Rows| rows.turns.extend([row])),
+        SLOTS.each(no, |row, rows: &mut Rows| rows.slots.extend([row])),
+        match graphs {
+            None => GRAPHS.each(no, add_graph),
+            Some(graphs) => {
+                let names = graphs.iter().map(Name::as_str).collect();
+                ACTIVE_GRAPHS.each((no, names), add_graph)
+            }
+        },
     ]
 }
 
 impl Machine for Pool {
-    const PARENT: &'static Table = &POOLS;
-
-    const WAKE: &'static str = "UPDATE pool SET wake_at = (SELECT min(at) FROM ( \
-        SELECT min(wake_at) AS at FROM pool_slot WHERE pool_no = $1 \
-        UNION ALL SELECT min(expires_at) FROM pool_slot WHERE pool_no = $1) w) \
-        WHERE pool_no = $1";
-
-    const WAKE_SELF: &'static str = "UPDATE pool SET wake_at = nullif(least( \
-        coalesce(wake_at, 9223372036854775807), coalesce(state_until, 9223372036854775807), \
-        coalesce(recover_at, 9223372036854775807)), 9223372036854775807) WHERE pool_no = $1";
+    const PARENT: &'static Parent = &pools::PARENT;
+    const WAKE: [&'static Select<Int, ()>; 2] = [&WAKE, &WAKE_SELF];
 
     fn queries(no: i64, loads: &[Load]) -> Vec<Query<'_, Rows>> {
         loads
@@ -148,11 +77,11 @@ impl Machine for Pool {
             .collect()
     }
 
-    fn inserted(change: &Change) -> Option<Vec<Value<'_>>> {
+    fn inserted(change: &Change) -> Option<Write<'_>> {
         let Change::InsertPool(row) = change else {
             return None;
         };
-        Some(all_columns(row))
+        Some(INSERT_POOL.write(row))
     }
 
     fn is_erase(_: &Change) -> bool {
@@ -163,56 +92,19 @@ impl Machine for Pool {
         match change {
             // The caller handles it because it creates the number of the pool.
             Change::InsertPool(_) => {}
-            Change::UpdatePool(row) => {
-                writes.update(&POOLS, &POOLS.all[2..], changing_columns(row));
-            }
-            Change::PutClass(class, reserved) => {
-                writes.upsert(&CLASSES, vec![(*class).into(), (*reserved).into()]);
-            }
-            Change::DeleteClass(class) => writes.delete(&CLASSES, vec![(*class).into()]),
-            Change::PutDemand(graph, class, row) => writes.upsert(
-                &DEMANDS,
-                vec![
-                    graph.as_str().into(),
-                    (*class).into(),
-                    row.owner.as_str().into(),
-                    row.waiting.into(),
-                ],
-            ),
-            Change::DeleteDemand(graph, class) => {
-                writes.delete(&DEMANDS, vec![graph.as_str().into(), (*class).into()]);
-            }
-            Change::PutGraph(graph, row) => writes.upsert(
-                &POOL_GRAPHS,
-                vec![
-                    graph.as_str().into(),
-                    row.incarnation.into(),
-                    row.seq.into(),
-                ],
-            ),
-            Change::DeleteGraph(graph) => {
-                writes.delete(&POOL_GRAPHS, vec![graph.as_str().into()]);
-            }
-            Change::PutTurn(owner, turn) => {
-                writes.upsert(&TURNS, vec![owner.as_str().into(), (*turn).into()]);
-            }
-            Change::DeleteTurn(owner) => writes.delete(&TURNS, vec![owner.as_str().into()]),
-            Change::PutSlot(no, row) => writes.upsert(
-                &POOL_SLOTS,
-                vec![
-                    (*no).into(),
-                    row.graph_id.as_str().into(),
-                    row.class.into(),
-                    row.owner.as_str().into(),
-                    i64::from(row.offered).into(),
-                    row.granted_at.into(),
-                    row.expires_at.into(),
-                    row.wake_at.into(),
-                ],
-            ),
-            Change::DeleteSlot(no) => writes.delete(&POOL_SLOTS, vec![(*no).into()]),
+            Change::UpdatePool(row) => writes.add(&UPDATE_POOL, row),
+            Change::PutClass(class, reserved) => writes.add(&PUT_CLASS, (class, reserved)),
+            Change::DeleteClass(class) => writes.add(&DELETE_CLASS, class),
+            Change::PutDemand(graph, class, row) => writes.add(&PUT_DEMAND, ((graph, class), row)),
+            Change::DeleteDemand(graph, class) => writes.add(&DELETE_DEMAND, (graph, class)),
+            Change::PutGraph(graph, row) => writes.add(&PUT_POOL_GRAPH, (graph, row)),
+            Change::DeleteGraph(graph) => writes.add(&DELETE_POOL_GRAPH, graph),
+            Change::PutTurn(owner, turn) => writes.add(&PUT_TURN, (owner, turn)),
+            Change::DeleteTurn(owner) => writes.add(&DELETE_TURN, owner),
+            Change::PutSlot(no, row) => writes.add(&PUT_POOL_SLOT, (no, row)),
+            Change::DeleteSlot(no) => writes.add(&DELETE_POOL_SLOT, no),
         }
     }
 
-    fn write_command<'a>(_: &'a Command, _: i64, _: &mut Writes<'a>) {}
+    fn write_command<'a>(_: &'a Command, _: &'a i64, _: &mut Writes<'a>) {}
 }
