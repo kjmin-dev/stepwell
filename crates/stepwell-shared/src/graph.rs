@@ -561,6 +561,7 @@ impl Machine for Graph {
                         row.pool_id.as_str().into(),
                         row.class.into(),
                         row.max_tries.into(),
+                        row.max_attempts.into(),
                         row.spec_hash.as_bytes().as_slice().into(),
                         row.generation.into(),
                         row.state.code().into(),
@@ -586,6 +587,7 @@ impl Machine for Graph {
                         "pool_id",
                         "class",
                         "max_tries",
+                        "max_attempts",
                         "spec_hash",
                     ],
                     vec![
@@ -594,6 +596,7 @@ impl Machine for Graph {
                         row.pool_id.as_str().into(),
                         row.class.into(),
                         row.max_tries.into(),
+                        row.max_attempts.into(),
                         row.spec_hash.as_bytes().as_slice().into(),
                     ],
                 );
@@ -668,6 +671,9 @@ impl Machine for Graph {
                     row.error_class.map(Outcome::code).into(),
                 ],
             ),
+            Change::DeleteAttempt(task, attempt) => {
+                writes.delete(&ATTEMPTS, vec![(*task).into(), (*attempt).into()]);
+            }
             Change::InsertSlot(row) => writes.insert(
                 &SLOTS,
                 vec![

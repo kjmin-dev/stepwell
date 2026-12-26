@@ -82,7 +82,6 @@ These values are part of the engine and cannot be configured.
 | `OFFER_REPEAT` | 30 s | Repeating a grant that the graph has not confirmed |
 | `SLOT_MARGIN` | 2 min | Extra lifetime of a slot in the pool |
 | `ACCEPT_MARGIN` | 1 min | How much of that margin must remain when a graph accepts a slot |
-| `MAX_ATTEMPTS` | 1,000 | Started attempts in one generation |
 | `WAITING_CAP` | 1,000 | Maximum waiting tasks reported for a class |
 | `FOLLOW_UP_ROWS` | 1,000 | Changed rows after which follow-ups move to the next transaction |
 | `PUSH_TIMEOUT` | 60 s | Repeating an unanswered push of events |
@@ -136,10 +135,11 @@ The transitions below refer to these steps by name.
 
 **retry or fail(task, class).** Runs when the current started attempt ends without a result:
 
-1. For `transient`, `permanent`, and `lost`, increase `tries`.
-2. If the class is `permanent`, if the class is counted and `tries` has reached `max_tries`, or if `attempts` has reached `MAX_ATTEMPTS`, finish the task as `failed` with this class and message.
-3. Otherwise, if the class is `operator`, the task becomes ready again.
-4. Otherwise, the state becomes `retry_wait` with `wake_at = now + delay`. The delay is the larger of `retry_after_ms` and a random duration between zero and `min(60 s, 1 s × 2^(attempts − 1))`.
+1. For `transient`, `permanent`, `lost`, and `timeout`, increase `tries`.
+2. If the class is `permanent`, or if the class is counted and `tries` has reached `max_tries`, finish the task as `failed` with this class and message.
+3. Otherwise, if `attempts` has reached `max_attempts`, finish the task as `failed` with this class. The message says that this was the last attempt.
+4. Otherwise, choose a delay. It is the larger of `retry_after_ms` and a random duration between zero and `min(longest, 1 s × 2^(attempts − 1))`, where `longest` is 10 minutes for `throttled` and `unavailable`, and 60 s for other classes. For `interrupted`, the random part is zero.
+5. If the class is `operator` or the delay is zero, the task becomes ready again. Otherwise, the state becomes `retry_wait` with `wake_at = now + delay`.
 
 ### Submit and amend
 
@@ -230,8 +230,8 @@ The timer handles all rows whose `wake_at` has passed, at most 1,000 per transac
 |---|---|
 | Task `blocked` | [Resolve](#resolve) |
 | Task `granted`, before `lease_until` | `Dispatch` again and set `wake_at` to the next time in `DISPATCH_REPEATS`, or to `lease_until` after the last one |
-| Task `granted`, `lease_until` reached | The attempt becomes `lost`, the slot is released as `unused`, `Undispatch` is returned, and the task becomes ready. No try is counted |
-| Task `running`, `lease_until` reached | The attempt becomes `lost`, the slot is released as `lost`, and retry or fail runs with `lost` |
+| Task `granted`, `lease_until` reached | The slot is released as `unused`, `Undispatch` is returned, the attempt is deleted, and the task becomes ready. No try is counted |
+| Task `running`, `lease_until` reached | The attempt becomes `lost`. The slot is released and retry or fail runs, both with `timeout` if `deadline` has been reached, and with `lost` otherwise |
 | Task `retry_wait` | The task becomes ready |
 | Slot of a superseded attempt | Release it as `lost` |
 | `pool_link` | [Report](#build-a-report) |
@@ -313,7 +313,7 @@ Outcomes adjust how many slots the pool hands out. State changes apply only to s
 | `unavailable` | | `failures` increases. At 10, or while `probing`, the pool becomes `tripped` until `now + min(5 min, 30 s × 2^(failures − 10))` |
 | `permanent` | | As for `succeeded` |
 | `operator` | | The pool becomes `stopped` |
-| `lost`, `unused` | | Nothing. While `probing`, the [wait](#probing) for more trials starts again |
+| `lost`, `timeout`, `interrupted`, `unused` | | Nothing. While `probing`, the [wait](#probing) for more trials starts again |
 
 While a pool is `stopped`, outcomes do not change its state.
 
@@ -337,9 +337,9 @@ Attempts that were granted before the pool tripped can still be running while it
 |---|---|
 | `succeeded`, `transient`, `throttled`, `permanent` | The service answers, so the pool becomes `open` with `failures = 0`, as after the same outcome of a trial |
 | `unavailable` | `state_until = now + 60 s` |
-| `operator`, `lost`, `unused` | Nothing |
+| `operator`, `lost`, `timeout`, `interrupted`, `unused` | Nothing |
 
-A trial that nobody started or whose executor disappeared proves nothing. It stops counting when its slot is returned, and `lost` and `unused` set `state_until = now + 60 s`. The pool does not know whether a held slot has been started. Without executors, trials are returned after `START_WINDOW`, so their number stops growing after a few minutes and then falls back to one, unless the pool had so few free slots that it opened before.
+A trial that nobody started, whose executor disappeared or was stopped, or that ran out of time proves nothing. It stops counting when its slot is returned, and these outcomes set `state_until = now + 60 s`. The pool does not know whether a held slot has been started. Without executors, trials are returned after `START_WINDOW`, so their number stops growing after a few minutes and then falls back to one, unless the pool had so few free slots that it opened before.
 
 ### Pool timer
 
@@ -438,8 +438,8 @@ All hashes in the table are SHA-256 over a field list. The digest of a result is
 |---|---|
 | `spec_hash` | `stepwell.spec.1`, kind, payload bytes, then for each dependency in key order: key, condition code |
 | `inputs_hash` | `stepwell.inputs.1`, the 33 bytes of `spec_hash`, then for each dependency in key order: key, state code, result digest or missing |
-| Request hash of a submission | `stepwell.submit.1`, owner, sink or missing, `retain_ms`, then for each task in order: key, pool, class, `max_tries`, `spec_hash` |
-| Request hash of an amendment | `stepwell.amend.1`, `base_revision`, then for each task in `put`: `put`, key, pool, class, `max_tries`, `spec_hash`; for each key in `remove`: `remove`, key; for each key in `rerun`: `rerun`, key |
+| Request hash of a submission | `stepwell.submit.1`, owner, sink or missing, `retain_ms`, then for each task in order: key, pool, class, `max_tries`, `max_attempts`, `spec_hash` |
+| Request hash of an amendment | `stepwell.amend.1`, `base_revision`, then for each task in `put`: `put`, key, pool, class, `max_tries`, `max_attempts`, `spec_hash`; for each key in `remove`: `remove`, key; for each key in `rerun`: `rerun`, key |
 
 Codes, classes, and counts are integer fields. The codes are listed in [storage.md](storage.md#encoding). Key order is byte order. A dependency's digest is present only if the dependency succeeded.
 
@@ -475,8 +475,8 @@ The field list of the first row, before hashing:
 | Result digest | `{"ref":"pages/1.png"}` | `0101a4693341b47c4e8fdfe45b14fc9374e132fd7066fdfca1f227967883aba276` |
 | `inputs_hash` of B | `page-1/render` succeeded with the digest above | `017e2e560818da3ad6c9fe97a346b402b663eaa685931a9747538528d0e7979479` |
 | `inputs_hash` of B | `page-1/render` failed | `014baeaeed7438e91608bbd58a155383630c5c5bfecdaa0252965446c1efa371e4` |
-| Submission | Owner `user-42`, sink `app`, `retain_ms` 604800000, then task A `page-1/render` in pool `render-api` and task B `book` in pool `cpu`, both with class 2 and `max_tries` 5 | `012ed1cb62c1531b5f05ef09c65e4146feb1e1c86bb882b6c68fa67be71eec6e79` |
-| Amendment | `base_revision` 1, `put` of task A with class 0, `rerun` of `book` | `013b3c09bac8953c8948bef1e828cc5cfad2c208eca75b5a848c82ba0d55f46c1b` |
+| Submission | Owner `user-42`, sink `app`, `retain_ms` 604800000, then task A `page-1/render` in pool `render-api` and task B `book` in pool `cpu`, both with class 2, `max_tries` 5, and `max_attempts` 50 | `01f9dc1ac7320ba89eb56dfb756f2103a2d80e95407b9f576ba14a9b995d82342f` |
+| Amendment | `base_revision` 1, `put` of task A with class 0, `rerun` of `book` | `0101dadbe713579b31477ee9238483a15f30b5501aa1c8486848ea6c71078bff0b` |
 
 The run token for namespace `press`, graph `book-9`, incarnation 1798243200000, task `page-1/render`, and attempt 311, signed with key 1, whose 32 bytes are `00 01 02 … 1f`:
 

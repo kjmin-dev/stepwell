@@ -95,6 +95,7 @@ table!(
         "pool_id",
         "class",
         "max_tries",
+        "max_attempts",
         "spec_hash",
         "generation",
         "state",

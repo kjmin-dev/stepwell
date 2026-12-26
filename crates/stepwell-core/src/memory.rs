@@ -370,6 +370,9 @@ impl Data<Graph> for GraphData {
                 Change::UpdateAttempt(row) => {
                     self.attempts.insert((row.task_no, row.attempt), row);
                 }
+                Change::DeleteAttempt(task, attempt) => {
+                    self.attempts.remove(&(task, attempt));
+                }
                 Change::InsertSlot(row) => {
                     let old = self.slots.insert((row.pool_id.clone(), row.slot_no), row);
                     assert!(old.is_none(), "the slot exists");

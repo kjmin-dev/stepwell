@@ -348,11 +348,21 @@ impl<T: Transport> Executor<T> {
                 Either::Right((reason, work)) => {
                     tracing::info!(?attempt, reason, "the attempt was canceled");
                     let _ = cancel.send(());
-                    let left = lock(&lease).limit().saturating_sub(transport.elapsed());
+                    let LeaseTimes { lease_end, end, .. } = *lock(&lease);
+                    let left = end.min(lease_end).saturating_sub(transport.elapsed());
+                    let failure = if end <= lease_end && left <= GRACE && !stop.is_set() {
+                        Failure::timeout()
+                    } else {
+                        Failure::stopped(reason)
+                    };
                     match select(work, pin!(transport.sleep(left.min(GRACE)))).await {
+                        // The handler only knows that it was canceled.
+                        Either::Left((Ok(Err(canceled)), _)) if canceled.is_canceled => {
+                            Ok(Err(failure))
+                        }
                         Either::Left((result, _)) => result,
                         // Dropping the handler cancels its requests.
-                        Either::Right(_) => Ok(Err(Failure::canceled())),
+                        Either::Right(_) => Ok(Err(failure)),
                     }
                 }
             }

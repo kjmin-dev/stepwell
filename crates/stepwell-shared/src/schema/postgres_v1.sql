@@ -54,6 +54,7 @@ CREATE TABLE task (
   pool_id       text COLLATE "C" NOT NULL,
   class         smallint         NOT NULL,
   max_tries     smallint         NOT NULL,
+  max_attempts  smallint         NOT NULL,
   spec_hash     bytea            NOT NULL,
   generation    integer          NOT NULL,
   state         smallint         NOT NULL,

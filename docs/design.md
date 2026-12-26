@@ -228,14 +228,21 @@ Executors classify every failed attempt, and the error class determines how the 
 
 | Class | Example | Task | Counts as a try |
 |---|---|---|---|
-| `transient` | Timeout, server error | Retry after a delay | Yes |
+| `transient` | Broken connection, server error | Retry after a delay | Yes |
 | `throttled` | Rate limit | Retry after a delay | No |
 | `unavailable` | Outage of the upstream service | Retry after a delay | No |
 | `permanent` | Invalid or rejected input | Fail | Yes |
 | `operator` | Expired credentials, exhausted balance | Return to `ready` | No |
 | `lost` | The executor disappeared. Assigned by the engine | Retry after a delay | Yes |
+| `timeout` | The attempt has reached `max_attempt_ms` | Retry after a delay | Yes |
+| `interrupted` | The executor is replaced or shuts down | Retry at once | No |
 
-Retry delays are chosen randomly between zero and `min(60 s, 1 s × 2^n)`, where `n` is the number of attempts started earlier in this generation, whether or not they counted as a try. If the executor reports `retry_after_ms`, the delay is never shorter than that value. Each task defaults to five tries unless its definition specifies otherwise. After 1,000 started attempts in one generation, a task fails regardless of error class, so a misclassified error cannot cost money forever.
+Retry delays are chosen randomly between zero and `min(60 s, 1 s × 2^n)`, where `n` is the number of attempts started earlier in this generation, whether or not they counted as a try. After `throttled` and `unavailable`, they grow up to 10 minutes. If the executor reports `retry_after_ms`, the delay is never shorter than that value.
+
+Two limits end a task that never succeeds:
+
+- `max_tries`, 5 by default, limits the attempts that count as a try.
+- `max_attempts`, 50 by default, limits all started attempts of a generation. One request can make a healthy service answer with 503 again and again, and none of these attempts counts as a try. Without this limit, it would be repeated, and perhaps paid for, without end. A lower value suits expensive requests, and a higher one suits work that has to survive an outage of many hours.
 
 ## What is and is not guaranteed
 
@@ -246,7 +253,7 @@ Retry delays are chosen randomly between zero and `min(60 s, 1 s × 2^n)`, where
 | Events match committed transitions and arrive in order within each graph | Events are delivered at most once |
 | Pool capacity limits hold while executors meet their [obligations](protocol.md#obligations-of-an-executor) | Capacity limits hold for executors that violate those obligations |
 
-If an external service finishes a request but the connection drops before the response arrives, the next attempt will repeat the call. Executors should pass the attempt's run token as an idempotency key whenever the upstream service supports one.
+If an external service finishes a request but the connection drops before the response arrives, the next attempt will repeat the call. If the service recognizes repeated requests by a key, executors should derive that key from the graph, its incarnation, the task, and the generation, which all attempts of a generation share. The SDK does this with [`idempotency_key`](sdk.md#executor).
 
 ## Recovery
 

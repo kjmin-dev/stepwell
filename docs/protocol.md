@@ -58,6 +58,7 @@ List endpoints accept `limit` and `cursor`. The response contains `next`, the `c
 | Error message | 4 KiB; longer messages are truncated |
 | Request body | 8 MiB; build larger graphs across several amendments |
 | `max_tries` | 1 to 100, default 5 |
+| `max_attempts` | 1 to 1,000, default 50, or `max_tries` if that is higher |
 | `retain_ms` | 0 to 90 days, default 7 days |
 | `retry_after_ms` | 0 to 1 hour; larger values are clamped |
 | `wait_ms` | 0 to 30 seconds |
@@ -96,6 +97,7 @@ Requests that exceed a limit return `too_large` if a body, payload, or result is
       "pool": "render-api",
       "class": 2,
       "max_tries": 5,
+      "max_attempts": 50,
       "payload": { "page": 1 }
     },
     {
@@ -120,7 +122,8 @@ Requests that exceed a limit return `too_large` if a body, payload, or result is
 | `tasks[].kind` | Required. Tells the executor what to do |
 | `tasks[].pool` | Required. The pool must exist |
 | `tasks[].class` | Required. Priority from 0 (most urgent) to 9 |
-| `tasks[].max_tries` | Optional |
+| `tasks[].max_tries` | Optional. Failed attempts of the classes that [count as a try](design.md#errors-and-retries) before the task fails |
+| `tasks[].max_attempts` | Optional. Started attempts of any class before the task fails |
 | `tasks[].after` | Optional. Dependencies, each with a `key` and a condition `on` (`succeeded` by default, or `settled`) |
 | `tasks[].payload` | Optional JSON value, `null` by default. The engine keeps its exact bytes |
 
@@ -147,7 +150,7 @@ The engine recognizes a repeated submission even after the graph has been amende
 }
 ```
 
-- `put` adds a task or replaces the full definition of an existing task. If only the pool, class, or `max_tries` changes, the task does not run again.
+- `put` adds a task or replaces the full definition of an existing task. If only the pool, class, `max_tries`, or `max_attempts` changes, the task does not run again.
 - `remove` deletes a task. Any task that depends on it must be changed or removed in the same amendment.
 - `rerun` makes a task run again even though its definition did not change.
 
@@ -206,6 +209,7 @@ Points in time are milliseconds since the Unix epoch.
       "pool": "render-api",
       "class": 0,
       "max_tries": 5,
+      "max_attempts": 50,
       "state": "succeeded",
       "generation": 8,
       "tries": 1,
@@ -265,7 +269,7 @@ Each graph has its own sequence of events, numbered from 1 without gaps.
 
 - A task produces exactly one event for each generation in which it succeeds, fails, or is skipped. If an amendment starts a new generation before the task finishes, the old generation produces no event.
 - `reused` is true when the result comes from an earlier generation. No attempt ran, and `timing` is `null`.
-- `error` is `{ "class": "permanent", "message": "…" }`. Its class is one of the [error classes](design.md#errors-and-retries), or `lost` if the last executor disappeared.
+- `error` is `{ "class": "permanent", "message": "…" }`. Its class is one of the [error classes](design.md#errors-and-retries). If `max_attempts` was reached, the message says so.
 - `dependency` is the key of the dependency that caused the task to be skipped.
 - Every amendment is followed by a `graph.settled` event for that revision or a later one, unless the graph is canceled.
 
@@ -356,13 +360,15 @@ The three `POST` requests identify the attempt in the body:
   "inputs": 0,
   "tries": 1,
   "max_tries": 5,
+  "attempts": 2,
+  "max_attempts": 50,
   "lease_ms": 60000,
   "heartbeat_ms": 20000,
   "remaining_ms": 600000
 }
 ```
 
-`inputs` is the number of dependencies, and `tries` is the number of tries used before this attempt.
+`inputs` is the number of dependencies, `tries` is the number of tries used before this attempt, and `attempts` is the number of started attempts in this generation, including this one.
 
 **Inputs** takes `task`, `attempt`, `executor`, `limit`, and `cursor` as query parameters and reads the run token from the `Stepwell-Run-Token` header so the token stays out of access logs. It returns dependencies ordered by key:
 
@@ -412,7 +418,7 @@ The engine's guarantees depend on these rules. The [SDK](sdk.md) implements them
 2. **Stop in time.** While working, send a heartbeat every `heartbeat_ms`. Stop when a heartbeat returns `attempt_over`, when `lease_ms` has passed since the last successful heartbeat or start was sent, or when `remaining_ms` has passed since the same request was sent. Stopping includes canceling requests to external services.
 3. **Do not overwrite other attempts.** Include the attempt number in the name of every external output because two attempts can overlap in storage even if they do not overlap in time.
 4. **Report until acknowledged.** Repeat `complete` after connection errors and after every error with `retryable: true`. Report a finished result even if the lease expired in the meantime; the engine still accepts it if the current generation has no result.
-5. **Classify errors carefully.** `throttled`, `unavailable`, and `operator` slow down or stop the whole pool and do not count as tries. Use them only when the external service indicates so.
+5. **Classify errors carefully.** `throttled`, `unavailable`, and `operator` slow down or stop the whole pool and do not count as tries. Use them only when the external service indicates so. Report `interrupted` if the executor itself has to stop, so that another one can go on at once and no try is lost, and `timeout` if the attempt has run out of time. `lost` cannot be reported.
 
 ## Pool API
 

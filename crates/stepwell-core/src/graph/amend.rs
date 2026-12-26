@@ -7,8 +7,8 @@ use super::types::{
     Amendment, Code, Dependency, Detail, Note, Reject, Reply, Rows, Submission, TaskSpec,
 };
 use crate::constants::{
-    CLASSES, MAX_AMENDMENTS, MAX_DEPENDENCIES, MAX_PAYLOAD, MAX_POOLS, MAX_RETAIN, MAX_TASKS,
-    MAX_TRIES,
+    CLASSES, MAX_AMENDMENTS, MAX_ATTEMPTS, MAX_DEPENDENCIES, MAX_PAYLOAD, MAX_POOLS, MAX_RETAIN,
+    MAX_TASKS, MAX_TRIES,
 };
 use crate::hash::{self, Hash, Hasher};
 use crate::model::{Condition, EdgeRow, GraphState, TaskRow, TaskState};
@@ -350,6 +350,7 @@ impl Graph {
                     pool_id: spec.pool,
                     class: spec.class,
                     max_tries: spec.max_tries,
+                    max_attempts: spec.max_attempts,
                     spec_hash: hash,
                     generation: 0,
                     state: TaskState::Blocked,
@@ -371,7 +372,8 @@ impl Graph {
         let task = self.work.task(no).expect("the task was loaded");
         let changed = task.spec_hash != hash;
         let moved = task.pool_id != spec.pool || task.class != spec.class;
-        if !changed && !moved && task.max_tries == spec.max_tries {
+        let limits = (spec.max_tries, spec.max_attempts);
+        if !changed && !moved && (task.max_tries, task.max_attempts) == limits {
             return false;
         }
         if moved && task.state == TaskState::Ready {
@@ -383,7 +385,7 @@ impl Graph {
         task.kind = spec.kind;
         task.pool_id = spec.pool;
         task.class = spec.class;
-        task.max_tries = spec.max_tries;
+        (task.max_tries, task.max_attempts) = limits;
         task.spec_hash = hash;
         if changed {
             self.work.set_payload(no, spec.payload);
@@ -472,6 +474,11 @@ fn check_specs(specs: &mut [TaskSpec]) -> Result<(), Reject> {
                 Code::InvalidRequest,
                 format!("max_tries has to be between 1 and {MAX_TRIES}"),
             ))
+        } else if !(1..=MAX_ATTEMPTS).contains(&spec.max_attempts) {
+            Some((
+                Code::InvalidRequest,
+                format!("max_attempts has to be between 1 and {MAX_ATTEMPTS}"),
+            ))
         } else if spec.payload.len() > MAX_PAYLOAD {
             Some((
                 Code::TooLarge,
@@ -539,6 +546,7 @@ fn add_task(hasher: &mut Hasher, spec: &TaskSpec, hash: &Hash) {
         .text(&spec.pool)
         .int(i64::from(spec.class))
         .int(i64::from(spec.max_tries))
+        .int(i64::from(spec.max_attempts))
         .bytes(hash.as_bytes());
 }
 
@@ -652,6 +660,7 @@ mod tests {
             pool: name("render-api"),
             class,
             max_tries: 5,
+            max_attempts: 50,
             after: Vec::new(),
             payload: (*br#"{"page":1}"#).into(),
         }
@@ -669,6 +678,7 @@ mod tests {
             pool: name("cpu"),
             class: 2,
             max_tries: 5,
+            max_attempts: 50,
             after: vec![Dependency {
                 key: name(A),
                 on: Condition::Settled,
@@ -684,7 +694,7 @@ mod tests {
         let hashes: Vec<Hash> = submission.tasks.iter().map(spec_hash).collect();
         assert_eq!(
             hex(submission_hash(&submission, &hashes)),
-            "012ed1cb62c1531b5f05ef09c65e4146feb1e1c86bb882b6c68fa67be71eec6e79"
+            "01f9dc1ac7320ba89eb56dfb756f2103a2d80e95407b9f576ba14a9b995d82342f"
         );
         let amendment = Amendment {
             base_revision: 1,
@@ -694,7 +704,7 @@ mod tests {
         };
         assert_eq!(
             hex(amendment_hash(&amendment, &[spec_hash(&render(0))])),
-            "013b3c09bac8953c8948bef1e828cc5cfad2c208eca75b5a848c82ba0d55f46c1b"
+            "0101dadbe713579b31477ee9238483a15f30b5501aa1c8486848ea6c71078bff0b"
         );
     }
 

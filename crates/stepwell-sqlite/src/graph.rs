@@ -332,10 +332,12 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
         }
         Change::InsertTask(row, payload) => {
             run(
-                "INSERT INTO task (task_no, task_key, kind, pool_id, class, max_tries, spec_hash, \
-                 generation, state, deps_left, tries, attempts, last_attempt, ready_at, wake_at, \
+                "INSERT INTO task (task_no, task_key, kind, pool_id, class, max_tries, \
+                 max_attempts, spec_hash, generation, state, deps_left, tries, attempts, \
+                 last_attempt, ready_at, wake_at, \
                  inputs_hash, result_hash, result_digest) VALUES \
-                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, \
+                 ?19)",
                 &[
                     row.task_no.into(),
                     row.task_key.as_str().into(),
@@ -343,6 +345,7 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
                     row.pool_id.as_str().into(),
                     row.class.into(),
                     row.max_tries.into(),
+                    row.max_attempts.into(),
                     row.spec_hash.as_bytes().as_slice().into(),
                     row.generation.into(),
                     row.state.code().into(),
@@ -374,13 +377,14 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
         Change::UpdateTaskSpec(row) => {
             run(
                 "UPDATE task SET kind = ?2, pool_id = ?3, class = ?4, max_tries = ?5, \
-                 spec_hash = ?6 WHERE task_no = ?1",
+                 max_attempts = ?6, spec_hash = ?7 WHERE task_no = ?1",
                 &[
                     row.task_no.into(),
                     row.kind.as_str().into(),
                     row.pool_id.as_str().into(),
                     row.class.into(),
                     row.max_tries.into(),
+                    row.max_attempts.into(),
                     row.spec_hash.as_bytes().as_slice().into(),
                 ],
             )?;
@@ -443,6 +447,10 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
                 row.ended_at.into(),
                 row.error_class.map(Outcome::code).into(),
             ],
+        ),
+        Change::DeleteAttempt(task, attempt) => run(
+            "DELETE FROM attempt WHERE task_no = ?1 AND attempt = ?2",
+            &[(*task).into(), (*attempt).into()],
         ),
         Change::InsertSlot(row) => run(
             "INSERT INTO graph_slot (pool_id, slot_no, task_no, attempt, route, max_attempt_ms, \

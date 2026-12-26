@@ -212,6 +212,11 @@ impl Work {
         );
     }
 
+    pub fn delete_attempt(&mut self, task: u32, attempt: u32) {
+        self.attempts.remove(&(task, attempt));
+        self.first.push(Change::DeleteAttempt(task, attempt));
+    }
+
     pub fn slot(&self, pool: &Name, slot: i64) -> Option<&GraphSlotRow> {
         self.slots.get(&(pool.clone(), slot)).map(|cell| &cell.row)
     }

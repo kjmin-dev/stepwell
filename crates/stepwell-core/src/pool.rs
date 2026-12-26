@@ -561,10 +561,17 @@ impl Pool {
                 }
             }
             Outcome::Operator if !is_older => self.set_state(PoolState::Stopped, None),
-            Outcome::Lost | Outcome::Unused if probing && !is_older => {
+            Outcome::Lost | Outcome::Timeout | Outcome::Interrupted | Outcome::Unused
+                if probing && !is_older =>
+            {
                 row.state_until = Some(now + PROBE_STEP);
             }
-            Outcome::Transient | Outcome::Operator | Outcome::Lost | Outcome::Unused => {}
+            Outcome::Transient
+            | Outcome::Operator
+            | Outcome::Lost
+            | Outcome::Timeout
+            | Outcome::Interrupted
+            | Outcome::Unused => {}
         }
     }
 

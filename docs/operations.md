@@ -97,6 +97,7 @@ Graph and task names are never used as labels. Gauges are read from storage at m
 | `stepwell_pool_waiting` is above 0 and `stepwell_pool_used` is 0 for 5 minutes while state is 0 | Pool capacity is 0, or units cannot reach each other | Check the pool configuration and logs |
 | Outcome `unused` grows faster than 1 per minute | No executor on the route, or too few | Start executors or lower the capacity |
 | Outcome `lost` is above 1% of attempts | Executors crash or miss heartbeats | Check the executors |
+| Outcome `timeout` grows | Attempts need more time than `max_attempt_ms` | Raise it, or split the work into smaller tasks |
 | `stepwell_event_age_seconds` is above 600 | The application is not accepting events | Check the application and its signature verification |
 | The 99th percentile of `stepwell_timer_delay_seconds` is above 10 s | Storage is too slow, or too few instances are running | See [Sizing](#sizing) |
 | `stepwell_sweep_repairs_total` grows | Alarms are being lost | Report a bug |
