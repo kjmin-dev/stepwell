@@ -368,9 +368,12 @@ impl Graph {
         let digest = digest.unwrap_or_else(|| Hash::of_bytes(&result));
         let time = self.timing(no, started);
         let task = self.work.task_mut(no);
-        task.result_hash = task.inputs_hash;
+        let inputs = task
+            .inputs_hash
+            .expect("a task with an attempt is resolved");
+        task.result_hash = Some(inputs);
         task.result_digest = Some(digest);
-        let body = event::succeeded(&result, &digest, false, Some(time));
+        let body = event::succeeded(&result, &digest, &inputs, false, Some(time));
         self.work.set_result(no, result);
         self.finish(no, TaskState::Succeeded, "task.succeeded", body);
     }

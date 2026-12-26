@@ -1032,6 +1032,7 @@ mod tests {
             max_attempts: 50,
             after: Vec::new(),
             payload: (*b"1").into(),
+            known: None,
         };
         graph::Event::Submit(graph::Submission {
             owner: name("o"),

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use stepwell_protocol::{
-    Condition, Dependency, Json, PoolSettings, Reserved, Submission, TaskDefinition,
+    Condition, Dependency, Json, KnownResult, PoolSettings, Reserved, Submission, TaskDefinition,
 };
 
 pub(crate) fn millis(duration: Duration) -> i64 {
@@ -34,11 +34,17 @@ impl Graph {
     }
 
     /// Keeps the graph for this time after it has settled and its events were acknowledged.
-    /// Seven days by default.
+    /// Seven days by default, and 100 years at most.
     #[must_use]
     pub fn retain(mut self, time: Duration) -> Self {
         self.0.retain_ms = Some(millis(time));
         self
+    }
+
+    /// Keeps the graph until it is deleted, so that it can be amended at any time.
+    #[must_use]
+    pub fn retain_until_deleted(self) -> Self {
+        self.retain(Duration::from_hours(24 * 36_525))
     }
 
     /// Adds a task.
@@ -75,6 +81,7 @@ impl Task {
             max_attempts: None,
             after: Vec::new(),
             payload: Json::null(),
+            known: None,
         })
     }
 
@@ -115,6 +122,18 @@ impl Task {
 
     fn dependency(mut self, key: String, on: Condition) -> Self {
         self.0.after.push(Dependency { key, on });
+        self
+    }
+
+    /// A result that the application has kept, for example from a graph that no longer exists.
+    ///
+    /// If the definition of the task and the outcomes of its dependencies are the same as when the
+    /// result was produced, the task succeeds with it and does not run. Otherwise it runs, so it
+    /// is safe to add every result that the application still has. A task that already exists
+    /// takes the result over only if this amendment changes its definition.
+    #[must_use]
+    pub fn known(mut self, result: KnownResult) -> Self {
+        self.0.known = Some(result);
         self
     }
 

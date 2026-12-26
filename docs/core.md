@@ -161,6 +161,8 @@ A submission is an amendment of an empty graph with revision 0. Both follow the 
 8. **Count dependencies.** For each affected task, set `deps_left` to the number of unfinished dependencies. If it is zero, [resolve](#resolve) the task, in `task_no` order. A task without any dependency becomes `ready` in the same step.
 9. Increase `revision`, store the request hash, set the graph to `active`, clear `settled_at`, and recompute `open_tasks`.
 
+A task in `put` can carry a [result from before](protocol.md#results-from-before). If the task is new or its `spec_hash` changes, step 5 stores the result with its digest and sets `result_hash` to the `inputs_hash` that came with it. [Resolve](#resolve) then treats it like any other stored result. Otherwise, it is ignored.
+
 An amendment that affects no tasks, such as a priority change on a settled graph, still ends with a new `graph.settled` event. The application can therefore wait for that event after every amendment.
 
 ### Resolve
@@ -451,8 +453,10 @@ All hashes in the table are SHA-256 over a field list. The digest of a result is
 |---|---|
 | `spec_hash` | `stepwell.spec.1`, kind, payload bytes, then for each dependency in key order: key, condition code |
 | `inputs_hash` | `stepwell.inputs.1`, the 33 bytes of `spec_hash`, then for each dependency in key order: key, state code, result digest or missing |
-| Request hash of a submission | `stepwell.submit.1`, owner, sink or missing, `retain_ms`, then for each task in order: key, pool, class, `max_tries`, `max_attempts`, `spec_hash` |
-| Request hash of an amendment | `stepwell.amend.1`, `base_revision`, then for each task in `put`: `put`, key, pool, class, `max_tries`, `max_attempts`, `spec_hash`; for each key in `remove`: `remove`, key; for each key in `rerun`: `rerun`, key |
+| Request hash of a submission | `stepwell.submit.1`, owner, sink or missing, `retain_ms`, then for each task in order: key, pool, class, `max_tries`, `max_attempts`, `spec_hash`, and the fields of `known` |
+| Request hash of an amendment | `stepwell.amend.1`, `base_revision`, then for each task in `put`: `put`, key, pool, class, `max_tries`, `max_attempts`, `spec_hash`, and the fields of `known`; for each key in `remove`: `remove`, key; for each key in `rerun`: `rerun`, key |
+
+The fields of `known` are `known`, the SHA-256 of the exact bytes of the result, its digest, and its `inputs_hash`, the last three with 33 bytes each. They are left out if the task has no result from before.
 
 Codes, classes, and counts are integer fields. The codes are listed in [storage.md](storage.md#encoding). Key order is byte order. A dependency's digest is present only if the dependency succeeded.
 

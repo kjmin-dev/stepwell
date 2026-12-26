@@ -60,7 +60,10 @@ pub struct Event {
     /// Digest of the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
-    /// Whether the result comes from an earlier generation.
+    /// Identifies the inputs that produced the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs_hash: Option<String>,
+    /// Whether the result existed before, so that no attempt ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reused: Option<bool>,
     /// Why the task failed.
@@ -95,7 +98,7 @@ pub enum EventKind<'a> {
         result: &'a Json,
         /// Digest of the result.
         digest: &'a str,
-        /// Whether the result comes from an earlier generation. No attempt ran in this case.
+        /// Whether the result existed before, so that no attempt ran.
         reused: bool,
         /// Attempts and times.
         timing: Option<&'a Timing>,

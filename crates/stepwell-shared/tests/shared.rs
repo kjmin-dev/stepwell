@@ -263,6 +263,7 @@ async fn many_large_payloads_change_in_one_transaction() {
                 max_attempts: 50,
                 after: Vec::new(),
                 payload: vec![byte; 64 << 10].into(),
+                known: None,
             };
             (0..520).map(task).collect()
         };

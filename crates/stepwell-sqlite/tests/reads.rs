@@ -61,6 +61,7 @@ fn collecting() -> Counting {
         max_attempts: 50,
         after,
         payload: (*b"1").into(),
+        known: None,
     };
     let part = |no| name(&format!("part-{no}"));
     let mut tasks: Vec<_> = (0..DEPENDENCIES)

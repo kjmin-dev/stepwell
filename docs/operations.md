@@ -131,7 +131,7 @@ A finished task takes three transactions in its graph and one in its pool. The l
 - If a single pool finishes more than 200 tasks per second, split it into several pools, each with part of the capacity.
 - Every report loads the demand of all graphs waiting on the pool. Up to 1,000 waiting graphs per pool are expected to work without trouble; the [performance test](testing.md#performance) checks this.
 - With a shared database, two instances are enough for availability. More instances help only when server CPU or connection count is the limit.
-- A graph uses about 750 bytes per task, plus payloads and results beyond a few hundred bytes. It is deleted `retain_ms` after it has settled or was canceled, once all of its events are acknowledged.
+- A graph uses about 750 bytes per task, plus payloads and results beyond a few hundred bytes. It is deleted `retain_ms` after it has settled or was canceled, once all of its events are acknowledged. An application that amends graphs for months can [keep them until it deletes them](protocol.md#submit), at the price of their storage.
 
 ## Upgrades
 

@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use stepwell_core::Name;
 use stepwell_core::graph::{
-    Amendment, Code, Dependency, Event, Reject, Reply, Submission, TaskSpec,
+    Amendment, Code, Dependency, Event, Known, Reject, Reply, Submission, TaskSpec,
 };
+use stepwell_core::hash::Hash;
 use stepwell_core::message::GraphRef;
 use stepwell_core::model::{Condition, EventRow, GraphState};
 
@@ -63,6 +64,8 @@ pub(crate) struct AppGraph {
 pub(crate) struct App {
     pub graphs: Vec<AppGraph>,
     pub feeds: BTreeMap<(Name, i64), Feed>,
+    /// Results from events, by graph and task. They survive the graph.
+    results: BTreeMap<(Name, Name), Vec<Known>>,
     operations: u64,
 }
 
@@ -347,7 +350,16 @@ impl World<'_> {
             },
             after,
             payload: self.payload(),
+            known: None,
         }
+    }
+
+    /// Adds a result that the application has seen for this task, whether it still fits or not.
+    fn add_known(&mut self, no: usize, spec: &mut TaskSpec) {
+        let key = (self.app.graphs[no].id.clone(), spec.key.clone());
+        let known = self.app.results.get(&key).cloned().unwrap_or_default();
+        spec.known =
+            (!known.is_empty() && self.rng.chance(70)).then(|| self.rng.pick(&known).clone());
     }
 
     fn payload(&mut self) -> stepwell_core::Bytes {
@@ -355,8 +367,20 @@ impl World<'_> {
     }
 
     fn submission(&mut self, no: usize) -> Event {
-        let count = 1 + self.rng.below(self.config.tasks);
-        let tasks = (0..count).map(|task| self.spec(task, count)).collect();
+        let before: Vec<TaskSpec> = self.app.graphs[no].want.values().cloned().collect();
+        let mut tasks: Vec<TaskSpec> = if !before.is_empty() && self.rng.chance(70) {
+            // The same work again, for example because the graph was deleted.
+            before
+        } else {
+            let count = 1 + self.rng.below(self.config.tasks);
+            (0..count).map(|task| self.spec(task, count)).collect()
+        };
+        for spec in &mut tasks {
+            if self.rng.chance(5) {
+                spec.payload = self.payload();
+            }
+            self.add_known(no, spec);
+        }
         Event::Submit(Submission {
             owner: numbered('o', no % 2),
             sink: Some(name("app")),
@@ -382,6 +406,7 @@ impl World<'_> {
             if self.rng.chance(20) {
                 spec.pool = pool_name(self.rng.below(self.config.pools));
             }
+            self.add_known(no, &mut spec);
             put.push(spec);
         }
         let mut remove: Vec<Name> = Vec::new();
@@ -471,8 +496,20 @@ impl World<'_> {
             {
                 self.fail(format!("{unit}: two events for {outcome:?}"));
             }
+            let result = known(&body);
             if body.contains("\"reused\":true") {
                 self.count("reused");
+                if feed.outcomes.keys().filter(|(key, _)| key == task).count() == 1 {
+                    // This graph has never run the task.
+                    self.count("reused from another graph");
+                    let key = (graph.id.clone(), task.clone());
+                    let seen = self.app.results.get(&key);
+                    if !seen.is_some_and(|seen| result.as_ref().is_some_and(|r| seen.contains(r))) {
+                        self.fail(format!(
+                            "{unit}: {task} has a result that nobody has reported"
+                        ));
+                    }
+                }
                 let rerun = (incarnation, outcome.0, generation);
                 if self
                     .app
@@ -485,10 +522,30 @@ impl World<'_> {
                     ));
                 }
             }
+            if let Some(result) = result {
+                let key = (graph.id.clone(), task.clone());
+                let results = self.app.results.entry(key).or_default();
+                if !results.contains(&result) {
+                    results.push(result);
+                }
+            }
         }
         let seq = feed.seq;
         self.app.feeds.insert(key, feed);
         let event = Event::FeedAcked { incarnation, seq };
         self.transmit(&Action::Arrive(unit, Message::Graph(event), Origin::Nobody));
     }
+}
+
+/// The result in the body of `task.succeeded`, as an application keeps it.
+fn known(body: &str) -> Option<Known> {
+    let rest = body.strip_prefix("{\"result\":")?;
+    let (result, rest) = rest.rsplit_once(",\"digest\":\"")?;
+    let (digest, rest) = rest.split_once("\",\"inputs_hash\":\"")?;
+    let (inputs, _) = rest.split_once('"')?;
+    Some(Known {
+        result: result.as_bytes().to_vec().into(),
+        digest: Hash::from_text(digest)?,
+        inputs: Hash::from_text(inputs)?,
+    })
 }

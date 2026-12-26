@@ -227,6 +227,10 @@ fn task(item: &TaskItem) -> wire::TaskView {
             .result_digest
             .filter(|_| succeeded)
             .map(|digest| digest.to_text()),
+        inputs_hash: task
+            .result_hash
+            .filter(|_| succeeded)
+            .map(|hash| hash.to_text()),
         error: error(
             item.error
                 .as_deref()
@@ -263,6 +267,7 @@ fn detail(detail: &TaskDetail) -> wire::TaskDetail {
         attempts: view.attempts,
         result: view.result,
         digest: view.digest,
+        inputs_hash: view.inputs_hash,
         error: view.error,
         payload: json(&detail.payload),
         after: detail
