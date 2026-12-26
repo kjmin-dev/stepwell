@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "revision_conflict",
+    "message": "current revision is 8",
+    "retryable": false,
+    "details": {
+      "revision": 8
+    }
+  }
+}

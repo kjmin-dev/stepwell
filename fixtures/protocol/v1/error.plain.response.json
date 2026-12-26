@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "overloaded",
+    "message": "too many requests",
+    "retryable": true
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "graph": "book-9",
+  "incarnation": 1798243200000,
+  "owner": "user-42",
+  "sink": "app",
+  "state": "active",
+  "revision": 8,
+  "created_at": 1798243200000,
+  "settled_at": null,
+  "retain_ms": 604800000,
+  "tasks": {
+    "blocked": 1,
+    "ready": 140,
+    "granted": 2,
+    "running": 13,
+    "retry_wait": 0,
+    "succeeded": 844,
+    "failed": 0,
+    "skipped": 0,
+    "canceled": 0
+  },
+  "events": {
+    "last_seq": 850,
+    "acked_seq": 844
+  }
+}

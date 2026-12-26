@@ -1,0 +1,10 @@
+{
+  "graphs": [
+    {
+      "graph": "book-9",
+      "incarnation": 1798243200000,
+      "owner": "user-42"
+    }
+  ],
+  "next": "book-9"
+}

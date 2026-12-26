@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "graph": "book-9",
+  "incarnation": 1798243200000,
+  "events": [
+    {
+      "seq": 12,
+      "at": 1798243207050,
+      "type": "task.succeeded",
+      "task": "page-1/render",
+      "generation": 8,
+      "result": {
+        "ref": "pages/1.png"
+      },
+      "digest": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "reused": false,
+      "timing": {
+        "attempts": 2,
+        "tries": 1,
+        "wait_ms": 4200,
+        "run_ms": 1850
+      }
+    }
+  ]
+}

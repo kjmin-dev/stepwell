@@ -1,0 +1,21 @@
+{
+  "base_revision": 7,
+  "put": [
+    {
+      "key": "page-1/render",
+      "kind": "render",
+      "pool": "render-api",
+      "class": 0,
+      "payload": {
+        "page": 1,
+        "zoom": 2
+      }
+    }
+  ],
+  "remove": [
+    "page-9/render"
+  ],
+  "rerun": [
+    "book"
+  ]
+}
