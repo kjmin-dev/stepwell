@@ -336,14 +336,15 @@ impl Shared {
         for _ in 0..3 {
             if open.no.is_none() {
                 begin.push(Self::find(id));
-                let answers = open.connection.run(&begin).await?;
-                begin.clear();
-                open.no = answers.last().and_then(|rows| first_int(rows));
-            }
-            let Some(no) = open.no else {
+                // Without a row there is nothing to lock, and this is the time of the transaction.
                 begin.push(Statement::Clock);
                 let answers = open.connection.run(&begin).await?;
-                open.now = self.learn_clock(answers.last().map_or(&[], |rows| rows));
+                let clock = begin.len() - 1;
+                begin.clear();
+                open.now = self.learn_clock(&answers[clock]);
+                open.no = first_int(&answers[clock - 1]);
+            }
+            let Some(no) = open.no else {
                 return Ok(U::Rows::default());
             };
             let Table { name, parent, .. } = U::PARENT;

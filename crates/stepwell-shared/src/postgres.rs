@@ -368,20 +368,37 @@ impl Connection {
             .collect())
     }
 
+    /// Prepares the statements that this connection has not used yet, with one round trip.
+    async fn prepare(&mut self, list: &[Prepared<'_>]) -> Result<()> {
+        let mut missing: Vec<&Prepared<'_>> = Vec::new();
+        for prepared in list {
+            if !self.prepared.contains_key(&prepared.sql)
+                && missing.iter().all(|other| other.sql != prepared.sql)
+            {
+                missing.push(prepared);
+            }
+        }
+        let client = &self.client;
+        let running = missing
+            .iter()
+            .map(|prepared| -> BoxFuture<'_, _> {
+                Box::pin(client.prepare_typed(&prepared.sql, &prepared.types))
+            })
+            .collect();
+        let statements = in_order(running).await?;
+        for (prepared, statement) in missing.into_iter().zip(statements) {
+            self.prepared.insert(prepared.sql.clone(), statement);
+        }
+        Ok(())
+    }
+
     /// A statement after a failed one has no effect: the server refuses it, and it answers a
     /// commit of the failed transaction with a rollback. The caller gets the first error.
     pub async fn run(&mut self, statements: &[Statement<'_>]) -> Result<Vec<Vec<Row>>> {
         let mut out = Vec::with_capacity(statements.len());
         for part in statements.chunks(PIPELINE) {
             let list: Vec<Prepared<'_>> = part.iter().map(Prepared::new).collect();
-            for prepared in &list {
-                if !self.prepared.contains_key(&prepared.sql) {
-                    let sql = &prepared.sql;
-                    let prepare = self.client.prepare_typed(sql, &prepared.types);
-                    let statement = answer(prepare).await?;
-                    self.prepared.insert(sql.clone(), statement);
-                }
-            }
+            self.prepare(&list).await?;
             let mut running: Vec<BoxFuture<'_, _>> = Vec::with_capacity(list.len());
             for prepared in &list {
                 let statement = &self.prepared[&prepared.sql];
