@@ -25,6 +25,7 @@ run = [
   "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
   "cargo test --workspace --all-features --locked",
   "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked",
+  "cargo check -p stepwell --target wasm32-unknown-unknown --no-default-features --locked",
 ]
 
 [tasks."check:databases"]

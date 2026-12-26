@@ -1,12 +1,50 @@
 [package]
 name = "stepwell"
-description = "SDK for applications and executors that use the stepwell task-graph engine."
+description = "Rust SDK for stepwell, a durable task-graph engine: submit graphs, process events, and run executors."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[features]
+default = ["http"]
+# Transport with reqwest, and the claim loop for executors. Needs Tokio. It has no effect on
+# WebAssembly.
+http = ["dep:reqwest", "dep:tokio"]
+# Transport through a service binding of Cloudflare Workers, and the handler for queue messages.
+worker = ["dep:worker"]
+# An engine in memory with a clock that the test controls.
+testing = ["dep:stepwell-core", "dep:stepwell-host"]
+
+[dependencies]
+futures-channel.workspace = true
+futures-util = { workspace = true, features = ["std"] }
+getrandom.workspace = true
+percent-encoding.workspace = true
+reqwest = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stepwell-core = { workspace = true, optional = true }
+stepwell-host = { workspace = true, optional = true }
+stepwell-protocol = { workspace = true, features = ["webhook"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"], optional = true }
+tracing.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = { workspace = true, features = ["queue"], optional = true }
+
+# A browser and a Worker have the same source of random numbers.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[package.metadata.docs.rs]
+features = ["testing"]
 
 [lints]
 workspace = true

@@ -1,0 +1,143 @@
+//! Applications and executors on Cloudflare Workers.
+
+use std::time::Duration;
+
+use futures_util::future::{Either, join_all, select};
+use stepwell_protocol::webhook::{ID_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER};
+use stepwell_protocol::{AttemptMessage, EventBatch};
+use worker::js_sys::Uint8Array;
+use worker::{Date, Delay, Fetch, Fetcher, Headers, MessageBatch, MessageExt, Method, RequestInit};
+
+use crate::{Executor, Request, Response, Secret, SinkRequest, Transport, TransportError};
+
+/// How to reach the engine.
+#[derive(Debug)]
+enum Target {
+    Service(Fetcher),
+    Address(String),
+}
+
+/// Sends requests to the engine from a Worker.
+#[derive(Debug)]
+pub struct Binding(Target);
+
+impl Binding {
+    /// Uses a service binding, so that requests do not leave Cloudflare.
+    pub fn service(service: Fetcher) -> Self {
+        Self(Target::Service(service))
+    }
+
+    /// Uses an address on the internet, for example `https://stepwell.example`.
+    pub fn address(address: &str) -> Self {
+        Self(Target::Address(address.trim_end_matches('/').to_owned()))
+    }
+}
+
+async fn send(target: &Target, request: Request) -> worker::Result<Response> {
+    let headers = Headers::new();
+    for (name, value) in &request.headers {
+        headers.set(name, value)?;
+    }
+    let mut init = RequestInit::new();
+    init.with_method(Method::from(request.method.to_owned()))
+        .with_headers(headers);
+    if !request.body.is_empty() {
+        init.with_body(Some(Uint8Array::from(request.body.as_slice()).into()));
+    }
+    let mut response = match target {
+        Target::Service(service) => {
+            service
+                .fetch(format!("https://stepwell{}", request.path), Some(init))
+                .await?
+        }
+        Target::Address(address) => {
+            let url = format!("{address}{}", request.path);
+            Fetch::Request(worker::Request::new_with_init(&url, &init)?)
+                .send()
+                .await?
+        }
+    };
+    let retry_after = response
+        .headers()
+        .get("retry-after")?
+        .and_then(|text| text.parse().ok());
+    Ok(Response {
+        status: response.status_code(),
+        retry_after,
+        body: response.bytes().await?,
+    })
+}
+
+impl Transport for Binding {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        let timeout = Delay::from(request.timeout);
+        let sending = std::pin::pin!(send(&self.0, request));
+        match select(sending, timeout).await {
+            Either::Left((result, _)) => {
+                result.map_err(|error| TransportError::new(error.to_string()))
+            }
+            Either::Right(_) => Err(TransportError::new("the engine did not answer in time")),
+        }
+    }
+
+    async fn sleep(&self, duration: Duration) {
+        Delay::from(duration).await;
+    }
+
+    fn elapsed(&self) -> Duration {
+        Duration::from_millis(Date::now().as_millis())
+    }
+}
+
+/// Reads the events that the engine sends to a Worker.
+///
+/// Without keys, the signature is not checked. That is safe only if nobody else can reach the
+/// path, because the sink uses a service binding and the Worker refuses requests from outside.
+///
+/// # Errors
+///
+/// Fails if the body cannot be read, or if the request does not come from the engine. Answer
+/// with the status 400 in this case.
+pub async fn read_events(
+    request: &mut worker::Request,
+    secrets: &[Secret],
+) -> worker::Result<EventBatch> {
+    let error = |error: &dyn std::fmt::Display| worker::Error::RustError(error.to_string());
+    let body = request.bytes().await?;
+    if secrets.is_empty() {
+        return serde_json::from_slice(&body).map_err(|invalid| error(&invalid));
+    }
+    let header = |name: &str| request.headers().get(name).ok().flatten();
+    let (id, timestamp) = (header(ID_HEADER), header(TIMESTAMP_HEADER));
+    let signature = header(SIGNATURE_HEADER);
+    let signed = SinkRequest {
+        id: id.as_deref(),
+        timestamp: timestamp.as_deref(),
+        signature: signature.as_deref(),
+        body: &body,
+    };
+    let now = i64::try_from(Date::now().as_millis() / 1_000).unwrap_or(i64::MAX);
+    crate::verify(secrets, &signed, now).map_err(|invalid| error(&invalid))
+}
+
+impl<T: Transport> Executor<T> {
+    /// Works on the attempts of a queue batch at the same time. Each message is acknowledged
+    /// when its attempt is finished. If the engine could not be reached, the queue delivers it
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a message is not an attempt. The queue then delivers the batch again.
+    pub async fn handle_batch(&self, batch: &MessageBatch<AttemptMessage>) -> worker::Result<()> {
+        let messages = batch.messages()?;
+        join_all(messages.iter().map(async |message| {
+            if self.process(message.body().clone()).await.is_done() {
+                message.ack();
+            } else {
+                message.retry();
+            }
+        }))
+        .await;
+        Ok(())
+    }
+}

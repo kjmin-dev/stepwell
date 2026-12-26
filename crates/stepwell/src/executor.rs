@@ -1,1 +1,587 @@
-//! Performing attempts: starting, sending heartbeats and reporting.
+//! Working on attempts according to the obligations in `docs/protocol.md`.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::panic::AssertUnwindSafe;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use futures_util::FutureExt;
+use futures_util::future::{Either, select};
+use stepwell_protocol::{
+    AttemptMessage, AttemptRequest, Complete, Completed, ErrorCode, Failed, Inputs, Lease, Outcome,
+    Started, Succeeded,
+};
+
+use crate::attempt::Signal;
+use crate::client::{encode, random};
+use crate::{Attempt, Client, Error, Failure, MaybeSend, MaybeSync, Success, Transport};
+
+/// Time that a handler has to finish after its attempt was canceled. An attempt that reaches a time
+/// limit is canceled this much earlier, so that the handler has ended when the slot is free.
+const GRACE: Duration = Duration::from_secs(5);
+/// Time for which a report is repeated.
+const REPORT_FOR: Duration = Duration::from_mins(10);
+/// Time for which the start of an attempt is repeated.
+const START_FOR: Duration = Duration::from_secs(20);
+
+#[cfg(not(target_arch = "wasm32"))]
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// Runs the tasks of one kind.
+///
+/// Dropping the future of a handler has to stop its work. This is the case for everything that
+/// is awaited, but not for tasks that were spawned.
+///
+/// The same task sends the heartbeats of the attempt, so a handler must not block it. Long
+/// computations belong on another thread, for example with `tokio::task::spawn_blocking`. Such a
+/// computation should look at [`Attempt::is_canceled`] now and then, because it cannot be dropped.
+pub trait Handler: MaybeSend + MaybeSync + 'static {
+    /// Runs one attempt.
+    fn run(&self, attempt: &Attempt) -> impl Future<Output = Result<Success, Failure>> + MaybeSend;
+}
+
+/// [`Handler`] without its type.
+trait AnyHandler: MaybeSend + MaybeSync + 'static {
+    fn run<'a>(&'a self, attempt: &'a Attempt) -> BoxFuture<'a, Result<Success, Failure>>;
+}
+
+impl<H: Handler> AnyHandler for H {
+    fn run<'a>(&'a self, attempt: &'a Attempt) -> BoxFuture<'a, Result<Success, Failure>> {
+        Box::pin(Handler::run(self, attempt))
+    }
+}
+
+struct FnHandler<F>(F);
+
+impl<F, R> Handler for FnHandler<F>
+where
+    F: Fn(Attempt) -> R + MaybeSend + MaybeSync + 'static,
+    R: Future<Output = Result<Success, Failure>> + MaybeSend,
+{
+    fn run(&self, attempt: &Attempt) -> impl Future<Output = Result<Success, Failure>> + MaybeSend {
+        (self.0)(attempt.clone())
+    }
+}
+
+/// Reads inputs without knowing the type of the transport.
+pub(crate) trait Port: MaybeSend + MaybeSync {
+    fn inputs(&self, cursor: Option<String>) -> BoxFuture<'_, Result<Inputs, Error>>;
+}
+
+/// The requests of one attempt.
+struct Session<T> {
+    client: Client<T>,
+    message: AttemptMessage,
+    executor: String,
+}
+
+impl<T> Clone for Session<T> {
+    fn clone(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            message: self.message.clone(),
+            executor: self.executor.clone(),
+        }
+    }
+}
+
+impl<T: Transport> Session<T> {
+    fn path(&self, action: &str) -> String {
+        format!(
+            "/v1/graphs/{}/attempts/{action}",
+            encode(&self.message.graph)
+        )
+    }
+
+    fn body(&self) -> AttemptRequest {
+        AttemptRequest {
+            task: self.message.task.clone(),
+            attempt: self.message.attempt,
+            token: self.message.token.clone(),
+            executor: self.executor.clone(),
+        }
+    }
+
+    async fn start(&self) -> Result<Started, Error> {
+        let request = self
+            .client
+            .request("POST", self.path("start"), Some(&self.body()))?;
+        let response = self.client.send(request, START_FOR).await?;
+        Ok(serde_json::from_slice(&response.body)?)
+    }
+
+    async fn heartbeat(&self, retry_for: Duration) -> Result<Lease, Error> {
+        let mut request =
+            self.client
+                .request("POST", self.path("heartbeat"), Some(&self.body()))?;
+        request.timeout = Duration::from_secs(10);
+        let response = self.client.send(request, retry_for).await?;
+        Ok(serde_json::from_slice(&response.body)?)
+    }
+
+    async fn complete(&self, outcome: Outcome) -> Result<Completed, Error> {
+        let AttemptRequest {
+            task,
+            attempt,
+            token,
+            executor,
+        } = self.body();
+        let body = Complete {
+            task,
+            attempt,
+            token,
+            executor,
+            outcome,
+        };
+        let request = self
+            .client
+            .request("POST", self.path("complete"), Some(&body))?;
+        let response = self.client.send(request, REPORT_FOR).await?;
+        Ok(serde_json::from_slice(&response.body)?)
+    }
+}
+
+impl<T: Transport> Port for Session<T> {
+    fn inputs(&self, cursor: Option<String>) -> BoxFuture<'_, Result<Inputs, Error>> {
+        Box::pin(async move {
+            let cursor =
+                cursor.map_or_else(String::new, |cursor| format!("&cursor={}", encode(&cursor)));
+            let path = format!(
+                "{}?task={}&attempt={}&executor={}&limit=500{cursor}",
+                self.path("inputs"),
+                encode(&self.message.task),
+                self.message.attempt,
+                encode(&self.executor),
+            );
+            let mut request = self.client.request::<()>("GET", path, None)?;
+            let token = self.message.token.clone();
+            request
+                .headers
+                .push((stepwell_protocol::RUN_TOKEN_HEADER, token));
+            let response = self.client.send(request, START_FOR).await?;
+            Ok(serde_json::from_slice(&response.body)?)
+        })
+    }
+}
+
+/// What happened to a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Processed {
+    /// The outcome was reported.
+    Reported {
+        /// Whether the engine has accepted it.
+        accepted: bool,
+    },
+    /// Another executor has the attempt, or it is over. Nothing was done.
+    Skipped,
+    /// No handler is registered for the kind. The engine offers the attempt again.
+    Unknown,
+    /// The engine could not be reached. The message should be delivered again.
+    Unreachable,
+}
+
+impl Processed {
+    /// Whether a queue can forget the message.
+    pub fn is_done(self) -> bool {
+        matches!(self, Self::Reported { .. } | Self::Skipped)
+    }
+}
+
+/// Works on attempts.
+#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+pub struct Executor<T = crate::Http>(Arc<Settings<T>>);
+
+/// Works on attempts.
+#[cfg(not(all(feature = "http", not(target_arch = "wasm32"))))]
+pub struct Executor<T>(Arc<Settings<T>>);
+
+struct Settings<T> {
+    client: Client<T>,
+    route: String,
+    concurrency: usize,
+    shutdown: Duration,
+    handlers: HashMap<String, Arc<dyn AnyHandler>>,
+}
+
+impl<T> Clone for Settings<T> {
+    fn clone(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            route: self.route.clone(),
+            concurrency: self.concurrency,
+            shutdown: self.shutdown,
+            handlers: self.handlers.clone(),
+        }
+    }
+}
+
+impl<T> Clone for Executor<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+/// A list with one executor.
+impl<T> AsRef<[Self]> for Executor<T> {
+    fn as_ref(&self) -> &[Self] {
+        std::slice::from_ref(self)
+    }
+}
+
+impl<T> fmt::Debug for Executor<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut kinds: Vec<&String> = self.0.handlers.keys().collect();
+        kinds.sort_unstable();
+        f.debug_struct("Executor")
+            .field("route", &self.0.route)
+            .field("kinds", &kinds)
+            .finish()
+    }
+}
+
+impl<T: Transport> Executor<T> {
+    /// An executor for the attempts of a route. The client needs a token with the scope
+    /// `executor`.
+    pub fn new(client: Client<T>, route: impl Into<String>) -> Self {
+        Self(Arc::new(Settings {
+            client,
+            route: route.into(),
+            concurrency: 1,
+            shutdown: Duration::from_mins(1),
+            handlers: HashMap::new(),
+        }))
+    }
+
+    fn with(self, change: impl FnOnce(&mut Settings<T>)) -> Self {
+        let mut settings = Arc::unwrap_or_clone(self.0);
+        change(&mut settings);
+        Self(Arc::new(settings))
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn route(&self) -> &str {
+        &self.0.route
+    }
+
+    /// Attempts that run at the same time. One by default.
+    #[must_use]
+    pub fn concurrency(self, attempts: usize) -> Self {
+        self.with(|settings| settings.concurrency = attempts.max(1))
+    }
+
+    /// Time for running attempts to finish after the shutdown signal. One minute by default.
+    #[must_use]
+    pub fn shutdown_time(self, time: Duration) -> Self {
+        self.with(|settings| settings.shutdown = time)
+    }
+
+    /// Runs tasks of this kind with a handler.
+    #[must_use]
+    pub fn handle(self, kind: impl Into<String>, handler: impl Handler) -> Self {
+        self.with(|settings| {
+            settings.handlers.insert(kind.into(), Arc::new(handler));
+        })
+    }
+
+    /// Runs tasks of this kind with an asynchronous function.
+    #[must_use]
+    pub fn handle_fn<F, R>(self, kind: impl Into<String>, function: F) -> Self
+    where
+        F: Fn(Attempt) -> R + MaybeSend + MaybeSync + 'static,
+        R: Future<Output = Result<Success, Failure>> + MaybeSend + 'static,
+    {
+        self.handle(kind, FnHandler(function))
+    }
+
+    /// Works on one attempt from its start to the acknowledged report.
+    pub async fn process(&self, message: AttemptMessage) -> Processed {
+        let (_stop, never) = Signal::new();
+        self.process_until(message, &never).await
+    }
+
+    /// Works on one attempt. It is canceled when the signal is set.
+    async fn process_until(&self, message: AttemptMessage, stop: &Signal) -> Processed {
+        let Some(handler) = self.0.handlers.get(&message.kind) else {
+            tracing::error!(
+                kind = message.kind,
+                route = self.0.route,
+                "no handler for this kind"
+            );
+            return Processed::Unknown;
+        };
+        let transport = &self.0.client.0.transport;
+        let session = Session {
+            client: self.0.client.clone(),
+            message: message.clone(),
+            executor: format!("{:016x}{:016x}", random(), random()),
+        };
+        let sent = transport.elapsed();
+        let started = match session.start().await {
+            Ok(started) => started,
+            Err(error)
+                if error.is(&ErrorCode::AlreadyStarted) || error.is(&ErrorCode::AttemptOver) =>
+            {
+                return Processed::Skipped;
+            }
+            Err(error) => {
+                tracing::error!(%error, "an attempt could not be started");
+                return Processed::Unreachable;
+            }
+        };
+        let (cancel, over) = Signal::new();
+        let lease = LeaseTimes::new(sent, started.lease_ms, started.remaining_ms);
+        let lease = Mutex::new(lease);
+        let interval = Duration::from_millis(u64::try_from(started.heartbeat_ms).unwrap_or(20_000));
+        let attempt = Attempt::new(message, started, over, Box::new(session.clone()));
+        let result = {
+            // A handler can panic before it returns its future.
+            let work = async { handler.run(&attempt).await };
+            let work = pin!(AssertUnwindSafe(work).catch_unwind());
+            let watch = pin!(keep_alive(&session, &lease, interval, stop));
+            match select(work, watch).await {
+                Either::Left((result, _)) => result,
+                Either::Right((reason, work)) => {
+                    tracing::info!(?attempt, reason, "the attempt was canceled");
+                    let _ = cancel.send(());
+                    let left = lock(&lease).limit().saturating_sub(transport.elapsed());
+                    match select(work, pin!(transport.sleep(left.min(GRACE)))).await {
+                        Either::Left((result, _)) => result,
+                        // Dropping the handler cancels its requests.
+                        Either::Right(_) => Ok(Err(Failure::canceled())),
+                    }
+                }
+            }
+        };
+        let result = result.unwrap_or_else(|panic| {
+            let text = panic.downcast_ref::<String>().map(String::as_str);
+            let text = text
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown");
+            tracing::error!(?attempt, panic = text, "a handler has panicked");
+            Err(Failure::transient(format!("the handler panicked: {text}")))
+        });
+        self.report(&session, &attempt, result).await
+    }
+
+    async fn report(
+        &self,
+        session: &Session<T>,
+        attempt: &Attempt,
+        result: Result<Success, Failure>,
+    ) -> Processed {
+        if let Err(failure) = &result
+            && !failure.is_canceled
+        {
+            tracing::warn!(
+                ?attempt,
+                class = failure.class,
+                error = failure.message,
+                "failed"
+            );
+        }
+        let outcome = match result {
+            Ok(Success { result, digest }) => Outcome::Succeeded(Succeeded { result, digest }),
+            Err(failure) => failed(&failure),
+        };
+        let mut answer = session.complete(outcome).await;
+        if let Err(Error::Api(info)) = &answer
+            && matches!(info.code, ErrorCode::TooLarge | ErrorCode::InvalidRequest)
+        {
+            tracing::error!(?attempt, error = %info, "the result was refused");
+            answer = session.complete(failed(&Failure::permanent(info))).await;
+        }
+        match answer {
+            Ok(completed) => Processed::Reported {
+                accepted: completed.accepted,
+            },
+            Err(error) => {
+                tracing::error!(?attempt, %error, "an outcome could not be reported");
+                if error.is_retryable() {
+                    Processed::Unreachable
+                } else {
+                    Processed::Skipped
+                }
+            }
+        }
+    }
+}
+
+fn failed(failure: &Failure) -> Outcome {
+    // The engine cuts longer messages, but a request must not become too large.
+    let message = failure.message.chars().take(4_096).collect();
+    Outcome::Failed(Failed {
+        class: failure.class.to_owned(),
+        message,
+        retry_after_ms: failure.retry_after_ms,
+    })
+}
+
+/// Until when an executor may work, by its own clock.
+#[derive(Clone, Copy)]
+struct LeaseTimes {
+    lease_end: Duration,
+    end: Duration,
+}
+
+impl LeaseTimes {
+    /// `sent` is the moment before the request was sent, so the times are never too late.
+    fn new(sent: Duration, lease_ms: i64, remaining_ms: i64) -> Self {
+        let after = |ms: i64| sent + Duration::from_millis(u64::try_from(ms).unwrap_or(0));
+        Self {
+            lease_end: after(lease_ms),
+            end: after(remaining_ms),
+        }
+    }
+
+    /// When another executor may get the slot.
+    fn limit(&self) -> Duration {
+        self.lease_end.min(self.end)
+    }
+}
+
+fn lock(lease: &Mutex<LeaseTimes>) -> MutexGuard<'_, LeaseTimes> {
+    lease.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sends heartbeats. Returns the reason when the attempt has to stop.
+async fn keep_alive<T: Transport>(
+    session: &Session<T>,
+    lease: &Mutex<LeaseTimes>,
+    interval: Duration,
+    stop: &Signal,
+) -> &'static str {
+    let transport = &session.client.0.transport;
+    let limit = lock(lease).limit();
+    // Short attempts leave less time to their handlers.
+    let grace = GRACE.min(limit.saturating_sub(transport.elapsed()) / 10);
+    let time_left =
+        || (lock(lease).limit().saturating_sub(grace)).saturating_sub(transport.elapsed());
+    let beat = async {
+        loop {
+            let left = time_left();
+            if left.is_zero() {
+                return "a time limit was reached";
+            }
+            transport.sleep(interval.min(left)).await;
+            let sent = transport.elapsed();
+            let left = time_left();
+            if left.is_zero() {
+                continue;
+            }
+            // A request that hangs must not outlive the lease.
+            let request = pin!(session.heartbeat(left));
+            match select(request, pin!(transport.sleep(left))).await {
+                Either::Left((Ok(next), _)) => {
+                    *lock(lease) = LeaseTimes::new(sent, next.lease_ms, next.remaining_ms);
+                }
+                Either::Left((Err(error), _)) if error.is(&ErrorCode::AttemptOver) => {
+                    return "the engine has ended it";
+                }
+                // The work goes on until the lease ends. Until then, the engine may answer again.
+                Either::Left((Err(error), _)) => {
+                    tracing::warn!(%error, "a heartbeat has failed");
+                }
+                Either::Right(_) => {}
+            }
+        }
+    };
+    match select(pin!(beat), pin!(stop.wait())).await {
+        Either::Left((reason, _)) => reason,
+        Either::Right(_) => "the executor is stopping",
+    }
+}
+
+#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+mod run {
+    use super::{Duration, Error, Executor, GRACE, Signal, Transport, pin};
+    use tokio::task::JoinSet;
+
+    /// Longest time of one claim.
+    const CLAIM: Duration = Duration::from_secs(30);
+
+    impl<T: Transport> Executor<T> {
+        /// Claims and runs attempts until the process ends.
+        ///
+        /// # Errors
+        ///
+        /// Fails like [`Executor::run_until`].
+        pub async fn run(self) -> Result<(), Error> {
+            self.run_until(std::future::pending()).await
+        }
+
+        /// Claims and runs attempts until the future resolves. Then it claims no more, waits for
+        /// running attempts up to the shutdown time, and cancels the rest.
+        ///
+        /// # Errors
+        ///
+        /// Fails if the engine refuses the first claim, for example because the token is invalid.
+        /// After that, the executor repeats everything until it succeeds.
+        pub async fn run_until(self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
+            let mut shutdown = pin!(shutdown);
+            let mut is_accepted = false;
+            let (stop, stopping) = Signal::new();
+            let mut running = JoinSet::new();
+            let mut delay = Duration::from_millis(500);
+            loop {
+                while let Some(result) = running.try_join_next() {
+                    log_panic(result);
+                }
+                let free = self.0.concurrency.saturating_sub(running.len());
+                if free == 0 {
+                    tokio::select! {
+                        Some(result) = running.join_next() => {
+                            log_panic(result);
+                            continue;
+                        }
+                        () = &mut shutdown => break,
+                    }
+                }
+                let limit = u32::try_from(free.min(100)).unwrap_or(1);
+                let claimed = tokio::select! {
+                    claimed = self.0.client.claim(&self.0.route, limit, CLAIM) => claimed,
+                    () = &mut shutdown => break,
+                };
+                match claimed {
+                    Ok(claimed) => {
+                        is_accepted = true;
+                        delay = Duration::from_millis(500);
+                        for message in claimed.attempts {
+                            let (executor, stopping) = (self.clone(), stopping.clone());
+                            running.spawn(async move {
+                                executor.process_until(message, &stopping).await;
+                            });
+                        }
+                    }
+                    Err(error) if !is_accepted && !error.is_retryable() => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(route = self.0.route, %error, "no attempts were claimed");
+                        tokio::select! {
+                            () = tokio::time::sleep(delay) => {}
+                            () = &mut shutdown => break,
+                        }
+                        delay = (delay * 2).min(CLAIM);
+                    }
+                }
+            }
+            let finish = async { while running.join_next().await.is_some() {} };
+            if tokio::time::timeout(self.0.shutdown, finish).await.is_err() {
+                let _ = stop.send(());
+                let finish = async { while running.join_next().await.is_some() {} };
+                let _ = tokio::time::timeout(GRACE * 3, finish).await;
+            }
+            Ok(())
+        }
+    }
+
+    /// Handlers cannot cause this, because their panics are caught.
+    fn log_panic(result: Result<(), tokio::task::JoinError>) {
+        if let Err(error) = result {
+            tracing::error!(%error, "the handling of an attempt has failed");
+        }
+    }
+}
