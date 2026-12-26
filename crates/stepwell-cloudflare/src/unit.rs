@@ -75,7 +75,7 @@ pub struct Host<U> {
     pub config: Result<Rc<Config>, String>,
     /// Whether the database has the current schema.
     is_open: Cell<bool>,
-    /// The time of the alarm, if this instance has set it.
+    /// The time of the alarm, if this instance knows it.
     alarm: Cell<Option<Millis>>,
     /// Work that the next alarm begins. If this instance ends before, the timer repeats it.
     later: RefCell<Option<Pin<Box<dyn Future<Output = ()>>>>>,
@@ -202,6 +202,12 @@ impl<U: Hosted> Host<U> {
     /// Makes sure that the alarm runs at this time or earlier. An alarm that is too early does no
     /// harm, and leaving it alone saves a write for every heartbeat.
     async fn set_alarm(&self, at: Millis) -> Result<(), ApiError> {
+        if self.alarm.get().is_none() {
+            // An object that was idle for some seconds has forgotten it, and heartbeats are rare.
+            // While an alarm runs, there is none.
+            let stored = self.state.storage().get_alarm().await;
+            self.alarm.set(stored.map_err(internal)?);
+        }
         if self.alarm.get().is_some_and(|known| known <= at) {
             return Ok(());
         }
