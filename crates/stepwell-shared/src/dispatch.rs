@@ -20,12 +20,15 @@ const WINDOW: &str = join!(
 statements! { ALL;
     /// Finds and hides offers in one round trip. They come in any order. MySQL has no `RETURNING`
     /// for updates.
+    ///
+    /// The inner query runs first, as an array, so that the other one finds its rows by their
+    /// numbers, even if the planner believes that the table is empty.
     TAKE: (Text, Text, Int, Int) => (Dispatch, Computed<i64>) = join!(
-        "WITH chosen AS MATERIALIZED (SELECT dispatch_no AS no FROM dispatch \
+        "UPDATE dispatch SET available_at = $3 + ", WINDOW, ", sends = sends + 1 \
+         WHERE dispatch_no = ANY(ARRAY(SELECT dispatch_no FROM dispatch \
          WHERE namespace = $1 AND route = $2 AND available_at <= $3 \
-         ORDER BY class, dispatch_no LIMIT $4 FOR UPDATE SKIP LOCKED) \
-         UPDATE dispatch SET available_at = $3 + ", WINDOW, ", sends = sends + 1 \
-         FROM chosen WHERE dispatch_no = no RETURNING {columns}, dispatch_no"
+         ORDER BY class, dispatch_no LIMIT $4 FOR UPDATE SKIP LOCKED)) \
+         RETURNING {columns}, dispatch_no"
     );
     /// The commit does not wait for the disk. If the database fails, the offers are visible again.
     RELAX: () => () = "SET LOCAL synchronous_commit = off", mysql "DO 0";

@@ -41,6 +41,11 @@ impl Rate {
         (self.per_ms + RATE_PARTS - 1) / RATE_PARTS
     }
 
+    /// The beginning of the part that contains this moment.
+    fn began(self, at: Millis) -> Millis {
+        at - at.rem_euclid(self.part())
+    }
+
     /// When no slot of a part belongs to the current period any more.
     fn end(self, began_at: Millis) -> Millis {
         began_at + self.part() + self.per_ms
@@ -483,6 +488,10 @@ impl Pool {
             return Reply::Invalid(message);
         }
         self.rows.classes = settings.reserved.into_iter().collect();
+        let old = self.rows.pool.as_ref().and_then(PoolRow::rate);
+        if let (Some(old), Some(new)) = (old, settings.rate) {
+            self.convert_rate(old, new);
+        }
         let rate = settings.rate.map(|rate| (rate.slots, rate.per_ms)).unzip();
         match &mut self.rows.pool {
             Some(pool) => {
@@ -771,8 +780,7 @@ impl Pool {
         }
         let expires_at = now + START_WINDOW + row.max_attempt_ms + SLOT_MARGIN;
         if let Some(rate) = row.rate() {
-            let part = now - now.rem_euclid(rate.part());
-            *self.rows.rates.entry(part).or_default() += 1;
+            *self.rows.rates.entry(rate.began(now)).or_default() += 1;
         }
         self.rows.turns.insert(owner.clone(), turn);
         if let Some(row) = self.rows.graphs.get(&graph) {
@@ -791,6 +799,19 @@ impl Pool {
             },
         );
         turn
+    }
+
+    /// Counts the slots of the old period in the parts of a new one. If the new parts are shorter,
+    /// the moment of each slot is not known any more, so all of them count as the latest ones.
+    fn convert_rate(&mut self, old: Rate, new: Rate) {
+        if new.part() >= old.part() {
+            return;
+        }
+        let now = self.context.now;
+        for (began_at, slots) in std::mem::take(&mut self.rows.rates) {
+            let last = (began_at + old.part() - 1).min(now.max(began_at));
+            *self.rows.rates.entry(new.began(last)).or_default() += slots;
+        }
     }
 
     /// How many slots the rate allows now. Forgets the parts that belong to no current period.

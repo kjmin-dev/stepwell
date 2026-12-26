@@ -322,7 +322,7 @@ impl<'a> World<'a> {
                 max_attempt_ms,
                 reserved,
                 max_per_owner: self.owner_limit(capacity),
-                rate: self.rate(capacity),
+                rate: self.rate(capacity, 30),
             };
             self.limits.insert(pool_name(no), capacity);
             self.pool_event(&pool_name(no), pool::Event::Configure(settings));
@@ -406,11 +406,11 @@ impl<'a> World<'a> {
         self.rng.chance(40).then_some(limit)
     }
 
-    fn rate(&mut self, capacity: u32) -> Option<pool::Rate> {
+    fn rate(&mut self, capacity: u32, percent: u32) -> Option<pool::Rate> {
         let slots = 1 + u32::try_from(self.rng.below(2 * capacity as usize)).unwrap_or(0);
         let per_ms = *self.rng.pick(&[1_000, 10_007, 60_000]);
         let rate = pool::Rate { slots, per_ms };
-        self.rng.chance(30).then_some(rate)
+        self.rng.chance(percent).then_some(rate)
     }
 
     fn configure(&mut self) {
@@ -424,9 +424,14 @@ impl<'a> World<'a> {
             max_attempt_ms: 120_000,
             reserved: vec![(1, 1)],
             max_per_owner: self.owner_limit(capacity),
-            rate: self.rate(capacity),
+            rate: self.rate(capacity, 70),
         };
         self.pool_event(&pool, pool::Event::Configure(settings));
+        // Another change soon tests whether the pool still knows what it has granted.
+        if self.rng.chance(60) {
+            let delay = self.rng.millis(30_000);
+            self.after(delay, Action::Configure);
+        }
     }
 
     /// All units go back to an earlier state, and everything in flight is gone.
