@@ -511,6 +511,11 @@ async fn requests_are_checked() {
         sink.is(&ErrorCode::UnknownSink) || sink.is(&ErrorCode::InvalidGraph),
         "{sink}"
     );
+    // The engine does not look for thousands of pools.
+    let pools = (0..33).map(|number| Task::new(format!("t-{number}"), "k", format!("p-{number}")));
+    let pools = pools.fold(Graph::new("o"), Graph::task);
+    let pools = client.submit("g", &pools).await.unwrap_err();
+    assert!(pools.is(&ErrorCode::InvalidGraph), "{pools}");
     let scope = client.pools(None).await.unwrap_err();
     assert!(scope.is(&ErrorCode::Forbidden), "{scope}");
     let token = stepwell::Client::new(&server.address, "swt_wrong").unwrap();

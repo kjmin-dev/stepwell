@@ -202,6 +202,16 @@ try {
   }
   assert.deepEqual((await call('admin', 'GET', '/v1/pools')).body.pools, ['cpu', 'render']);
 
+  // A body can come without its length, but not without a limit.
+  const stream = async (graph, parts) => {
+    const headers = { authorization: `Bearer ${tokens.client}`, 'content-type': 'application/json' };
+    const body = ReadableStream.from(parts.map((part) => Buffer.from(part)));
+    return (await fetch(`${base}/v1/graphs/${graph}`, { method: 'PUT', headers, body, duplex: 'half' })).status;
+  };
+  const text = JSON.stringify(book(1, 0));
+  assert.equal(await stream('in-parts', [text.slice(0, 20), text.slice(20)]), 201);
+  assert.equal(await stream('too-large', Array(9).fill(' '.repeat(1 << 20))), 413);
+
   // A graph runs to its end, including a retry, and the application receives its events.
   const submission = book(5, 1);
   const submitted = await call('client', 'PUT', '/v1/graphs/book-1', submission);

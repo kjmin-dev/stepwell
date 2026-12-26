@@ -138,7 +138,7 @@ A finished task takes three transactions in its graph and one in its pool. The l
 1. Read the changelog to check whether the release includes a migration. [Before 1.0](../ROADMAP.md#versions-before-10), a minor release can also require new databases.
 2. On a shared database, run `stepwell-server migrate`. Running instances keep working during the migration.
 3. Deploy the engine. Old and new instances may run at the same time.
-4. Upgrade applications and executors when convenient. Use new [features](protocol.md#engine-information) only when all instances have the new version, because an old one ignores what it does not know.
+4. Upgrade applications and executors when convenient. Use new [features](protocol.md#engine-information) only when all instances have the new version, because an old one refuses such requests, and ignores what others have stored.
 
 Releases must not be skipped when the old and new versions run at the same time. With downtime, the server can be stopped, migrated across several releases, and started again.
 

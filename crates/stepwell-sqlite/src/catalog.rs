@@ -79,7 +79,8 @@ statements! { ALL;
 
 /// A unit whose timer runs without problems is checked this long after its next `wake_at`.
 pub const GRACE: Millis = 5 * 60_000;
-/// A unit without a next `wake_at` is checked after this time.
+/// Every unit is checked after this time, even if its next `wake_at` is much later. Its timer can
+/// have moved forward since then.
 pub const IDLE: Millis = 86_400_000;
 
 /// A graph in the catalog.
@@ -96,7 +97,8 @@ pub struct Entry {
 
 /// When a unit has to be checked next.
 pub fn next_check(now: Millis, wake_at: Option<Millis>) -> Millis {
-    wake_at.map_or(now + IDLE, |at| at.max(now) + GRACE)
+    let latest = now + IDLE;
+    wake_at.map_or(latest, |at| latest.min(at.max(now) + GRACE))
 }
 
 /// Announces a graph before its submission is stored. If the host stops right after the submission,

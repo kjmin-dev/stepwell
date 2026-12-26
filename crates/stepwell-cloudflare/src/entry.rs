@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
+use futures_util::StreamExt;
 use futures_util::future::try_join_all;
 use serde::de::DeserializeOwned;
 use stepwell_core::{Millis, Name, UnitId, graph, pool};
@@ -89,15 +90,26 @@ async fn read_body(request: &mut Request) -> Result<Vec<u8>, ApiError> {
     if length.is_some_and(|length| length > MAX_BODY) {
         return Err(too_large());
     }
-    let body = request
-        .bytes()
-        .await
-        .map_err(|_| ApiError::invalid("the body could not be read"))?;
-    if body.len() > MAX_BODY {
-        Err(too_large())
-    } else {
-        Ok(body)
+    let unreadable = |_| ApiError::invalid("the body could not be read");
+    if length.is_some() {
+        let body = request.bytes().await.map_err(unreadable)?;
+        return if body.len() > MAX_BODY {
+            Err(too_large())
+        } else {
+            Ok(body)
+        };
     }
+    // Nobody knows how large it is, and it must not fill the memory that all requests share.
+    let mut parts = request.stream().map_err(unreadable)?;
+    let mut body = Vec::new();
+    while let Some(part) = parts.next().await {
+        let part = part.map_err(unreadable)?;
+        if body.len() + part.len() > MAX_BODY {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&part);
+    }
+    Ok(body)
 }
 
 async fn has_pool(env: &Env, config: &Config, id: &UnitId) -> Result<bool, ApiError> {
