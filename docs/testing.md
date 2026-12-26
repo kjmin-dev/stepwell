@@ -109,6 +109,7 @@ Before the transitions in core.md were written down, they were tested with a sma
 - Every [statement](storage.md#statements) is prepared on every database, also those that the simulator rarely reaches. The database tells which table and column each part of the result comes from, and the test compares that and the types with what the code reads. Statements in the wrong place, swapped columns, and columns that do not exist have to be found.
 - The columns that the core knows are compared with every schema: names, types, keys, and whether they can be `NULL`.
 - On SQLite and PostgreSQL, the plan of every statement is checked. A statement with parameters has to find its rows through an index, except in tables that have only a few rows. MySQL plans depend on the number of rows, so only the performance test covers them.
+- Each statement for SQLite runs several times with different values and must not be compiled again.
 - Every released schema is migrated and tested, as described in [storage.md](storage.md#tests-that-enforce-this).
 
 | Database | In CI |

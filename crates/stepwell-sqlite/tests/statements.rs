@@ -2,7 +2,7 @@
 //! result comes from, so a mistake is found without running the statement.
 #![cfg(feature = "rusqlite")]
 
-use rusqlite::Connection;
+use rusqlite::{Connection, StatementStatus, types::Value};
 use stepwell_core::columns::{Column, Type, tables};
 use stepwell_sqlite::schema::{self, Kind};
 use stepwell_sqlite::statement::{self, Spec};
@@ -172,4 +172,39 @@ fn statements_with_parameters_search_an_index() {
         let is_used = all.iter().any(|step| step.contains(index));
         assert!(is_used, "{index} is not used");
     }
+}
+
+/// SQLite can compile a statement again when a parameter gets a value, for example to know the
+/// number of a `LIMIT`. That takes longer than running most of them. A `+` before the parameter
+/// prevents it.
+#[test]
+fn statements_are_compiled_only_once() {
+    let mut found = Vec::new();
+    for kind in KINDS {
+        let db = open(kind);
+        db.set_prepared_statement_cache_capacity(1);
+        for spec in statement::all(kind) {
+            let mut count = 0;
+            for number in [2, 1, 0, 3, 3] {
+                let mut statement = db.prepare_cached(spec.sql.as_str()).unwrap();
+                for (index, param) in (1..).zip(spec.params) {
+                    let value = match param.kind {
+                        Type::Int => Value::Integer(number),
+                        Type::Text => Value::Text("[]".into()),
+                        Type::Blob => Value::Blob(vec![1]),
+                    };
+                    statement.raw_bind_parameter(index, value).unwrap();
+                }
+                let mut rows = statement.raw_query();
+                // An error, for example because a row exists already, does not matter here.
+                while let Ok(Some(_)) = rows.next() {}
+                drop(rows);
+                count += statement.reset_status(StatementStatus::RePrepare);
+            }
+            if count > 0 {
+                found.push(spec.name);
+            }
+        }
+    }
+    assert_eq!(found, [""; 0]);
 }

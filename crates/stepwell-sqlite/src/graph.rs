@@ -28,7 +28,7 @@ statements! { ALL;
 
     INCARNATION: () => Computed<Option<Millis>> = "SELECT max(incarnation) FROM graph";
     INCARNATION_IN: graph::state => Computed<Option<Millis>> =
-        "SELECT max(incarnation) FROM graph WHERE state = ?1";
+        "SELECT max(incarnation) FROM graph WHERE state = +?1";
     INTERRUPTED_PUSH: () => Computed<Option<Millis>> =
         "SELECT min(incarnation) FROM graph WHERE feed_wake_at IS NOT NULL AND feed_tries = 0";
     WAKE_AT: () => Computed<Option<Millis>> =
@@ -52,11 +52,11 @@ statements! { ALL;
     TASK_NO: task::task_key => task::task_no =
         "SELECT {columns} FROM task t WHERE t.task_key = ?1";
     READY_TASKS: (task::pool_id, task::class, Computed<u32>) => TaskRow =
-        "SELECT {columns} FROM task t WHERE t.state = 1 AND t.pool_id = ?1 AND t.class = ?2 \
-         ORDER BY t.task_no LIMIT ?3";
+        "SELECT {columns} FROM task t WHERE t.state = 1 AND t.pool_id = ?1 AND t.class = +?2 \
+         ORDER BY t.task_no LIMIT +?3";
     DUE_TASKS: (Computed<Millis>, Computed<u32>) => TaskRow =
         "SELECT {columns} FROM task t WHERE t.wake_at IS NOT NULL AND t.wake_at <= ?1 \
-         ORDER BY t.wake_at, t.task_no LIMIT ?2";
+         ORDER BY t.wake_at, t.task_no LIMIT +?2";
     /// The tasks that wait for one of those in the list.
     DEPENDENT_TASKS: Text => TaskRow =
         "SELECT {columns} FROM task t WHERE t.task_no IN \
@@ -75,7 +75,7 @@ statements! { ALL;
     /// Counts ready tasks up to a limit.
     READY_COUNT: (task::pool_id, task::class, Computed<u32>) => Computed<u32> =
         "SELECT count(*) FROM (SELECT 1 FROM task \
-         WHERE state = 1 AND pool_id = ?1 AND class = ?2 LIMIT ?3)";
+         WHERE state = 1 AND pool_id = ?1 AND class = +?2 LIMIT +?3)";
     INSERT_TASK: TaskRow => () = "INSERT INTO task ({names}) VALUES ({values})";
     UPDATE_TASK_DEFINITION: TaskDefinition => () = "UPDATE task SET {set} WHERE task_no = ?1";
     UPDATE_TASK: TaskProgress => () = "UPDATE task SET {set} WHERE task_no = ?1";
@@ -159,7 +159,7 @@ statements! { ALL;
         "SELECT {columns} FROM graph_slot s WHERE s.pool_id = ?1 AND s.released_seq IS NOT NULL";
     DUE_SLOTS: (Computed<Millis>, Computed<u32>) => GraphSlotRow =
         "SELECT {columns} FROM graph_slot s WHERE s.wake_at <= ?1 \
-         ORDER BY s.pool_id, s.slot_no LIMIT ?2";
+         ORDER BY s.pool_id, s.slot_no LIMIT +?2";
     INSERT_SLOT: GraphSlotRow => () = "INSERT INTO graph_slot ({names}) VALUES ({values})";
     UPDATE_SLOT: SlotUse => () = "UPDATE graph_slot SET {set} WHERE pool_id = ?1 AND slot_no = ?2";
     DELETE_SLOT: (graph_slot::pool_id, graph_slot::slot_no) => () =
@@ -172,7 +172,7 @@ statements! { ALL;
     DELETE_LINKS: () => () = "DELETE FROM pool_link";
 
     EVENTS: Computed<u32> => EventRow =
-        events_until!("SELECT seq AS no, seq AS place FROM event ORDER BY seq LIMIT ?1");
+        events_until!("SELECT seq AS no, seq AS place FROM event ORDER BY seq LIMIT +?1");
     INSERT_EVENT: EventRow => () = "INSERT INTO event ({names}) VALUES ({values})";
     DELETE_EVENTS_TO: event::seq => () = "DELETE FROM event WHERE seq <= ?1";
     DELETE_EVENTS: () => () = "DELETE FROM event";
