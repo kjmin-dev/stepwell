@@ -502,7 +502,7 @@ Pools cannot be deleted. A pool with capacity 0 grants no slots, and its tasks w
 | 500 | `internal` | Yes | An internal engine error |
 | 503 | `overloaded`, `shutting_down`, `engine_outdated` | Yes | This instance cannot serve the request now |
 
-Callers branch on `code` and `retryable`, never on `message`. A response with `retryable: true` can include a `Retry-After` header; callers wait at least that long when present, and otherwise use a random delay that doubles from 0.5 to 30 seconds.
+Callers branch on `code` and `retryable`, never on `message`. A response with `retryable: true` can include a `Retry-After` header; callers wait at least that long when present, and otherwise use a random delay that doubles from 0.5 to 30 seconds. The engine never asks for more than a few seconds, so callers may shorten a longer time, which comes from a proxy, to 30 seconds. Heartbeats do not use the growing delay. They are repeated every 1 to 2 seconds until the lease ends.
 
 ## Compatibility
 

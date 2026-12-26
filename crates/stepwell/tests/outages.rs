@@ -121,6 +121,106 @@ async fn survives(from: Duration, to: Duration, away: fn() -> Answer) -> bool {
     is_finished.load(Ordering::Relaxed)
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_attempt_survives_every_outage_that_ends_before_its_lease() {
+    // The heartbeat after 20 seconds succeeds, so the lease ends after 80 seconds. The handler is
+    // canceled five seconds earlier.
+    for start in 21..=40 {
+        for end in [start + 5, 45, 55, 65, 72] {
+            let (from, to) = (seconds(start), seconds(end));
+            assert!(
+                survives(from, to, || Answer::Refused).await,
+                "refused connections from {start} to {end} s"
+            );
+            assert!(
+                survives(from, to, || json(503, "maintenance")).await,
+                "errors from {start} to {end} s"
+            );
+        }
+        for end in [start + 5, 45, 55, 65] {
+            assert!(
+                survives(seconds(start), seconds(end), || Answer::Silence).await,
+                "no answers from {start} to {end} s"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_heartbeat_does_not_wait_as_long_as_a_proxy_asks() {
+    let away = || {
+        Answer::Response(Response {
+            status: 503,
+            retry_after: Some(3_600),
+            body: Vec::new(),
+        })
+    };
+    assert!(survives(seconds(25), seconds(70), away).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attempt_stops_before_its_lease_ends() {
+    assert!(!survives(seconds(25), seconds(300), || Answer::Refused).await);
+    assert!(!survives(seconds(25), seconds(300), || Answer::Silence).await);
+}
+
+/// Lets an attempt with this result run once. Returns the reports and when they were sent.
+async fn reports(
+    result: usize,
+    complete: impl Fn(Duration, usize) -> Answer + Send + Sync + 'static,
+) -> (Processed, Vec<(Duration, String)>) {
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let sent = reports.clone();
+    let (client, _) = client(move |now, request| {
+        if request.path.ends_with("/start") {
+            return json(200, STARTED);
+        }
+        let body = String::from_utf8(request.body.clone()).unwrap();
+        let mut sent = sent.lock().unwrap();
+        sent.push((now, body));
+        complete(now, sent.last().unwrap().1.len())
+    });
+    let executor = Executor::new(client, "r").handle_fn("k", move |_| {
+        std::future::ready(Success::json(&"x".repeat(result)))
+    });
+    let processed = executor.process(message()).await;
+    let reports = std::mem::take(&mut *reports.lock().unwrap());
+    (processed, reports)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_is_reported_even_if_a_proxy_asks_for_a_long_pause() {
+    let (processed, reports) = reports(1, |now, _| match now {
+        now if now < seconds(100) => Answer::Response(Response {
+            status: 503,
+            retry_after: Some(3_600),
+            body: Vec::new(),
+        }),
+        _ => json(200, ACCEPTED),
+    })
+    .await;
+    assert_eq!(processed, Processed::Reported { accepted: true });
+    let last = reports.last().unwrap().0;
+    assert!(last <= seconds(130), "{last:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_is_tried_until_its_time_is_over() {
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let sent = starts.clone();
+    let (client, _) = client(move |now, _| {
+        sent.lock().unwrap().push(now);
+        Answer::Response(Response {
+            status: 503,
+            retry_after: Some(3_600),
+            body: Vec::new(),
+        })
+    });
+    let executor = Executor::new(client, "r").handle_fn("k", async |_| Ok(Success::empty()));
+    assert_eq!(executor.process(message()).await, Processed::Unreachable);
+    assert_eq!(*starts.lock().unwrap(), [Duration::ZERO, seconds(20)]);
+}
+
 /// Counts the requests of ten minutes to an engine that never waits.
 fn overloaded(body: &'static str) -> (Client<Fake>, Arc<AtomicU32>) {
     let count = Arc::new(AtomicU32::new(0));

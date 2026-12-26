@@ -30,6 +30,7 @@ pub(crate) fn encode(text: &str) -> impl fmt::Display + '_ {
 /// Time limit of a request, not counting the time that the engine is asked to wait.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_DELAY: Duration = Duration::from_millis(500);
+/// The engine never asks for a longer pause. A proxy might, for example during maintenance.
 const LONGEST_DELAY: Duration = Duration::from_secs(30);
 /// Longest pause after an empty answer that came too early. Work may arrive in the meantime.
 const LONGEST_IDLE_DELAY: Duration = Duration::from_secs(5);
@@ -214,7 +215,7 @@ impl<T: Transport> Client<T> {
     }
 
     /// Sends a request once.
-    async fn send_once(&self, request: Request) -> Result<Response, Error> {
+    pub(crate) async fn send_once(&self, request: Request) -> Result<Response, Error> {
         let response = self
             .0
             .transport
@@ -228,7 +229,7 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// Sends a request and repeats it for some time if it fails.
+    /// Sends a request and repeats it for some time if it fails, the last time at the end.
     pub(crate) async fn send(
         &self,
         request: Request,
@@ -247,13 +248,13 @@ impl<T: Transport> Client<T> {
                 }
                 Err(error) => (Error::Transport(error), Duration::ZERO),
             };
-            let millis = u64::try_from(delay.as_millis()).unwrap_or(1).max(1);
-            let pause = wait.max(Duration::from_millis(random() % millis));
-            if !error.is_retryable() || transport.elapsed() + pause >= end {
+            let left = end.saturating_sub(transport.elapsed());
+            if !error.is_retryable() || left.is_zero() {
                 return Err(error);
             }
             tracing::debug!(%error, ?request, "repeating a request");
-            transport.sleep(pause).await;
+            let pause = wait.min(LONGEST_DELAY).max(random_part(delay));
+            transport.sleep(pause.min(left)).await;
             delay = (delay * 2).min(LONGEST_DELAY);
         }
     }

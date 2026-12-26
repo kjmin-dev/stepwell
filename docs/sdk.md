@@ -88,7 +88,7 @@ impl Handler for Render {
 For each message, the SDK:
 
 1. Generates a random `executor` value and calls `start`. If the attempt is over or was started elsewhere, it stops here.
-2. Runs the handler while sending heartbeats concurrently. Time limits are measured from the moment before each request is sent.
+2. Runs the handler while sending heartbeats concurrently. Time limits are measured from the moment before each request is sent. A heartbeat that fails is repeated after 1 to 2 seconds until the lease ends, whatever `Retry-After` says. Each one may take 10 seconds, but at most half of the time that is left, so a request that hangs leaves time for another one. An attempt therefore survives every outage that ends a few seconds before the handler has to stop.
 3. Cancels the attempt if a heartbeat returns `attempt_over`, or shortly before a time limit is reached: five seconds, or a tenth of the time if an attempt may run for less than 50 seconds. A handler that does not finish in this time is dropped, so it never works longer than its lease.
 4. Reports the outcome, retrying until acknowledged for up to 10 minutes. If the handler finishes even though the attempt was canceled, a success is still reported.
 5. Converts a handler panic into a `transient` failure.
