@@ -491,10 +491,10 @@ Pools cannot be deleted. A pool with capacity 0 grants no slots, and its tasks w
 `GET /v1/info` works with any scope:
 
 ```json
-{ "engine": "1.0.0", "host": "server", "protocols": ["v1"], "features": [] }
+{ "engine": "0.1.0", "host": "server", "protocols": ["v1"], "features": [] }
 ```
 
-`features` lists protocol additions that are not present in every 1.x release. It is empty in the first release.
+`features` lists protocol additions that are not present in every release that serves `/v1`. It is empty in the first release.
 
 ## Errors
 
@@ -530,7 +530,7 @@ Callers branch on `code` and `retryable`, never on `message`. A response with `r
 
 ## Compatibility
 
-The engine, applications, and executors are deployed separately, so different versions must work together.
+The engine, applications, and executors are deployed separately, so different versions must work together. The rules below apply from 1.0 on. [Until then](../ROADMAP.md#versions-before-10), a minor release can break them.
 
 **Within `/v1`:**
 

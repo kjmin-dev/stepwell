@@ -25,7 +25,7 @@
 | `docs/sdk.md` | Spec for the SDK |
 | `docs/operations.md` | Credentials, logs, metrics, sizing, upgrades, and backups |
 | `docs/testing.md` | Spec for the simulator, storage tests, end-to-end tests, and performance goals |
-| `ROADMAP.md` | What is complete and what is left before the release |
+| `ROADMAP.md` | What is complete and what is left before 1.0 |
 
 When you change behavior, update its spec doc in the same change. If a spec leaves a question open or contradicts another spec, settle it in the spec before writing code.
 

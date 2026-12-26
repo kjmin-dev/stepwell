@@ -2,7 +2,7 @@
 
 ## Complete
 
-Everything that 1.0 promises is implemented and covered by the tests in [testing.md](docs/testing.md):
+Everything planned for 1.0 is implemented and part of 0.1.0. It is covered by the tests in [testing.md](docs/testing.md):
 
 | Part | Specification |
 |---|---|
@@ -14,7 +14,7 @@ Everything that 1.0 promises is implemented and covered by the tests in [testing
 | The SDK, including the engine for tests | [sdk.md](docs/sdk.md) |
 | Logs, metrics, credentials, and recovery | [operations.md](docs/operations.md) |
 
-## Before the release
+## Before 1.0
 
 These need time, a Cloudflare account, or other people, so they are not done yet:
 
@@ -28,9 +28,15 @@ These need time, a Cloudflare account, or other people, so they are not done yet
 
 If one of these finds a bug that can lose an accepted result, exceed the capacity of a pool, or stall a graph forever, the list starts again after the fix.
 
-The release itself is a tag `v1.0.0`. [release.yml](.github/workflows/release.yml) then builds the executables, the container image, and the Cloudflare archive. Publishing the crates needs an account on crates.io that owns the names.
+From 1.0 on, every release is tested against the previous one.
 
-From this release on, released migrations are never changed, and every release is tested against the previous one.
+## Versions before 1.0
+
+- A minor release, such as 0.2.0, can change the protocol, the SDK, settings, and stored data. The [changelog](CHANGELOG.md) lists these changes and says whether databases have to be created again.
+- A patch release, such as 0.1.1, stays compatible with the other releases of its minor version.
+- A changed schema always gets a new version number, so an engine never works on a database that it cannot read.
+
+Use the same version for the engine and the SDK.
 
 ## What 1.0 promises
 

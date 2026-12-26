@@ -4,7 +4,7 @@
 
 stepwell은 별도 서비스로 동작하는 Rust 기반 경량 작업 그래프 엔진으로, 장애가 발생해도 작업 상태를 보존합니다. 이름은 건기 동안 물을 저장해 두려고 만든 계단식 우물에서 따왔습니다.
 
-> **상태: 1.0 구현 완료, 출시 전.** 아래 기능은 모두 동작하고 시험을 거쳤지만, 아직 배포한 버전이 없고 실제 운영에 쓰인 적도 없습니다. 출시까지 남은 일은 [로드맵](ROADMAP.md)에 있습니다.
+> **상태: 첫 배포 버전 0.1.0.** 아래 기능은 모두 동작하고 시험을 거쳤지만, 아직 실제 운영에 쓰인 적은 없습니다. 1.0 전까지는 부 버전이 바뀔 때 통신 규격, SDK, 저장 형식이 달라질 수 있습니다. 남은 일은 [로드맵](ROADMAP.md)에 있습니다.
 
 느리거나 불안정하거나 속도 제한이 있는 외부 호출을 대량으로 처리하는 작업에 맞춰 만들었습니다.
 
@@ -27,6 +27,8 @@ stepwell-server init    # 설정은 stepwell.toml에, 토큰은 stepwell.env에 
 stepwell-server serve
 ```
 
+미리 빌드한 실행 파일과 Cloudflare용 Worker는 [릴리스](https://github.com/kjmin-dev/stepwell/releases)에 있고, 컨테이너 이미지 사용법은 [서버 문서](docs/server.md#containers)에 있습니다.
+
 다른 터미널을 열고 같은 디렉터리에서 [예제](examples/books/src/main.rs)를 실행합니다. 책의 여러 쪽을 동시에 그리고 묶은 다음, 한 쪽을 고쳐서 영향받는 작업만 다시 실행하는 예제입니다.
 
 ```sh
@@ -34,7 +36,7 @@ stepwell-server serve
 cargo run -p books
 ```
 
-애플리케이션은 `stepwell` 크레이트 하나만 의존하면 됩니다. 출시 전까지는 `cargo add stepwell --git https://github.com/kjmin-dev/stepwell`로 추가합니다.
+애플리케이션은 `stepwell` 크레이트 하나만 의존하면 됩니다. `cargo add stepwell`로 추가합니다.
 
 ```rust
 use stepwell::{Attempt, Client, Executor, Graph, Pool, Success, Task};
@@ -93,7 +95,7 @@ Executor::new(Client::new(address, executor_token)?, "workers")
 - [SDK](docs/sdk.md): 애플리케이션과 실행기용 Rust 크레이트
 - [운영](docs/operations.md): 인증 정보, 모니터링, 규모 산정, 업그레이드, 백업
 - [시험](docs/testing.md): 장애 시뮬레이션, 데이터베이스·종단 간 시험, 성능 목표
-- [로드맵](ROADMAP.md): 구현된 내용과 출시까지 남은 일
+- [로드맵](ROADMAP.md): 구현된 내용과 1.0까지 남은 일
 - [저장소 규칙](AGENTS.md): 크레이트 경계, 엔지니어링 불변 조건, 검증 명령어
 
 ## 구성

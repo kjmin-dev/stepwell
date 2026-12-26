@@ -131,7 +131,7 @@ Unit tests of the server cover events that arrive before their unit is restored.
 
 `scripts/cloudflare.mjs` runs the engine and the example application on the local Workers runtime. It first starts the engine without its sink, as in the [first deployment](cloudflare.md#first-deployment). Then it submits, amends, and deletes a graph, lets a task fail once, runs the sweep, and checks that the application has stored every outcome once. A graph with a long backlog of events shows that no request makes too many pushes, which the traces of the runtime tell. With `--batch 16 --tasks 300`, the script also checks the calls of a batch.
 
-This does not replace a test in a Cloudflare account, which also covers deployments during a run, real queues, and limits. That test is part of the [work before the release](../ROADMAP.md#before-the-release).
+This does not replace a test in a Cloudflare account, which also covers deployments during a run, real queues, and limits. That test is part of the [work before 1.0](../ROADMAP.md#before-10).
 
 ## Performance
 
@@ -176,7 +176,7 @@ cargo run --release -p stepwell-bench -- --tasks 10000
 
 ## Before a release
 
-- Ten million simulated runs in total, spread across at least three different days
+- For 1.0, ten million simulated runs in total, spread across at least three different days
 - All storage and end-to-end tests on all supported versions
 - The performance tests, compared against the previous release. Any result more than 10% worse requires an explanation in the changelog
 - For 1.0, a seven-day run on each host under constant load with one injected failure per hour

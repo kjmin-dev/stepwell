@@ -4,7 +4,7 @@
 
 stepwell is a small, durable task-graph engine in Rust that runs as a separate service. It is named after the stepped wells built to hold water through the dry season.
 
-> **Status: 1.0 is complete but not released.** Everything below works and is tested, but no version has been published and nobody has used it in production yet. [ROADMAP.md](ROADMAP.md) lists what is left before the release.
+> **Status: 0.1.0, the first release.** Everything below works and is tested, but nobody has used it in production yet. Until 1.0, a minor release can change the protocol, the SDK, and stored data. [ROADMAP.md](ROADMAP.md) lists what is left.
 
 stepwell is made for workloads that fan out into many slow, rate-limited, or unreliable calls:
 
@@ -27,6 +27,8 @@ stepwell-server init    # writes stepwell.toml with the settings and stepwell.en
 stepwell-server serve
 ```
 
+The [releases](https://github.com/kjmin-dev/stepwell/releases) contain finished executables and the Worker for Cloudflare, and [docs/server.md](docs/server.md#containers) describes the container image.
+
 In another terminal, run the [example](examples/books/src/main.rs) in the same directory. It renders the pages of a book at the same time, binds them, changes one page, and runs only what that change affects:
 
 ```sh
@@ -34,7 +36,7 @@ In another terminal, run the [example](examples/books/src/main.rs) in the same d
 cargo run -p books
 ```
 
-An application needs one dependency, the crate `stepwell`. Until the release, add it with `cargo add stepwell --git https://github.com/kjmin-dev/stepwell`:
+An application needs one dependency, which `cargo add stepwell` adds:
 
 ```rust
 use stepwell::{Attempt, Client, Executor, Graph, Pool, Success, Task};
@@ -91,7 +93,7 @@ The engine runs on two hosts:
 - [SDK](docs/sdk.md): the Rust crate for applications and executors
 - [Operations](docs/operations.md): credentials, monitoring, sizing, upgrades, and backups
 - [Testing](docs/testing.md): fault simulation, database and end-to-end tests, and performance goals
-- [Roadmap](ROADMAP.md): what is complete and what is left before the release
+- [Roadmap](ROADMAP.md): what is complete and what is left before 1.0
 - [Repository rules](AGENTS.md): crate boundaries, engineering invariants, and check commands
 
 ## Workspace
