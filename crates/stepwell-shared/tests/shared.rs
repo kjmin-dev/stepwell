@@ -12,7 +12,7 @@ use stepwell_sim::{Config, Database, Shadow, compare_pages, run_on};
 use tokio::runtime::Runtime;
 
 mod common;
-use common::{Proxy, create, create_behind_proxy, drop_database, servers};
+use common::{Proxy, create, create_behind_proxy, drop_database, execute, servers};
 
 /// Seeds for each database.
 const SEEDS: u64 = 40;
@@ -184,6 +184,59 @@ async fn a_migration_can_be_repeated_and_run_twice_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_database_of_the_first_version_is_upgraded_with_its_rows() {
+    for server in servers() {
+        let options = create(&server).await;
+        migrate(&options).await.unwrap();
+        let id = UnitId::pool(name("n"), name("p"));
+        let configure = |rate| {
+            [pool::Event::Configure(Settings {
+                route: name("r"),
+                capacity: 3,
+                max_attempt_ms: 60_000,
+                reserved: Vec::new(),
+                max_per_owner: None,
+                rate,
+            })]
+        };
+        let shared = Shared::new(&options).unwrap();
+        let event = configure(None);
+        shared.transact::<Pool>(&id, &event, 1, 1).await.unwrap();
+        let before = shared.pool(&id).await.unwrap();
+        // Everything that the second version has added.
+        let first = [
+            "ALTER TABLE pool DROP COLUMN rate_slots, DROP COLUMN rate_ms, DROP COLUMN rate_until",
+            "DROP TABLE pool_rate",
+            "DELETE FROM migration WHERE version = 2",
+            "UPDATE meta SET schema_version = 1",
+        ];
+        for sql in first {
+            execute(&options.url, sql).await;
+        }
+        let shared = Shared::new(&options).unwrap();
+        let error = shared.check().await.unwrap_err();
+        assert!(matches!(&error, Error::Unsuitable(text) if text.contains("migrate")));
+        assert_eq!(migrate(&options).await.unwrap(), 2, "{server}");
+        // An interruption can separate a step of MySQL from the row that records it.
+        if !server.starts_with("postgres") {
+            execute(&options.url, "DELETE FROM migration WHERE version = 2").await;
+            assert_eq!(migrate(&options).await.unwrap(), 2, "{server}");
+        }
+        shared.check().await.unwrap();
+        assert_eq!(shared.pool(&id).await.unwrap(), before);
+        let rate = pool::Rate {
+            slots: 5,
+            per_ms: 1_000,
+        };
+        let event = configure(Some(rate));
+        shared.transact::<Pool>(&id, &event, 1, 1).await.unwrap();
+        let after = shared.pool(&id).await.unwrap().pool.unwrap();
+        assert_eq!(after.rate(), Some(rate));
+        drop_database(&options).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn instances_do_not_disturb_each_other() {
     for server in servers() {
         let options = create(&server).await;
@@ -204,6 +257,7 @@ async fn instances_do_not_disturb_each_other() {
                     max_attempt_ms: 60_000,
                     reserved: Vec::new(),
                     max_per_owner: Some(number + 1),
+                    rate: None,
                 };
                 let event = [pool::Event::Configure(settings)];
                 let shared = &instances[number as usize % 2];
@@ -320,6 +374,7 @@ async fn a_replica_of_postgres_counts_as_unavailable() {
             max_attempt_ms: 60_000,
             reserved: Vec::new(),
             max_per_owner: None,
+            rate: None,
         };
         let event = [pool::Event::Configure(settings)];
         let error = shared.transact::<Pool>(&id, &event, 1, 1).await;

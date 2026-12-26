@@ -16,6 +16,8 @@ struct Bench {
     graphs: BTreeMap<String, Report>,
     /// The next configuration contains this limit.
     max_per_owner: Option<u32>,
+    /// The next configuration contains this rate.
+    rate: Option<Rate>,
 }
 
 impl Bench {
@@ -25,6 +27,7 @@ impl Bench {
             now: NOW,
             graphs: BTreeMap::new(),
             max_per_owner: None,
+            rate: None,
         };
         bench.configure(capacity, reserved);
         bench
@@ -45,6 +48,7 @@ impl Bench {
             max_attempt_ms: 60_000,
             reserved: reserved.to_vec(),
             max_per_owner: self.max_per_owner,
+            rate: self.rate,
         }));
         assert!(
             matches!(reply.replies[0], Reply::Status(_)),
@@ -156,6 +160,10 @@ fn settings_are_checked() {
         max_attempt_ms: 1_000,
         reserved: vec![(0, 3)],
         max_per_owner: Some(1_000),
+        rate: Some(Rate {
+            slots: 1_000_000,
+            per_ms: 1_000,
+        }),
     };
     assert_eq!(valid.check(), Ok(()));
     for change in [
@@ -170,6 +178,10 @@ fn settings_are_checked() {
         |s| s.reserved = vec![(0, 2), (1, 2)],
         |s| s.max_per_owner = Some(0),
         |s| s.max_per_owner = Some(1_001),
+        |s| s.rate.as_mut().unwrap().slots = 0,
+        |s| s.rate.as_mut().unwrap().slots = 1_000_001,
+        |s| s.rate.as_mut().unwrap().per_ms = 999,
+        |s| s.rate.as_mut().unwrap().per_ms = 86_400_001,
     ] {
         let mut settings = valid.clone();
         change(&mut settings);
@@ -285,6 +297,87 @@ fn an_owner_gets_no_more_slots_than_its_limit() {
     assert_eq!((bench.slots("b").len(), bench.slots("c").len()), (4, 2));
     bench.finish("a", 1, Outcome::Succeeded);
     assert_eq!(bench.slots("a"), [2, 3, 4, 11], "a returned slot is free");
+}
+
+/// A pool with many slots that grants at most `slots` of them in 20 seconds.
+fn slow(slots: u32) -> Bench {
+    let mut bench = Bench::new(100, &[]);
+    bench.rate = Some(Rate {
+        slots,
+        per_ms: 20_000,
+    });
+    bench.configure(100, &[]);
+    bench
+}
+
+#[test]
+fn a_pool_grants_no_more_slots_in_a_period_than_its_rate() {
+    let mut bench = slow(3);
+    bench.wait("a", 0, 2);
+    assert_eq!(bench.slots("a"), [1, 2]);
+    assert_eq!(bench.pool().rate_until, None, "nobody waits");
+    bench.now += 5_500;
+    bench.wait("b", 0, 9);
+    assert_eq!(bench.slots("b"), [3]);
+    let used = |bench: &Bench| bench.rows.status().unwrap().rate(bench.now).unwrap().1;
+    assert_eq!(used(&bench), 3);
+    // The parts are a second long, and the first two slots belong to the part of `NOW`.
+    let next = NOW + 21_000;
+    assert_eq!(bench.pool().rate_until, Some(next));
+    bench.finish("a", 1, Outcome::Succeeded);
+    assert_eq!(bench.slots("b"), [3], "a returned slot does not help");
+    bench.now = next - 1;
+    bench.run(Event::Timer);
+    assert_eq!(bench.slots("b"), [3]);
+    bench.now = next;
+    bench.run(Event::Timer);
+    assert_eq!(
+        (bench.slots("a"), bench.slots("b")),
+        (vec![2, 4], vec![3, 5])
+    );
+    assert_eq!(bench.pool().rate_until, Some(NOW + 26_000));
+    assert_eq!(bench.rows.rates.len(), 2, "the first part is forgotten");
+}
+
+#[test]
+fn a_rate_can_be_changed_and_removed() {
+    let mut bench = slow(2);
+    bench.wait("a", 0, 9);
+    assert_eq!(bench.slots("a").len(), 2);
+    bench.rate = Some(Rate {
+        slots: 5,
+        per_ms: 60_000,
+    });
+    bench.configure(100, &[]);
+    assert_eq!(bench.slots("a").len(), 5, "the first two count as well");
+    bench.rate = None;
+    bench.configure(100, &[]);
+    assert_eq!(bench.slots("a").len(), 9);
+    assert_eq!(bench.pool().rate_until, None);
+    assert!(bench.rows.rates.is_empty());
+    assert_eq!(bench.rows.status().unwrap().rate(bench.now), None);
+}
+
+#[test]
+fn urgent_classes_get_the_slots_of_a_rate_first() {
+    let mut bench = slow(2);
+    bench.wait("a", 5, 9);
+    bench.wait("b", 0, 1);
+    assert_eq!((bench.slots("a").len(), bench.slots("b").len()), (2, 0));
+    bench.now = NOW + 21_000;
+    bench.run(Event::Timer);
+    assert_eq!((bench.slots("a").len(), bench.slots("b").len()), (3, 1));
+}
+
+#[test]
+fn a_clock_that_was_wrong_does_not_block_a_pool_with_a_rate() {
+    let mut bench = slow(1);
+    bench.now = NOW + 400 * 86_400_000;
+    bench.wait("a", 0, 1);
+    assert_eq!(bench.slots("a").len(), 1);
+    bench.now = NOW;
+    bench.wait("b", 0, 1);
+    assert_eq!(bench.slots("b").len(), 1);
 }
 
 #[test]

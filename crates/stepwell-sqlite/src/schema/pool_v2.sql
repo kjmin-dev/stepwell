@@ -1,0 +1,8 @@
+ALTER TABLE pool ADD COLUMN rate_slots INTEGER;
+ALTER TABLE pool ADD COLUMN rate_ms INTEGER;
+ALTER TABLE pool ADD COLUMN rate_until INTEGER;
+
+CREATE TABLE pool_rate (
+  began_at INTEGER PRIMARY KEY,
+  slots    INTEGER NOT NULL
+) STRICT;

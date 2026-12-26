@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use stepwell_protocol::{
-    Condition, Dependency, Json, KnownResult, PoolSettings, Reserved, Submission, TaskDefinition,
+    Condition, Dependency, Json, KnownResult, PoolSettings, Rate, Reserved, Submission,
+    TaskDefinition,
 };
 
 pub(crate) fn millis(duration: Duration) -> i64 {
@@ -162,6 +163,7 @@ impl Pool {
             max_attempt_ms: 600_000,
             reserved: Vec::new(),
             max_per_owner: None,
+            rate: None,
         })
     }
 
@@ -185,6 +187,18 @@ impl Pool {
     #[must_use]
     pub fn max_per_owner(mut self, slots: u32) -> Self {
         self.0.max_per_owner = Some(slots);
+        self
+    }
+
+    /// Lets the pool grant at most `slots` slots in any period of this length, for example 600 in
+    /// a minute for a service that allows so many requests. Every attempt needs a slot, also when
+    /// a task is tried again.
+    #[must_use]
+    pub fn rate(mut self, slots: u32, period: Duration) -> Self {
+        self.0.rate = Some(Rate {
+            slots,
+            per_ms: millis(period),
+        });
         self
     }
 }

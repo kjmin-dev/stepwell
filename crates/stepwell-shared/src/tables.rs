@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 
 use stepwell_core::columns::tables::{
     attempt, demand, dispatch, edge, event, graph, graph_slot, owner_turn, pool, pool_class,
-    pool_graph, pool_link, pool_slot, revision, task, task_body,
+    pool_graph, pool_link, pool_rate, pool_slot, revision, task, task_body,
 };
 use stepwell_core::columns::{
     AttemptProgress, Column, Encode, Finished, GraphProgress, PoolProgress, SlotUse,
@@ -74,6 +74,7 @@ pub(crate) static DEMANDS: Table = table(demand::TABLE.name, POOL, 2);
 pub(crate) static POOL_GRAPHS: Table = table(pool_graph::TABLE.name, POOL, 1);
 pub(crate) static TURNS: Table = table(owner_turn::TABLE.name, POOL, 1);
 pub(crate) static POOL_SLOTS: Table = table(pool_slot::TABLE.name, POOL, 1);
+pub(crate) static RATES: Table = table(pool_rate::TABLE.name, POOL, 1);
 
 /// One way to write rows of a table. Many rows can share a statement.
 #[derive(Debug)]
@@ -178,6 +179,9 @@ writes! {
 
     PUT_POOL_SLOT: Upsert POOL_SLOTS ((pool_slot::slot_no, PoolSlotRow));
     DELETE_POOL_SLOT: Delete POOL_SLOTS (pool_slot::slot_no);
+
+    PUT_RATE: Upsert RATES ((pool_rate::began_at, pool_rate::slots));
+    DELETE_RATE: Delete RATES (pool_rate::began_at);
 }
 
 impl<C: Encode> Stored<C> {

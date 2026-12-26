@@ -67,6 +67,7 @@ pub const COVERAGE: &[&str] = &[
     "passed over a silent graph",
     "postponed: bytes",
     "postponed: rows",
+    "held back by the rate",
     "pool: open",
     "pool: probing",
     "pool: stopped",

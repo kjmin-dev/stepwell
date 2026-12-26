@@ -211,6 +211,14 @@ tables! { ALL;
         epoch_slot: i64,
         next_slot: i64,
         next_turn: i64,
+        rate_slots: Option<u32>,
+        rate_ms: Option<Millis>,
+        rate_until: Option<Millis>,
+    }
+
+    /// How many slots were granted in each recent part of the period of the rate.
+    pool_rate [began_at: Millis] {
+        slots: u32,
     }
 
     /// Reserved slots of each class.

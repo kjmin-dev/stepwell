@@ -174,14 +174,15 @@ record! { EventRow in event { seq, recorded_at, kind, task_key, generation, body
 
 record! { PoolRow in pool {
     namespace, pool_id, route, capacity, working, max_attempt_ms, max_per_owner, state, state_until,
-    failures, throttled_at, recover_at, epoch_slot, next_slot, next_turn,
+    failures, throttled_at, recover_at, epoch_slot, next_slot, next_turn, rate_slots, rate_ms,
+    rate_until,
 } }
 
 part! {
     /// What changes in the row of a pool.
     PoolProgress of PoolRow in pool {
         route, capacity, working, max_attempt_ms, max_per_owner, state, state_until, failures,
-        throttled_at, recover_at, epoch_slot, next_slot, next_turn,
+        throttled_at, recover_at, epoch_slot, next_slot, next_turn, rate_slots, rate_ms, rate_until,
     }
 }
 

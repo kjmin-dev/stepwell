@@ -9,11 +9,17 @@ use crate::driver::{Connection, Connections, Options, Row};
 use crate::error::Result;
 
 /// The version that this engine writes.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 /// The steps of each version for PostgreSQL. A published version never changes.
-const POSTGRES: &[&str] = &[include_str!("schema/postgres_v1.sql")];
+const POSTGRES: &[&str] = &[
+    include_str!("schema/postgres_v1.sql"),
+    include_str!("schema/postgres_v2.sql"),
+];
 /// The steps of each version for MySQL. A published version never changes.
-const MYSQL: &[&str] = &[include_str!("schema/mysql_v1.sql")];
+const MYSQL: &[&str] = &[
+    include_str!("schema/mysql_v1.sql"),
+    include_str!("schema/mysql_v2.sql"),
+];
 /// Key of the lock that keeps two migrations apart.
 const LOCK: i64 = 74_007_401;
 
@@ -113,8 +119,14 @@ pub async fn migrate(options: &Options) -> Result<u32> {
                 connection.raw("COMMIT").await?;
             } else {
                 // MySQL commits after every change of the schema. The statements do nothing if
-                // their change exists already.
-                connection.raw_slow(&sql).await?;
+                // their change exists already, except for new columns, which it adds all at once.
+                let is_done = match new_column(&sql) {
+                    Some((table, column)) => has_column(connection, table, column).await?,
+                    None => false,
+                };
+                if !is_done {
+                    connection.raw_slow(&sql).await?;
+                }
                 connection.raw(&record).await?;
             }
             count += 1;
@@ -146,6 +158,24 @@ async fn exists(connection: &mut Connection, table: &str) -> Result<bool> {
     let sql = format!(
         "SELECT count(*) FROM information_schema.tables \
          WHERE table_schema = {schema} AND table_name = '{table}'"
+    );
+    Ok(first_int(&connection.raw(&sql).await?).unwrap_or(0) > 0)
+}
+
+/// The table and the first column that a step adds.
+fn new_column(sql: &str) -> Option<(&str, &str)> {
+    let mut words = sql.split_whitespace();
+    let start: [&str; 6] = std::array::from_fn(|_| words.next().unwrap_or_default());
+    let ["ALTER", "TABLE", table, "ADD", "COLUMN", column] = start else {
+        return None;
+    };
+    Some((table, column))
+}
+
+async fn has_column(connection: &mut Connection, table: &str, column: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT count(*) FROM information_schema.columns WHERE table_schema = DATABASE() \
+         AND table_name = '{table}' AND column_name = '{column}'"
     );
     Ok(first_int(&connection.raw(&sql).await?).unwrap_or(0) > 0)
 }

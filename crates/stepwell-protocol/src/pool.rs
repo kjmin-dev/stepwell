@@ -14,6 +14,28 @@ pub struct Reserved {
     pub slots: u32,
 }
 
+/// A limit for the number of slots that a pool grants in any period of this length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rate {
+    /// Highest number of slots.
+    pub slots: u32,
+    /// Length of the period.
+    pub per_ms: i64,
+}
+
+/// The rate of a pool and its use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "engine"), non_exhaustive)]
+pub struct RateView {
+    /// Highest number of slots.
+    pub slots: u32,
+    /// Length of the period.
+    pub per_ms: i64,
+    /// Slots that count toward the current period.
+    pub used: u32,
+}
+
 /// Body of `PUT /v1/pools/{pool}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +52,9 @@ pub struct PoolSettings {
     /// Highest number of slots that one owner may have at the same time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_per_owner: Option<u32>,
+    /// Highest number of slots in a period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<Rate>,
 }
 
 /// State of a pool.
@@ -68,6 +93,9 @@ pub struct PoolView {
     pub reserved: Vec<Reserved>,
     /// Highest number of slots that one owner may have at the same time.
     pub max_per_owner: Option<u32>,
+    /// Highest number of slots in a period, and how many were granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<RateView>,
     /// State of the pool.
     pub state: PoolState,
     /// Time until a tripped pool tries again.

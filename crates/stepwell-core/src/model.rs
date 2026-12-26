@@ -460,6 +460,12 @@ pub struct PoolRow {
     pub next_slot: i64,
     /// Number of the next turn.
     pub next_turn: i64,
+    /// Highest number of slots that are granted in a period.
+    pub rate_slots: Option<u32>,
+    /// Length of the period.
+    pub rate_ms: Option<Millis>,
+    /// When the rate allows the next slot, if it holds back waiting tasks.
+    pub rate_until: Option<Millis>,
 }
 
 /// Waiting tasks of one graph in one class.

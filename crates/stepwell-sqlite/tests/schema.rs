@@ -28,7 +28,8 @@ fn opening_twice_changes_nothing() {
         assert!(schema::exists(&db).unwrap());
         let before = db.total_changes();
         schema::open(&db, kind).unwrap();
-        assert_eq!(versions(&db), (SCHEMA, 1));
+        let (last, compatible_from, _) = *schema::versions(kind).last().unwrap();
+        assert_eq!(versions(&db), (last, compatible_from));
         assert_eq!(db.total_changes(), before);
     }
 }
@@ -50,6 +51,37 @@ fn a_second_version_is_applied_and_still_works_with_the_first_release() {
         schema::open(&db, kind).unwrap();
         assert_eq!(versions(&db), (SCHEMA + 1, 1));
     }
+}
+
+#[test]
+fn a_pool_of_the_first_version_is_upgraded_with_its_rows() {
+    let db = Connection::open_in_memory().unwrap();
+    schema::open_with(&db, &schema::versions(Kind::Pool)[..1], 1).unwrap();
+    db.execute(
+        "INSERT INTO pool VALUES (1, 'n', 'p', 'r', 3, 3, 60000, NULL, 0, NULL, 0, NULL, NULL, 1, 1, 1)",
+        [],
+    )
+    .unwrap();
+    schema::open(&db, Kind::Pool).unwrap();
+    assert_eq!(versions(&db), (2, 1));
+    let rate = pool::Rate {
+        slots: 5,
+        per_ms: 1_000,
+    };
+    let settings = pool::Settings {
+        route: Name::new("r").unwrap(),
+        capacity: 4,
+        max_attempt_ms: 60_000,
+        reserved: Vec::new(),
+        max_per_owner: None,
+        rate: Some(rate),
+    };
+    let id = UnitId::pool(Name::new("n").unwrap(), Name::new("p").unwrap());
+    let events = vec![pool::Event::Configure(settings)];
+    let context = stepwell_core::Context::new(1, 1, 1);
+    stepwell_sqlite::transact::<Pool, _>(&db, id, events, context).unwrap();
+    let row = stepwell_sqlite::dump_pool(&db).unwrap().pool.unwrap();
+    assert_eq!((row.capacity, row.rate()), (4, Some(rate)));
 }
 
 #[test]
@@ -198,7 +230,8 @@ fn the_catalog_finds_units_that_are_overdue() {
 fn a_pool_loads_only_the_graphs_that_matter() {
     let db = open(Kind::Pool);
     db.execute_batch(
-            "INSERT INTO pool VALUES (1, 'n', 'p', 'r', 1, 1, 1000, NULL, 0, NULL, 0, NULL, NULL, 1, 1, 1);
+            "INSERT INTO pool VALUES (1, 'n', 'p', 'r', 1, 1, 1000, NULL, 0, NULL, 0, NULL, NULL, 1, 1, 1, \
+             NULL, NULL, NULL);
              INSERT INTO pool_graph VALUES ('idle', 1, 1), ('sender', 1, 1), ('waits', 1, 1);
              INSERT INTO demand VALUES ('waits', 0, 'o', 1);",
         )

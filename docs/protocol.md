@@ -66,6 +66,7 @@ List endpoints accept `limit` and `cursor`. The response contains `next`, the `c
 | `check_after_ms` | 1 second to 24 hours; other values are clamped |
 | `limit` | 1 to 500, default 100. For `claim`, 1 to 100, default 1 |
 | Pool capacity | 0 to 1,000 |
+| Rate of a pool | 1 to 1,000,000 slots in 1 second to 24 hours |
 | `max_attempt_ms` | 1 second to 24 hours |
 
 Requests that exceed a limit return `too_large` if a body, payload, result, or checkpoint is too large, `invalid_graph` if a graph is too large, and `invalid_request` otherwise.
@@ -501,7 +502,8 @@ All requests require the `admin` scope.
   "capacity": 15,
   "max_attempt_ms": 600000,
   "reserved": [{ "class": 0, "slots": 3 }],
-  "max_per_owner": 12
+  "max_per_owner": 12,
+  "rate": { "slots": 600, "per_ms": 60000 }
 }
 ```
 
@@ -510,8 +512,9 @@ All requests require the `admin` scope.
 - `max_attempt_ms` is the maximum duration an attempt may run. Above five minutes, the engine also needs three minutes instead of one to notice that an executor has disappeared, so do not choose a much higher value than the tasks need.
 - `reserved` keeps slots free for a class. Less urgent classes cannot use them, while more urgent classes can. Reserved slots must add up to less than `capacity`, so that at least one slot is open to every class. While the pool uses fewer slots because of `throttled` errors, it reserves fewer in proportion. When capacity is 0, `reserved` must be empty.
 - `max_per_owner` is the maximum number of slots that one owner may have at the same time, from 1 to 1,000, in all classes and graphs together. Slots stay free while only owners that have reached it are waiting. A value above `capacity` has no effect. Without this field, or with `null`, owners have no limit.
+- `rate` limits how many slots the pool grants in any period of `per_ms`, for services that allow a number of requests per minute. Every attempt needs a slot, also when a task is tried again. A task that makes several requests needs a rate that is lower by this factor. The engine counts [in parts of the period](core.md#rate), so a busy pool grants about 95% of `slots`. Without this field, or with `null`, only `capacity` limits the pool. Engines that know this field list `pool_rate` in their [features](#engine-information).
 
-A `PUT` replaces all settings, so leaving out `reserved` or `max_per_owner` removes them. A lower limit does not stop attempts that are already running.
+A `PUT` replaces all settings, so leaving out `reserved`, `max_per_owner`, or `rate` removes them. A lower limit does not stop attempts that are already running.
 
 Every endpoint except the list returns the pool:
 
@@ -524,6 +527,7 @@ Every endpoint except the list returns the pool:
   "max_attempt_ms": 600000,
   "reserved": [{ "class": 0, "slots": 3 }],
   "max_per_owner": 12,
+  "rate": { "slots": 600, "per_ms": 60000, "used": 412 },
   "state": "open",
   "resumes_in_ms": null,
   "used": 10,
@@ -533,7 +537,7 @@ Every endpoint except the list returns the pool:
 }
 ```
 
-`working` is the effective capacity limit; it drops below `capacity` while the pool recovers from throttling. `resumes_in_ms` is set while the state is `tripped`. `waiting` counts at most 1,000 tasks per graph and class.
+`working` is the effective capacity limit; it drops below `capacity` while the pool recovers from throttling. `resumes_in_ms` is set while the state is `tripped`. `waiting` counts at most 1,000 tasks per graph and class. `rate` is missing if the pool has none, and its `used` is the number of slots that count toward the current period.
 
 Pools cannot be deleted. A pool with capacity 0 grants no slots, and its tasks wait until capacity is raised or their graphs are amended.
 
@@ -542,10 +546,14 @@ Pools cannot be deleted. A pool with capacity 0 grants no slots, and its tasks w
 `GET /v1/info` works with any scope:
 
 ```json
-{ "engine": "0.1.0", "host": "server", "protocols": ["v1"], "features": [] }
+{ "engine": "0.1.0", "host": "server", "protocols": ["v1"], "features": ["pool_rate"] }
 ```
 
-`features` lists protocol additions that are not present in every release that serves `/v1`. It is empty in the first release.
+`features` lists protocol additions that are not present in every release that serves `/v1`:
+
+| Feature | Addition |
+|---|---|
+| `pool_rate` | `rate` in the [settings of a pool](#pool-api) |
 
 ## Errors
 

@@ -105,6 +105,8 @@ pub(crate) struct World<'a> {
     pub failure: Option<String>,
     /// Highest capacity that each pool ever had.
     pub limits: BTreeMap<Name, u32>,
+    /// When each pool granted its slots.
+    grants: BTreeMap<UnitId, check::Grants>,
     /// When the external services are down.
     pub outage: Range<i64>,
     /// When the database of the first graph fails.
@@ -201,6 +203,7 @@ impl<'a> World<'a> {
             stats: Stats::new(),
             failure: None,
             limits: BTreeMap::new(),
+            grants: BTreeMap::new(),
             outage: 0..0,
             stuck: 0..0,
             queue: BinaryHeap::new(),
@@ -316,6 +319,7 @@ impl<'a> World<'a> {
                 max_attempt_ms,
                 reserved,
                 max_per_owner: self.owner_limit(capacity),
+                rate: self.rate(capacity),
             };
             self.limits.insert(pool_name(no), capacity);
             self.pool_event(&pool_name(no), pool::Event::Configure(settings));
@@ -399,6 +403,13 @@ impl<'a> World<'a> {
         self.rng.chance(40).then_some(limit)
     }
 
+    fn rate(&mut self, capacity: u32) -> Option<pool::Rate> {
+        let slots = 1 + u32::try_from(self.rng.below(2 * capacity as usize)).unwrap_or(0);
+        let per_ms = *self.rng.pick(&[1_000, 10_007, 60_000]);
+        let rate = pool::Rate { slots, per_ms };
+        self.rng.chance(30).then_some(rate)
+    }
+
     fn configure(&mut self) {
         let pool = pool_name(0);
         let capacity = 2 + u32::try_from(self.rng.below(3)).unwrap_or(0);
@@ -410,6 +421,7 @@ impl<'a> World<'a> {
             max_attempt_ms: 120_000,
             reserved: vec![(1, 1)],
             max_per_owner: self.owner_limit(capacity),
+            rate: self.rate(capacity),
         };
         self.pool_event(&pool, pool::Event::Configure(settings));
     }
@@ -421,6 +433,8 @@ impl<'a> World<'a> {
         };
         self.count("restored");
         *self.store.memory() = memory;
+        // The pools have forgotten what they granted after the backup.
+        self.grants.values_mut().for_each(check::Grants::forget);
         self.app = app;
         // The backup was restored to a database that works.
         self.stuck = 0..0;
@@ -591,9 +605,14 @@ impl<'a> World<'a> {
                 self.note_pool(&committed.notes);
                 let now = self.now;
                 let memory = self.store.memory();
-                let checked = check::pool(memory, unit).and_then(|()| match &before {
-                    Some(before) => check::grants(before, &memory.pools[unit], &events, now),
-                    None => Ok(Vec::new()),
+                let times = self.grants.entry(unit.clone()).or_default();
+                let checked = check::pool(memory, unit).and_then(|()| {
+                    if let Some(before) = &before {
+                        return check::grants(before, &memory.pools[unit], &events, times, now);
+                    }
+                    let slots = memory.pools.get(unit).map_or(0, |data| data.slots.len());
+                    times.add(slots, now);
+                    Ok(Vec::new())
                 });
                 match checked {
                     Ok(seen) => seen.into_iter().for_each(|what| self.count(what)),

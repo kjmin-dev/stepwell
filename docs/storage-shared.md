@@ -106,7 +106,7 @@ stepwell-server migrate --config stepwell.toml
 | Schema changes in a transaction | Yes, except `CREATE INDEX CONCURRENTLY` | No; each schema statement commits implicitly |
 | After an interruption | Leaves no partial change behind, aside from an invalid concurrent index that the retried step drops first | The step may have completed without being recorded |
 
-Because MySQL commits DDL implicitly, each migration step performs a single schema change and checks whether that change is already present before executing. Re-running the command after an interruption resumes cleanly from the unfinished step.
+Because MySQL commits DDL implicitly, each migration step performs a single schema change and checks whether that change is already present before executing. A step that adds several columns to a table adds all of them at once, so the first one tells whether it ran. Re-running the command after an interruption resumes cleanly from the unfinished step.
 
 Migration steps must not block the running engine: indexes are built with `CONCURRENTLY` on PostgreSQL and `ALGORITHM = INPLACE, LOCK = NONE` on MySQL, and new columns are always nullable.
 
@@ -302,10 +302,20 @@ CREATE TABLE pool (
   next_slot      bigint           NOT NULL,
   next_turn      bigint           NOT NULL,
   wake_at        bigint,
+  rate_slots     integer,
+  rate_ms        bigint,
+  rate_until     bigint,
   CONSTRAINT pool_name UNIQUE (namespace, pool_id)
 ) WITH (fillfactor = 80);
 
 CREATE INDEX pool_wake ON pool (wake_at) WHERE wake_at IS NOT NULL;
+
+CREATE TABLE pool_rate (
+  pool_no  bigint  NOT NULL,
+  began_at bigint  NOT NULL,
+  slots    integer NOT NULL,
+  PRIMARY KEY (pool_no, began_at)
+);
 
 CREATE TABLE pool_class (
   pool_no  bigint   NOT NULL,
@@ -540,8 +550,18 @@ CREATE TABLE pool (
   next_slot      bigint       NOT NULL,
   next_turn      bigint       NOT NULL,
   wake_at        bigint,
+  rate_slots     int,
+  rate_ms        bigint,
+  rate_until     bigint,
   UNIQUE KEY pool_name (namespace, pool_id),
   KEY pool_wake (wake_at)
+) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
+
+CREATE TABLE pool_rate (
+  pool_no  bigint NOT NULL,
+  began_at bigint NOT NULL,
+  slots    int    NOT NULL,
+  PRIMARY KEY (pool_no, began_at)
 ) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
 
 CREATE TABLE pool_class (

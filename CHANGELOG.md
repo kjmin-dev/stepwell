@@ -2,6 +2,17 @@
 
 This project follows [semantic versioning](https://semver.org). [ROADMAP.md](ROADMAP.md#versions-before-10) describes what can change before 1.0.
 
+## Unreleased
+
+The databases get a new version of the schema. The server and the Worker migrate SQLite on their own. With PostgreSQL or MySQL, run `stepwell-server migrate` before the new version starts. An engine of version 0.1.0 can still use the databases afterwards.
+
+- Pools can have a rate, a limit for the number of attempts that start in a period
+- A graph whose database does not answer no longer collects the slots of a pool
+- Attempts and jobs at other services survive when the engine was away for longer than their lease
+- The SDK keeps a finished result for as long as the engine accepts it, and starts an attempt again after a short outage
+- Higher throughput: SQLite compiles each statement once, and a transaction on PostgreSQL or MySQL needs fewer round trips
+- The compiler and tests with real databases check all SQL statements
+
 ## 0.1.0
 
 The first release. It is tested, but has not been used in production yet. [ROADMAP.md](ROADMAP.md#before-10) lists what is left before 1.0.

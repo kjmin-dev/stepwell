@@ -1067,6 +1067,7 @@ mod tests {
                 max_attempt_ms: 60_000,
                 reserved: Vec::new(),
                 max_per_owner: None,
+                rate: None,
             };
             let engine = &bench.0;
             let event = pool::Event::Configure(settings);

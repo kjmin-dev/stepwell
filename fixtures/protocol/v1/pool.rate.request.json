@@ -1,0 +1,9 @@
+{
+  "route": "render-workers",
+  "capacity": 15,
+  "max_attempt_ms": 600000,
+  "rate": {
+    "slots": 600,
+    "per_ms": 60000
+  }
+}

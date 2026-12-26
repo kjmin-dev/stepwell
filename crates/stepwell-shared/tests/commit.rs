@@ -253,6 +253,7 @@ async fn common_transactions_need_few_round_trips() {
                 max_attempt_ms: 60_000,
                 reserved: Vec::new(),
                 max_per_owner: None,
+                rate: None,
             };
             let configure = [pool::Event::Configure(settings)];
             let configured = shared.transact_with::<Pool>(&pool, &configure, context, false);

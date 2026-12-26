@@ -37,7 +37,7 @@ Each run picks a random probability for each fault, so some runs have almost no 
 | Misbehaving service | Failures of every class |
 | Restart from a backup | All units roll back to an earlier state at once, followed by `Recover` |
 
-Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and limits per owner, and resumes stopped pools. In some runs, attempts take many minutes in larger pools, and all services are down for a while, so that pools recover while their trials are still running. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached. `FOLLOW_UP_BYTES` is lowered to 30 in half of them, independently. For the same reason, a timer handles only one task in half of the runs, and `RESOLVE_BATCH` is lowered to a number from 1 to 5 in half of them. A timer also shares every fifth transaction with other events, although nothing may be due. In some runs, the application cancels a graph at the moment when its last task finishes.
+Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities, limits per owner, and rates, and resumes stopped pools. In some runs, attempts take many minutes in larger pools, and all services are down for a while, so that pools recover while their trials are still running. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached. `FOLLOW_UP_BYTES` is lowered to 30 in half of them, independently. For the same reason, a timer handles only one task in half of the runs, and `RESOLVE_BATCH` is lowered to a number from 1 to 5 in half of them. A timer also shares every fifth transaction with other events, although nothing may be due. In some runs, the application cancels a graph at the moment when its last task finishes.
 
 ### Checks
 
@@ -53,7 +53,8 @@ After each step, the simulator checks the [invariants](design.md#invariants) and
 - The number of executors actively working according to their own clocks never exceeds the highest capacity that the pool has had, because attempts that are already running may continue after a reduction. The simulator measures this directly on the simulated executors rather than deriving it from engine rows.
 - A pool grants no slots beyond its current limit. A `probing` pool at most doubles its trials, and only after all of them were held and a minute has passed. If it could add trials, it does so or has a timer.
 - No slot is granted to a graph while an older graph of the same owner waits in the same class.
-- No slot is granted to an owner beyond `max_per_owner`, and an `open` pool without reservations leaves a slot free only if no other owner is waiting.
+- No slot is granted to an owner beyond `max_per_owner`, and an `open` pool without reservations leaves a slot free only if no other owner is waiting, or if its rate is used up.
+- A pool grants no more slots in any period than its rate allows. The simulator remembers the time of every grant. A pool that holds tasks back has a timer.
 
 After some time, all faults stop. A simulated operator still resumes stopped pools. The run must then come to rest: all graphs settled or canceled, all events acknowledged, no slots in use, and no demand left. **A run that ends in any other way is a failure**, even if nothing remains scheduled. A passing run is worthless if its checks were never reached, so the simulator counts how often each kind of transition, fault, and comparison occurred, and CI fails if any of them never did.
 
@@ -83,6 +84,9 @@ In half of the runs, executors compute their results from the payload and inputs
 | Ignore the limit of an owner | Simulation |
 | Let an owner at its limit block the others | Simulation |
 | Serve the newest graph of an owner first | Simulation |
+| Grant more slots than the rate | Simulation |
+| Forget the slots of a rate too early | Simulation |
+| Hold tasks back without a timer | Simulation |
 | Add trials before the wait is over | Simulation |
 | Accept a grant of any age | Simulation |
 | Run a task again if its result is beyond `FOLLOW_UP_BYTES` | Unit test |

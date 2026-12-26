@@ -353,6 +353,8 @@ The pool's state determines how many slots may be handed out. `used` is the numb
 | `probing` | `working − used`, but no more than the [trials](#probing) that may be added |
 | `tripped`, `stopped` | None |
 
+If the pool has a [rate](#rate), it also limits the number of slots that this transaction may hand out.
+
 Then, for each class from 0 to 9:
 
 1. Compute the number of slots that must stay free: the sum of `max(0, floor(reserved × working / capacity) − used in that class)` across all more urgent classes. A pool that was throttled keeps its reserved slots in proportion, so at least one slot stays open to every class. For the first trial of a `probing` pool, this number is 0.
@@ -362,6 +364,19 @@ Then, for each class from 0 to 9:
 A graph confirms an offer within seconds. If it does not do so while it could still accept the offer, it cannot run its transactions, for example because its database fails. Each offer to it blocks a slot until `expires_at`, so without this rule such a graph would collect the slots of the pool one after the other. The repeated grants tell when it answers again: it returns the old offers as `unused`, and then it can get new ones.
 
 `owner_turn` has one row per owner with waiting tasks. A newly waiting owner gets `next_turn`, placing it at the end of the line, and its row is deleted once it has no tasks waiting. New owners can therefore never delay an owner that is already waiting. An owner that has reached `max_per_owner` keeps its `turn` while it is passed over, so it is among the first to get a slot once it may have one again.
+
+### Rate
+
+A pool with a `rate` grants at most `rate_slots` slots in any period of `rate_ms`. It does not store the time of each grant. Instead, it divides the time into parts of `ceil(rate_ms / 20)`, which start at a multiple of this length, and `pool_rate` counts the slots that were granted in each of them.
+
+1. Delete the parts that no longer count: those that began at least one part and `rate_ms` ago. After that time, no slot of the part belongs to a period that ends now. Also delete parts that begin more than `rate_ms` in the future, which only a wrong clock leaves behind. Without a rate, delete all parts.
+2. The number of slots that may be handed out is `rate_slots` minus the sum of the other parts.
+3. Each new slot increases the count of the current part.
+4. If this limit was used up although the pool has free slots and tasks wait, set `rate_until` to the time at which the oldest part no longer counts. Otherwise, clear it.
+
+A slot counts for up to 5% longer than the period, so the limit is never exceeded, but a pool that always has waiting tasks reaches only about 95% of its rate. Slots are counted when they are granted. An attempt starts up to `START_WINDOW` later, usually within a second. A slot counts even if nobody starts its attempt, and a [job outside](#wait-and-wake) counts once, because all its attempts share a slot.
+
+The rate does not change the order in which slots are handed out, so urgent classes come first, and the turns of the owners stay the same.
 
 ### Outcomes
 
@@ -410,15 +425,16 @@ A trial that nobody started, whose executor disappeared or was stopped, or that 
 | A slot has reached `expires_at` | Delete it |
 | An offered slot has reached `wake_at` | Send the grant again and set `wake_at = now + OFFER_REPEAT` |
 | `state_until` reached | Clear it. If the pool is `tripped`, it becomes `probing` |
+| `rate_until` reached | [Allocate](#allocate) deletes the part and hands out more slots |
 | `recover_at` reached | Increase `working` by `ceil(capacity / 20)`, up to `capacity`. Set `recover_at = now + 30 s`, or clear it if `capacity` is reached |
 
 ### Configure, stop and resume
 
-**Configure** stores the settings. A lower capacity applies at once: `working` is reduced to it, and no new slots are handed out until enough are returned. A higher capacity applies at once unless the pool is recovering from throttling, in which case `working` continues to rise in steps. A new `max_attempt_ms` or `route` applies to slots granted afterwards. So does a new `max_per_owner`: if it is lower, attempts that are already running continue, and their owner gets no new slots until it has fewer than that.
+**Configure** stores the settings. A lower capacity applies at once: `working` is reduced to it, and no new slots are handed out until enough are returned. A higher capacity applies at once unless the pool is recovering from throttling, in which case `working` continues to rise in steps. A new `max_attempt_ms` or `route` applies to slots granted afterwards. So does a new `max_per_owner`: if it is lower, attempts that are already running continue, and their owner gets no new slots until it has fewer than that. A new `rate` counts the slots that were granted before, as far back as the old one did.
 
 **Stop** makes the pool `stopped`. **Resume** makes it `open` with `failures = 0`. Neither changes `working`.
 
-**Recover** deletes all slots, demand, graphs, and turns. Graphs report again when they recover.
+**Recover** deletes all slots, demand, graphs, and turns, but not the counts of the rate. Graphs report again when they recover.
 
 ## Internal messages
 

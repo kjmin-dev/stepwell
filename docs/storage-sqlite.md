@@ -163,7 +163,15 @@ CREATE TABLE pool (
   recover_at     INTEGER,
   epoch_slot     INTEGER NOT NULL,
   next_slot      INTEGER NOT NULL,
-  next_turn      INTEGER NOT NULL
+  next_turn      INTEGER NOT NULL,
+  rate_slots     INTEGER,
+  rate_ms        INTEGER,
+  rate_until     INTEGER
+) STRICT;
+
+CREATE TABLE pool_rate (
+  began_at INTEGER PRIMARY KEY,
+  slots    INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE pool_class (
@@ -202,7 +210,9 @@ CREATE TABLE pool_slot (
 ) STRICT;
 ```
 
-A pool stores how many tasks each graph has waiting, not which ones, so its size depends on the number of active graphs and the pool's capacity. The pool's timer is the earliest of `pool_slot.wake_at`, `pool_slot.expires_at`, `pool.state_until`, and `pool.recover_at`.
+A pool stores how many tasks each graph has waiting, not which ones, so its size depends on the number of active graphs and the pool's capacity. The pool's timer is the earliest of `pool_slot.wake_at`, `pool_slot.expires_at`, `pool.state_until`, `pool.recover_at`, and `pool.rate_until`.
+
+The columns that begin with `rate` and the table `pool_rate` came with schema version 2. The other databases did not change in this version, so they stay at 1.
 
 ## Catalog database
 
