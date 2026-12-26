@@ -1,5 +1,7 @@
 //! The objects that know which graphs and pools exist.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use futures_util::StreamExt;
@@ -68,6 +70,9 @@ pub fn encode(id: &UnitId, entered: &Entered) -> Vec<u8> {
 pub struct CatalogUnit {
     state: State,
     env: Env,
+    /// When units were entered in the last minutes. A sweep that was waiting for the answer of
+    /// such a unit does not know what has changed.
+    entered: RefCell<HashMap<UnitId, Millis>>,
 }
 
 fn failed(error: impl std::fmt::Display) -> ApiError {
@@ -88,7 +93,11 @@ impl DurableObject for CatalogUnit {
         if let Err(error) = opened {
             worker::console_error!("the catalog cannot be opened: {error}");
         }
-        Self { state, env }
+        Self {
+            state,
+            env,
+            entered: RefCell::default(),
+        }
     }
 
     async fn fetch(&self, request: Request) -> worker::Result<Response> {
@@ -106,6 +115,12 @@ impl CatalogUnit {
             "/internal/enter" => {
                 let body: Body = serde_json::from_slice(&bytes).map_err(failed)?;
                 let name = |text: &str| Name::new(text).map_err(failed);
+                let (namespace, unit) = (name(&body.namespace)?, name(&body.name)?);
+                self.enter(if body.pool {
+                    UnitId::pool(namespace, unit)
+                } else {
+                    UnitId::graph(namespace, unit)
+                });
                 if body.pool {
                     catalog::put_pool(&database, &body.namespace, &body.name, now())
                         .map_err(failed)?;
@@ -143,6 +158,7 @@ impl CatalogUnit {
                 let body: Body = serde_json::from_slice(&bytes).map_err(failed)?;
                 let name = |text: &str| Name::new(text).map_err(failed);
                 let unit = UnitId::graph(name(&body.namespace)?, name(&body.name)?);
+                self.enter(unit.clone());
                 catalog::check_soon(&database, &unit, now()).map_err(failed)?;
                 Ok(Answer::empty(204))
             }
@@ -171,9 +187,15 @@ impl CatalogUnit {
         }
     }
 
+    fn enter(&self, unit: UnitId) {
+        self.entered.borrow_mut().insert(unit, now());
+    }
+
     async fn sweep(&self, database: &Database) -> Result<Answer, ApiError> {
         let config: Rc<Config> = Config::get(&self.env).map_err(failed)?;
         let started = now();
+        let is_recent = |_: &UnitId, at: &mut Millis| *at > started - catalog::GRACE;
+        self.entered.borrow_mut().retain(is_recent);
         let due = catalog::due(database, started, SWEEP).map_err(failed)?;
         let count = due.len();
         let checks = due.into_iter().map(|(unit, _)| {
@@ -194,7 +216,13 @@ impl CatalogUnit {
                     catalog::hide_graph(database, &unit.namespace, &unit.name, incarnation)
                         .map_err(failed)?;
                 }
-                let next = catalog::next_check(now(), woken.wake_at);
+                let mut next = catalog::next_check(now(), woken.wake_at);
+                let entered = self.entered.borrow().get(&unit).copied();
+                if entered.is_some_and(|at| at >= started) {
+                    // The unit may have changed after its answer, for example from settled to
+                    // active, so it is checked soon.
+                    next = next.min(now() + catalog::GRACE);
+                }
                 catalog::set_check(database, &unit, woken.incarnation, next).map_err(failed)?;
             } else {
                 // A graph that was submitted a moment ago may exist by now.

@@ -139,7 +139,7 @@ The transitions below refer to these steps by name.
 **supersede(task).** Ends the current attempt, if there is one, because its result is no longer wanted:
 
 - An attempt that has not started becomes `superseded`. Its slot is released as `unused`, or as `interrupted` if the attempt goes on after a wait, and the attempt is withdrawn with `Undispatch`.
-- A started attempt becomes `superseded`, but its executor may still be working. The slot stays in use with `wake_at = lease_until` and is released when the executor reports or the lease ends, whichever comes first.
+- A started attempt becomes `superseded`, but its executor may still be working. The slot stays in use with `wake_at = lease_until` and is released when the executor reports or the lease ends, whichever comes first. If the task was removed, only the end of the lease releases the slot, because the report finds no attempt any more.
 
 **become ready(task).** Sets the state to `ready`, clears `wake_at`, sets `ready_at` to `now` if it is null, and runs touch(pool, now).
 
