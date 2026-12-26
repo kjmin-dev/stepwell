@@ -22,14 +22,14 @@ pub mod webhook;
 
 pub use attempt::{
     AttemptMessage, AttemptRequest, Checkpoint, Claim, Claimed, Complete, Completed, Failed,
-    Heartbeat, Input, Inputs, Lease, Outcome, Started, Succeeded, reason,
+    Heartbeat, Input, Inputs, Lease, Outcome, Started, Succeeded, Waiting, reason,
 };
 pub use error::{ErrorBody, ErrorCode, ErrorInfo};
 pub use event::{Event, EventBatch, EventKind, TaskError, Timing};
 pub use graph::{
     Acknowledgment, Amendment, Applied, AttemptState, AttemptView, CanceledGraph, Condition,
     Dependency, EventCounts, EventList, GraphEntry, GraphList, GraphStatus, GraphView, KnownResult,
-    Submission, TaskCounts, TaskDefinition, TaskDetail, TaskList, TaskState, TaskView,
+    Submission, TaskCounts, TaskDefinition, TaskDetail, TaskList, TaskState, TaskView, Woken,
 };
 pub use json::Json;
 pub use pool::{Info, PoolList, PoolSettings, PoolState, PoolView, Reserved};

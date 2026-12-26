@@ -455,6 +455,141 @@ fn a_result_from_before_is_used_only_for_the_same_inputs() {
     assert_eq!(bench.state("a"), TaskState::Ready);
 }
 
+const WAIT: Report = Report::Waiting {
+    check_after_ms: 90_000,
+};
+
+/// The attempts that a transaction offers to executors.
+fn dispatched(committed: &Committed<Graph>) -> Vec<u32> {
+    let commands = committed.commands.iter();
+    commands
+        .filter_map(|command| match command {
+            Command::Dispatch(dispatch) => Some(dispatch.attempt),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_waiting_task_keeps_its_slot_and_its_deadline() {
+    let mut bench = Bench::new(vec![spec("a", &[])]);
+    let first = bench.begin("a");
+    let deadline = NOW + LIMIT;
+    bench.now += 10_000;
+    let committed = bench.run(Event::Complete(caller("a", first), WAIT));
+    assert_eq!(dispatched(&committed), []);
+    // A repeated report gets the same answer, and a later one cannot take the slot away.
+    bench.accepted("a", first, WAIT);
+    let late = bench.complete("a", first, success("1"));
+    assert_eq!(late, Err(Reason::AttemptOver));
+    assert_eq!(bench.outcome(1), None);
+    assert_eq!(bench.attempt("a", first), AttemptState::Waited);
+
+    // An early timer does not dispatch the attempt.
+    let second = first + 1;
+    bench.now += 1;
+    assert_eq!(dispatched(&bench.run(Event::Timer)), []);
+    bench.now = NOW + 100_000;
+    assert_eq!(dispatched(&bench.run(Event::Timer)), [second]);
+    let reply = bench.reply(Event::Start(caller("a", second)));
+    let Reply::Started(started) = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(started.attempts, 1, "a look is not another attempt");
+    assert_eq!(bench.now + started.lease.remaining_ms, deadline);
+    bench.now += 5_000;
+    bench.accepted("a", second, success("1"));
+    assert_eq!(bench.outcome(1), Some(Outcome::Succeeded));
+    // The time runs from the beginning of the job.
+    let event = bench.data.events.values().rev().nth(1).unwrap();
+    let body = String::from_utf8_lossy(&event.body).into_owned();
+    assert!(
+        body.contains("\"attempts\":1,\"tries\":0,\"wait_ms\":0,\"run_ms\":105000"),
+        "{body}"
+    );
+}
+
+#[test]
+fn news_wake_a_waiting_task() {
+    let mut bench = Bench::new(vec![spec("a", &[]), spec("b", &[])]);
+    let wake = |bench: &mut Bench, task: &str| bench.reply(Event::Wake(name(task)));
+    assert_eq!(wake(&mut bench, "a"), Reply::Woken(false));
+    assert_eq!(bench.code(Event::Wake(name("c"))), Code::NotFound);
+    let first = bench.begin("a");
+    bench.accepted("a", first, WAIT);
+    let committed = bench.run(Event::Wake(name("a")));
+    assert_eq!(committed.replies, [Reply::Woken(true)]);
+    assert_eq!(dispatched(&committed), [first + 1]);
+    // The next request finds that an executor is about to look.
+    let again = bench.run(Event::Wake(name("a")));
+    assert_eq!(dispatched(&again), []);
+    assert_eq!(again.replies, [Reply::Woken(true)]);
+
+    // News that come before the executor has reported are not lost.
+    bench.reply(Event::Start(caller("a", first + 1)));
+    assert_eq!(wake(&mut bench, "a"), Reply::Woken(true));
+    let committed = bench.run(Event::Complete(caller("a", first + 1), WAIT));
+    assert_eq!(dispatched(&committed), [first + 2]);
+    bench.reply(Event::Start(caller("a", first + 2)));
+    bench.accepted("a", first + 2, success("1"));
+    assert_eq!(wake(&mut bench, "a"), Reply::Woken(false));
+}
+
+#[test]
+fn a_job_outside_that_never_ends_reaches_the_time_limit() {
+    let mut only = spec("a", &[]);
+    (only.max_tries, only.max_attempts) = (1, 1);
+    let mut bench = Bench::new(vec![only]);
+    let first = bench.begin("a");
+    let long = Report::Waiting {
+        check_after_ms: Millis::MAX,
+    };
+    bench.accepted("a", first, long);
+    bench.now += LIMIT;
+    bench.run(Event::Timer);
+    assert_eq!(bench.state("a"), TaskState::Failed);
+    assert_eq!(bench.outcome(1), Some(Outcome::Timeout));
+    let event = bench.data.events.values().rev().nth(1).unwrap();
+    let body = String::from_utf8_lossy(&event.body).into_owned();
+    assert!(body.contains("did not finish within 600 s"), "{body}");
+}
+
+#[test]
+fn a_waiting_task_can_be_canceled_and_amended() {
+    for cancel in [true, false] {
+        let mut bench = Bench::new(vec![spec("a", &[])]);
+        let first = bench.begin("a");
+        bench.accepted("a", first, WAIT);
+        if cancel {
+            bench.reply(Event::Cancel);
+        } else {
+            bench.amend(vec![], &[], &["a"]);
+        }
+        assert_eq!(bench.attempt("a", first + 1), AttemptState::Superseded);
+        assert_eq!(bench.outcome(1), Some(Outcome::Interrupted));
+        assert_eq!(
+            bench.reply(Event::Wake(name("a"))),
+            Reply::Woken(false),
+            "canceled: {cancel}"
+        );
+    }
+}
+
+#[test]
+fn a_waiting_task_without_executors_starts_again() {
+    let mut bench = Bench::new(vec![spec("a", &[])]);
+    bench.limit = 3_600_000;
+    let first = bench.begin("a");
+    bench.accepted("a", first, WAIT);
+    bench.now += 90_000;
+    bench.run(Event::Timer);
+    bench.now += START_WINDOW;
+    bench.run(Event::Timer);
+    assert_eq!(bench.state("a"), TaskState::Ready);
+    assert_eq!(bench.outcome(1), Some(Outcome::Unused));
+    assert_eq!(bench.data.task("a").unwrap().tries, 0);
+}
+
 #[test]
 fn a_rerun_does_not_reuse_the_result() {
     let mut bench = Bench::new(vec![spec("a", &[])]);

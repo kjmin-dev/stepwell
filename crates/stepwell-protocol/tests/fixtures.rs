@@ -42,6 +42,7 @@ fn types() -> BTreeMap<&'static str, Check> {
         ("complete.failed.request", check::<Complete>),
         ("complete.refused.response", check::<Completed>),
         ("complete.succeeded.request", check::<Complete>),
+        ("complete.waiting.request", check::<Complete>),
         ("error.graph.response", check::<ErrorBody>),
         ("error.plain.response", check::<ErrorBody>),
         ("error.response", check::<ErrorBody>),
@@ -66,6 +67,7 @@ fn types() -> BTreeMap<&'static str, Check> {
         ("submit.response", check::<Applied>),
         ("task.response", check::<TaskDetail>),
         ("tasks.response", check::<TaskList>),
+        ("wake.response", check::<Woken>),
     ])
 }
 

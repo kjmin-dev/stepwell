@@ -11,10 +11,10 @@ use futures_util::FutureExt;
 use futures_util::future::{Either, select};
 use stepwell_protocol::{
     AttemptMessage, AttemptRequest, Checkpoint, Complete, Completed, ErrorCode, Failed, Heartbeat,
-    Inputs, Lease, Outcome, Started, Succeeded,
+    Inputs, Lease, Outcome, Started, Succeeded, Waiting,
 };
 
-use crate::attempt::Signal;
+use crate::attempt::{Signal, WAITING};
 use crate::client::{encode, random, random_part};
 use crate::{Attempt, Client, Error, Failure, MaybeSend, MaybeSync, Success, Transport};
 
@@ -434,6 +434,7 @@ impl<T: Transport> Executor<T> {
     ) -> Processed {
         if let Err(failure) = &result
             && !failure.is_canceled
+            && failure.class != WAITING
         {
             tracing::warn!(
                 ?attempt,
@@ -477,6 +478,10 @@ impl<T: Transport> Executor<T> {
 }
 
 fn failed(failure: &Failure) -> Outcome {
+    if failure.class == WAITING {
+        let check_after_ms = failure.retry_after_ms.unwrap_or(0);
+        return Outcome::Waiting(Waiting { check_after_ms });
+    }
     // The engine cuts longer messages, but a request must not become too large.
     let message = failure.message.chars().take(4_096).collect();
     Outcome::Failed(Failed {

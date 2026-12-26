@@ -49,6 +49,9 @@ pub const PUSH_EVENTS: u32 = 100;
 /// Highest number of bytes in one batch of events or page of inputs.
 pub const PAGE_BYTES: usize = 1024 * 1024;
 
+/// Shortest and longest time after which the engine looks after a job outside.
+pub const CHECK_RANGE: (Millis, Millis) = (1_000, 24 * 3_600_000);
+
 /// Tasks in a graph.
 pub const MAX_TASKS: usize = 20_000;
 /// Dependencies in a graph.

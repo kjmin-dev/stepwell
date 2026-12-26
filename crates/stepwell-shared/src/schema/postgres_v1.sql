@@ -112,6 +112,7 @@ CREATE TABLE attempt (
   deadline    bigint,
   ended_at    bigint,
   error_class smallint,
+  woken       smallint         NOT NULL,
   PRIMARY KEY (graph_no, task_no, attempt)
 ) WITH (fillfactor = 80);
 

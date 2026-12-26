@@ -286,6 +286,13 @@ fn report(outcome: wire::Outcome) -> Result<Report, ApiError> {
                 digest: digest.transpose()?,
             })
         }
+        wire::Outcome::Waiting(waiting) => {
+            let check_after_ms = waiting.check_after_ms;
+            if check_after_ms < 0 {
+                return Err(ApiError::invalid("check_after_ms must not be negative"));
+            }
+            Ok(Report::Waiting { check_after_ms })
+        }
         wire::Outcome::Failed(failed) => {
             let class = Outcome::from_name(&failed.class).filter(|class| {
                 !matches!(class, Outcome::Succeeded | Outcome::Lost | Outcome::Unused)
@@ -420,6 +427,7 @@ impl Call {
                 }
             }
             Endpoint::Cancel(graph) => event(graph, Event::Cancel),
+            Endpoint::Wake(graph, task) => event(graph, Event::Wake(task)),
             Endpoint::Delete(graph) => event(graph, Event::Delete),
             Endpoint::ReadGraph(graph) => read(graph, Query::Graph),
             Endpoint::ListTasks(graph) => {

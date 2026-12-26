@@ -345,7 +345,10 @@ impl Success {
     }
 }
 
-/// Why an attempt failed.
+/// The class of [`Failure::waiting`], which the engine does not know as an error.
+pub(crate) const WAITING: &str = "waiting";
+
+/// Why an attempt failed, or that it [waits](Failure::waiting) for a job outside.
 ///
 /// The operator `?` turns every error into a `transient` failure. The classes `throttled`,
 /// `unavailable` and `operator` slow down or stop the whole pool, so they have to be chosen
@@ -399,6 +402,35 @@ impl Failure {
     /// SDK reports this itself when it cancels an attempt because of a shutdown.
     pub fn interrupted(message: impl fmt::Display) -> Self {
         Self::new("interrupted", message)
+    }
+
+    /// The handler has begun a job at an external service and does not want to wait for its end.
+    ///
+    /// This is not a failure and does not count as a try. The engine keeps the slot in the pool,
+    /// because the job still uses the service, and runs the handler again after this time, or as
+    /// soon as [`Client::wake`](crate::Client::wake) is called for the task. Save the number of
+    /// the job as a [checkpoint](Attempt::save_checkpoint) before, so that the handler recognizes
+    /// it. The time limit of the pool applies to the whole job.
+    ///
+    /// ```no_run
+    /// # use stepwell::{Attempt, Failure, Success};
+    /// # use std::time::Duration;
+    /// # async fn begin(_: u32) -> std::io::Result<String> { unimplemented!() }
+    /// # async fn result_of(_: &str) -> std::io::Result<Option<String>> { unimplemented!() }
+    /// async fn render(attempt: Attempt) -> Result<Success, Failure> {
+    ///     let Some(job) = attempt.checkpoint::<String>()? else {
+    ///         let job = begin(attempt.payload()?).await?;
+    ///         attempt.save_checkpoint(&job).await?;
+    ///         return Err(Failure::waiting(Duration::from_mins(1)));
+    ///     };
+    ///     match result_of(&job).await? {
+    ///         Some(file) => Success::json(&file),
+    ///         None => Err(Failure::waiting(Duration::from_mins(1))),
+    ///     }
+    /// }
+    /// ```
+    pub fn waiting(check_after: Duration) -> Self {
+        Self::new(WAITING, "the job outside has not finished").retry_after(check_after)
     }
 
     /// The attempt has used all of its time. Counts as a try.

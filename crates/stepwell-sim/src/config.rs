@@ -73,6 +73,8 @@ pub struct Config {
     pub collect_ms: i64,
     /// Probabilities of faults.
     pub faults: Faults,
+    /// How often an executor leaves the work to a job outside, in percent.
+    pub waits: u32,
 }
 
 impl Config {
@@ -116,6 +118,11 @@ impl Config {
             faults,
             timer_rows: if rng.chance(50) { 1 } else { 1_000 },
             cancel_at_end: !exact && rng.chance(20),
+            waits: if rng.chance(30) {
+                u32::try_from(rng.below(60)).unwrap_or(0)
+            } else {
+                0
+            },
         }
     }
 
@@ -149,6 +156,7 @@ impl Config {
         with(&|c| c.outage = false);
         with(&|c| c.long = false);
         with(&|c| c.restore = false);
+        with(&|c| c.waits = 0);
         with(&|c| c.collect_ms = 0);
         with(&|c| c.follow_up_rows = 1_000);
         with(&|c| c.timer_rows = 1_000);

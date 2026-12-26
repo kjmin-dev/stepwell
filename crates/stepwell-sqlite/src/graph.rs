@@ -455,7 +455,8 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
         Change::InsertAttempt(row) => run(
             "INSERT INTO attempt (task_no, attempt, generation, state, token_key, pool_id, \
              slot_no, executor, granted_at, started_at, lease_until, deadline, ended_at, \
-             error_class) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             error_class, woken) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             &[
                 row.task_no.into(),
                 row.attempt.into(),
@@ -471,21 +472,25 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
                 row.deadline.into(),
                 row.ended_at.into(),
                 row.error_class.map(Outcome::code).into(),
+                i64::from(row.woken).into(),
             ],
         ),
         Change::UpdateAttempt(row) => run(
-            "UPDATE attempt SET state = ?3, executor = ?4, started_at = ?5, lease_until = ?6, \
-             deadline = ?7, ended_at = ?8, error_class = ?9 WHERE task_no = ?1 AND attempt = ?2",
+            "UPDATE attempt SET state = ?3, executor = ?4, granted_at = ?5, started_at = ?6, \
+             lease_until = ?7, deadline = ?8, ended_at = ?9, error_class = ?10, woken = ?11 \
+             WHERE task_no = ?1 AND attempt = ?2",
             &[
                 row.task_no.into(),
                 row.attempt.into(),
                 row.state.code().into(),
                 row.executor.as_deref().into(),
+                row.granted_at.into(),
                 row.started_at.into(),
                 row.lease_until.into(),
                 row.deadline.into(),
                 row.ended_at.into(),
                 row.error_class.map(Outcome::code).into(),
+                i64::from(row.woken).into(),
             ],
         ),
         Change::DeleteAttempt(task, attempt) => run(
@@ -508,11 +513,12 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
             ],
         ),
         Change::UpdateSlot(row) => run(
-            "UPDATE graph_slot SET wake_at = ?3, outcome = ?4, released_seq = ?5 \
+            "UPDATE graph_slot SET attempt = ?3, wake_at = ?4, outcome = ?5, released_seq = ?6 \
              WHERE pool_id = ?1 AND slot_no = ?2",
             &[
                 row.pool_id.as_str().into(),
                 row.slot_no.into(),
+                row.attempt.into(),
                 row.wake_at.into(),
                 row.outcome.map(Outcome::code).into(),
                 row.released_seq.into(),

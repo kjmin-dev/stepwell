@@ -98,6 +98,8 @@ codes! {
         Lost = 4, "lost";
         /// Its result is no longer wanted.
         Superseded = 5, "superseded";
+        /// Its executor waits for a job outside, and the next attempt goes on in the same slot.
+        Waited = 6, "waited";
     }
 }
 
@@ -350,9 +352,17 @@ pub struct AttemptRow {
     pub ended_at: Option<Millis>,
     /// Class of the error.
     pub error_class: Option<Outcome>,
+    /// Whether the job outside has reported while the attempt was running.
+    pub woken: bool,
 }
 
 impl AttemptRow {
+    /// Whether the attempt goes on after another one that waited. It then has the same slot and
+    /// the same deadline, and does not count as another attempt.
+    pub fn continues(&self) -> bool {
+        self.state == AttemptState::Granted && self.deadline.is_some()
+    }
+
     /// How long the attempt may run in total, or 0 if it was not started.
     pub fn limit(&self) -> Millis {
         match (self.started_at, self.deadline) {

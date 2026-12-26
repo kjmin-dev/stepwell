@@ -121,6 +121,11 @@ pub enum Report {
         /// Shortest time before the next attempt.
         retry_after_ms: Millis,
     },
+    /// The task waits for a job outside. The slot stays in use.
+    Waiting {
+        /// Time after which another executor looks after the job, unless it is woken before.
+        check_after_ms: Millis,
+    },
 }
 
 /// An incoming message or timer.
@@ -147,6 +152,8 @@ pub enum Event {
     Heartbeat(Caller, Option<Save>),
     /// An executor has finished.
     Complete(Caller, Report),
+    /// The job outside that this task waits for has news.
+    Wake(Name),
     /// A pool offers slots.
     Grant(Grant),
     /// The sink accepted all events up to `seq`.
@@ -341,7 +348,7 @@ pub enum Change {
     DeleteAttempt(u32, u32),
     /// Insert a slot.
     InsertSlot(GraphSlotRow),
-    /// Update `wake_at`, `outcome` and `released_seq` of a slot.
+    /// Update `attempt`, `wake_at`, `outcome` and `released_seq` of a slot.
     UpdateSlot(GraphSlotRow),
     /// Delete a slot.
     DeleteSlot(Name, i64),
@@ -615,6 +622,8 @@ pub enum Reply {
     Extended(Lease),
     /// The report was received.
     Completed(Completed),
+    /// Whether an attempt goes on because of the news.
+    Woken(bool),
     /// The event was refused.
     Rejected(Reject),
 }

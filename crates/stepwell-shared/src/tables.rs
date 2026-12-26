@@ -137,7 +137,8 @@ table!(
         "lease_until",
         "deadline",
         "ended_at",
-        "error_class"
+        "error_class",
+        "woken"
     ]
 );
 table!(

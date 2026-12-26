@@ -614,7 +614,11 @@ impl<'a> World<'a> {
 
     fn answer(&mut self, origin: Origin, reply: Reply) {
         match origin {
-            Origin::Nobody => {}
+            Origin::Nobody => {
+                if reply == Reply::Woken(true) {
+                    self.count("woken");
+                }
+            }
             Origin::Executor { .. } => self.transmit(&Action::Answer(origin, reply)),
             Origin::App { .. } => {
                 if self.strikes(self.config.faults.loss) {

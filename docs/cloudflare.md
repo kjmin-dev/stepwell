@@ -175,6 +175,7 @@ A push consumer fits tasks of up to about a minute. For longer ones, two propert
 | Up to about a minute | A Worker as a push consumer |
 | Up to 15 minutes, only a few at the same time | The same, with a `max_batch_size` of 1 |
 | Longer, or many at the same time | A service that uses an [HTTP pull consumer](https://developers.cloudflare.com/queues/configuration/pull-consumers/) on the queue, for example in a container. It decides itself how many attempts it runs |
+| Longer, but done by a service that reports later | A Worker as a push consumer that [does not wait](protocol.md#jobs-outside) |
 | Longer, but started by a Worker | The consumer passes the message to another service, which calls `start` itself and takes over all obligations |
 
 A pull consumer acknowledges a message in the same cases as a push consumer. Its visibility timeout is 30 seconds by default and has to be longer than the longest attempt, up to 12 hours. It can also acknowledge the message as soon as `start` has answered, because the engine notices by itself if the executor disappears afterwards. A queue has either a push consumer or a pull consumer.

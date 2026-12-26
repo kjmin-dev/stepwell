@@ -1,13 +1,13 @@
 //! Tests of the SDK against the engine in memory.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use stepwell::testing::{Engine, Local, with_time};
 use stepwell::{
-    Attempt, ErrorCode, EventKey, EventKind, Executor, Failure, Graph, GraphStatus, Handler, Json,
-    KnownResult, Pool, PoolState, Processed, Success, Task, TaskFilter, TaskState,
+    Attempt, AttemptState, ErrorCode, EventKey, EventKind, Executor, Failure, Graph, GraphStatus,
+    Handler, Json, KnownResult, Pool, PoolState, Processed, Success, Task, TaskFilter, TaskState,
 };
 
 fn two_pages() -> Graph {
@@ -540,4 +540,80 @@ async fn new_settings_replace_the_limit_of_an_owner() {
     assert!(error.is(&ErrorCode::InvalidRequest));
     let pool = client.configure_pool("work", &Pool::new("work", 4)).await;
     assert_eq!(pool.unwrap().max_per_owner, None);
+}
+
+/// A service that works on jobs for ten minutes and counts how many run at the same time.
+#[derive(Default)]
+struct Outside {
+    jobs: Vec<(Duration, bool)>,
+    most: usize,
+}
+
+#[tokio::test]
+async fn jobs_outside_need_no_executor_that_waits() {
+    let engine = Engine::new().pool("gpu", &Pool::new("work", 2).max_attempt(hours(1)));
+    let outside = Arc::new(Mutex::new(Outside::default()));
+    let service = outside.clone();
+    let looks = Arc::new(AtomicU32::new(0));
+    let counted = looks.clone();
+    let executor =
+        Executor::new(engine.client(), "work").handle_fn("train", move |attempt: Attempt| {
+            let (service, looks) = (service.clone(), counted.clone());
+            async move {
+                looks.fetch_add(1, Ordering::Relaxed);
+                let Some(job) = attempt.checkpoint::<usize>()? else {
+                    let job = {
+                        let mut outside = service.lock().unwrap();
+                        outside.jobs.push((Duration::ZERO, false));
+                        let running = outside.jobs.iter().filter(|(_, done)| !done).count();
+                        outside.most = outside.most.max(running);
+                        outside.jobs.len() - 1
+                    };
+                    attempt.save_checkpoint(&job).await?;
+                    return Err(Failure::waiting(Duration::from_mins(5)));
+                };
+                let mut outside = service.lock().unwrap();
+                outside.jobs[job].0 += Duration::from_mins(5);
+                if outside.jobs[job].0 < Duration::from_mins(10) {
+                    return Err(Failure::waiting(Duration::from_mins(5)));
+                }
+                outside.jobs[job].1 = true;
+                Success::json(&job)
+            }
+        });
+    let tasks = (0..6).map(|no| Task::new(format!("t-{no}"), "train", "gpu"));
+    let client = engine.client();
+    client
+        .submit("g", &Graph::new("o").tasks(tasks))
+        .await
+        .unwrap();
+    assert!(engine.run_until_settled(&executor).await);
+    {
+        let outside = outside.lock().unwrap();
+        assert_eq!(
+            (outside.jobs.len(), outside.most),
+            (6, 2),
+            "each job ran once"
+        );
+    }
+    assert_eq!(looks.load(Ordering::Relaxed), 18);
+    let task = client.task("g", "t-0").await.unwrap();
+    assert_eq!(
+        (task.state, task.attempts, task.tries),
+        (TaskState::Succeeded, 1, 0)
+    );
+    let states: Vec<_> = task.history.iter().map(|attempt| attempt.state).collect();
+    assert_eq!(
+        states,
+        [
+            AttemptState::Succeeded,
+            AttemptState::Waited,
+            AttemptState::Waited
+        ]
+    );
+    assert!(!client.wake("g", "t-0").await.unwrap());
+}
+
+fn hours(hours: u64) -> Duration {
+    Duration::from_hours(hours)
 }

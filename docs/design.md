@@ -147,7 +147,7 @@ Canceling a graph moves every task that has not yet finished to `canceled`.
 |---|---|---|
 | `blocked` | Waiting for dependencies | The last dependency finishes |
 | `ready` | Waiting for a pool slot | The graph assigns it a slot |
-| `granted` | Slot assigned and attempt dispatched to executors | An executor starts, or five minutes pass without a start |
+| `granted` | Slot assigned and attempt dispatched to executors, or waiting for a [job outside](protocol.md#jobs-outside) | An executor starts, or five minutes pass without a start |
 | `running` | An executor has started the attempt | The executor reports an outcome, or the lease expires |
 | `retry_wait` | Waiting for backoff before the next attempt | The retry delay elapses |
 | `succeeded` | A result was accepted | An amendment changes the task or something it depends on, or reruns it |
@@ -259,7 +259,7 @@ Two limits end a task that never succeeds:
 | Events match committed transitions and arrive in order within each graph | Events are delivered at most once |
 | Pool capacity limits hold while executors meet their [obligations](protocol.md#obligations-of-an-executor) | Capacity limits hold for executors that violate those obligations |
 
-If an external service finishes a request but the connection drops before the response arrives, the next attempt will repeat the call. If the service recognizes repeated requests by a key, executors should derive that key from the graph, its incarnation, the task, and the generation, which all attempts of a generation share. The SDK does this with [`idempotency_key`](sdk.md#executor). For a long job at an external service, an executor saves the job's number as a [checkpoint](protocol.md#attempt-requests), and the next attempt waits for the same job.
+If an external service finishes a request but the connection drops before the response arrives, the next attempt will repeat the call. If the service recognizes repeated requests by a key, executors should derive that key from the graph, its incarnation, the task, and the generation, which all attempts of a generation share. The SDK does this with [`idempotency_key`](sdk.md#executor). A service that reports the end of a job later does not need an executor that waits: the task [waits without one](protocol.md#jobs-outside) and keeps its slot. For a long job at an external service, an executor saves the job's number as a [checkpoint](protocol.md#attempt-requests), and the next attempt waits for the same job.
 
 ## Recovery
 
