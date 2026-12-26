@@ -21,8 +21,8 @@ mod pool;
 pub mod webhook;
 
 pub use attempt::{
-    AttemptMessage, AttemptRequest, Claim, Claimed, Complete, Completed, Failed, Input, Inputs,
-    Lease, Outcome, Started, Succeeded, reason,
+    AttemptMessage, AttemptRequest, Checkpoint, Claim, Claimed, Complete, Completed, Failed,
+    Heartbeat, Input, Inputs, Lease, Outcome, Started, Succeeded, reason,
 };
 pub use error::{ErrorBody, ErrorCode, ErrorInfo};
 pub use event::{Event, EventBatch, EventKind, TaskError, Timing};

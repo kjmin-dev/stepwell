@@ -5,8 +5,8 @@ use crate::event::EVENT_OVERHEAD;
 use crate::graph::DepRow;
 use crate::hash::Hash;
 use crate::model::{
-    AttemptRow, AttemptState, Condition, EdgeRow, EventRow, GraphRow, GraphSlotRow, GraphState,
-    LinkRow, Outcome, PoolRow, PoolState, TaskRow, TaskState,
+    AttemptRow, AttemptState, Checkpoint, Condition, EdgeRow, EventRow, GraphRow, GraphSlotRow,
+    GraphState, LinkRow, Outcome, PoolRow, PoolState, TaskRow, TaskState,
 };
 use crate::view::ITEM_OVERHEAD;
 use crate::{Bytes, Name};
@@ -17,10 +17,10 @@ pub const GRAPH: &str = "namespace, graph_id, incarnation, owner, sink, state, r
     created_at, settled_at, retain_ms";
 /// Columns of [`task`] in the table `task t`.
 pub const TASK: &str = "t.task_no, t.task_key, t.kind, t.pool_id, t.class, t.max_tries, \
-    t.spec_hash, t.generation, t.state, t.deps_left, t.tries, t.attempts, t.last_attempt, \
+    t.max_attempts, t.spec_hash, t.generation, t.state, t.deps_left, t.tries, t.attempts, t.last_attempt, \
     t.ready_at, t.wake_at, t.inputs_hash, t.result_hash, t.result_digest";
 /// Number of columns in [`TASK`].
-pub const TASK_COLUMNS: usize = 18;
+pub const TASK_COLUMNS: usize = 19;
 /// Columns of [`attempt`] in the table `attempt a`.
 pub const ATTEMPT: &str = "a.task_no, a.attempt, a.generation, a.state, a.token_key, \
     a.pool_id, a.slot_no, a.executor, a.granted_at, a.started_at, a.lease_until, a.deadline, \
@@ -38,7 +38,7 @@ pub const DEP: &str = "e.child, p.task_key, e.satisfied_by, p.state, p.result_di
 pub const DEP_COLUMNS: usize = 5;
 /// Columns of [`pool`].
 pub const POOL: &str = "namespace, pool_id, route, capacity, working, max_attempt_ms, \
-    state, state_until, failures, throttled_at, recover_at, epoch_slot, next_slot, next_turn";
+    max_per_owner, state, state_until, failures, throttled_at, recover_at, epoch_slot, next_slot, next_turn";
 
 /// What a list counts for the result and error of a task in the table `task_body b`. It is the same
 /// as [`TaskItem::size`](crate::view::TaskItem::size) with its overhead.
@@ -230,19 +230,37 @@ pub fn task(row: &dyn Row) -> Read<TaskRow> {
         pool_id: name(row, 3, "task.pool_id")?,
         class: class(row, 4)?,
         max_tries: number(row, 5, "task.max_tries")?,
-        spec_hash: hash(row, 6, "task.spec_hash")?,
-        generation: number(row, 7, "task.generation")?,
-        state: TaskState::from_code(int(row, 8, "task.state")?).ok_or("task.state")?,
-        deps_left: number(row, 9, "task.deps_left")?,
-        tries: number(row, 10, "task.tries")?,
-        attempts: number(row, 11, "task.attempts")?,
-        last_attempt: optional_number(row, 12, "task.last_attempt")?,
-        ready_at: row.int(13),
-        wake_at: row.int(14),
-        inputs_hash: optional_hash(row, 15, "task.inputs_hash")?,
-        result_hash: optional_hash(row, 16, "task.result_hash")?,
-        result_digest: optional_hash(row, 17, "task.result_digest")?,
+        max_attempts: number(row, 6, "task.max_attempts")?,
+        spec_hash: hash(row, 7, "task.spec_hash")?,
+        generation: number(row, 8, "task.generation")?,
+        state: TaskState::from_code(int(row, 9, "task.state")?).ok_or("task.state")?,
+        deps_left: number(row, 10, "task.deps_left")?,
+        tries: number(row, 11, "task.tries")?,
+        attempts: number(row, 12, "task.attempts")?,
+        last_attempt: optional_number(row, 13, "task.last_attempt")?,
+        ready_at: row.int(14),
+        wake_at: row.int(15),
+        inputs_hash: optional_hash(row, 16, "task.inputs_hash")?,
+        result_hash: optional_hash(row, 17, "task.result_hash")?,
+        result_digest: optional_hash(row, 18, "task.result_digest")?,
     })
+}
+
+/// Converts the columns `checkpoint`, `checkpoint_generation` and `checkpoint_no`, which start at
+/// this position.
+///
+/// # Errors
+///
+/// Returns the name of a column whose value is invalid.
+pub fn checkpoint(row: &dyn Row, at: usize) -> Read<Option<Checkpoint>> {
+    let Some(value) = row.blob(at) else {
+        return Ok(None);
+    };
+    Ok(Some(Checkpoint {
+        value,
+        generation: number(row, at + 1, "task_body.checkpoint_generation")?,
+        number: number(row, at + 2, "task_body.checkpoint_no")?,
+    }))
 }
 
 /// Converts the columns [`ATTEMPT`].
@@ -371,13 +389,14 @@ pub fn pool(row: &dyn Row) -> Read<PoolRow> {
         capacity: number(row, 3, "pool.capacity")?,
         working: number(row, 4, "pool.working")?,
         max_attempt_ms: int(row, 5, "pool.max_attempt_ms")?,
-        state: PoolState::from_code(int(row, 6, "pool.state")?).ok_or("pool.state")?,
-        state_until: row.int(7),
-        failures: number(row, 8, "pool.failures")?,
-        throttled_at: row.int(9),
-        recover_at: row.int(10),
-        epoch_slot: int(row, 11, "pool.epoch_slot")?,
-        next_slot: int(row, 12, "pool.next_slot")?,
-        next_turn: int(row, 13, "pool.next_turn")?,
+        max_per_owner: optional_number(row, 6, "pool.max_per_owner")?,
+        state: PoolState::from_code(int(row, 7, "pool.state")?).ok_or("pool.state")?,
+        state_until: row.int(8),
+        failures: number(row, 9, "pool.failures")?,
+        throttled_at: row.int(10),
+        recover_at: row.int(11),
+        epoch_slot: int(row, 12, "pool.epoch_slot")?,
+        next_slot: int(row, 13, "pool.next_slot")?,
+        next_turn: int(row, 14, "pool.next_turn")?,
     })
 }

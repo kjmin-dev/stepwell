@@ -58,6 +58,7 @@ fn collecting() -> Counting {
         pool: name("p"),
         class: 0,
         max_tries: 5,
+        max_attempts: 50,
         after,
         payload: (*b"1").into(),
     };

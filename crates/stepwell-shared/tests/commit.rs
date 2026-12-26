@@ -36,6 +36,7 @@ fn submission() -> Event {
         pool: name("p"),
         class: 0,
         max_tries: 5,
+        max_attempts: 50,
         after,
         payload: (*b"1").into(),
     };
@@ -207,7 +208,7 @@ async fn common_transactions_need_few_round_trips() {
             let start = run(&shared, &id, Event::Start(caller()), NOW).await;
             assert!(matches!(start.unwrap().replies[..], [Reply::Started(_)]));
             count("start");
-            let beat = Event::Heartbeat(caller());
+            let beat = Event::Heartbeat(caller(), None);
             run(&shared, &id, beat, LATER).await.unwrap();
             count("heartbeat");
             let report = Report::Succeeded {
@@ -226,6 +227,7 @@ async fn common_transactions_need_few_round_trips() {
                 capacity: 4,
                 max_attempt_ms: 60_000,
                 reserved: Vec::new(),
+                max_per_owner: None,
             };
             let configure = [pool::Event::Configure(settings)];
             let run = shared.transact_with::<Pool>(&pool, &configure, context, false);

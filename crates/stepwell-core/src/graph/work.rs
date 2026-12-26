@@ -7,8 +7,8 @@ use super::types::{Change, Rows};
 use crate::Name;
 use crate::hash::Hash;
 use crate::model::{
-    AttemptRow, Bytes, Condition, EdgeRow, EventRow, GraphRow, GraphSlotRow, LinkRow, Millis,
-    TaskRow,
+    AttemptRow, Bytes, Checkpoint, Condition, EdgeRow, EventRow, GraphRow, GraphSlotRow, LinkRow,
+    Millis, TaskRow,
 };
 
 /// How much of a row has to be written.
@@ -52,6 +52,8 @@ pub(super) struct Work {
     pub edges: BTreeMap<u32, BTreeMap<u32, Condition>>,
     pub dependents: BTreeMap<u32, BTreeSet<u32>>,
     pub payloads: HashMap<u32, Bytes>,
+    /// Generation, number, and the value if it is known.
+    checkpoints: HashMap<u32, (u32, u32, Option<Bytes>)>,
     new_payloads: BTreeMap<u32, Bytes>,
     first: Vec<Change>,
     after_tasks: Vec<Change>,
@@ -98,6 +100,12 @@ impl Work {
                 .or_insert_with(|| Cell::clean(row));
         }
         self.payloads.extend(rows.payloads.drain(..));
+        for (no, generation, number, value) in rows.checkpoints.drain(..) {
+            let known = self.checkpoints.get(&no);
+            if known.is_none_or(|(_, _, value)| value.is_none()) {
+                self.checkpoints.insert(no, (generation, number, value));
+            }
+        }
     }
 
     pub fn graph(&self) -> Option<&GraphRow> {
@@ -210,6 +218,11 @@ impl Work {
         );
     }
 
+    pub fn delete_attempt(&mut self, task: u32, attempt: u32) {
+        self.attempts.remove(&(task, attempt));
+        self.first.push(Change::DeleteAttempt(task, attempt));
+    }
+
     pub fn slot(&self, pool: &Name, slot: i64) -> Option<&GraphSlotRow> {
         self.slots.get(&(pool.clone(), slot)).map(|cell| &cell.row)
     }
@@ -274,6 +287,25 @@ impl Work {
 
     pub fn set_result(&mut self, no: u32, result: Bytes) {
         self.after_tasks.push(Change::SetResult(no, result));
+    }
+
+    /// The number of the last checkpoint of a task in its generation, and the value if it was
+    /// loaded.
+    pub fn checkpoint(&self, no: u32) -> Option<(u32, Option<&Bytes>)> {
+        let task = self.task(no)?;
+        let (generation, number, value) = self.checkpoints.get(&no)?;
+        (*generation == task.generation).then_some((*number, value.as_ref()))
+    }
+
+    pub fn set_checkpoint(&mut self, no: u32, checkpoint: Checkpoint) {
+        let Checkpoint {
+            generation,
+            number,
+            value,
+        } = &checkpoint;
+        let known = (*generation, *number, Some(value.clone()));
+        self.checkpoints.insert(no, known);
+        self.after_tasks.push(Change::SetCheckpoint(no, checkpoint));
     }
 
     pub fn set_error(&mut self, no: u32, error: Arc<str>) {

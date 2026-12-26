@@ -215,6 +215,7 @@ pub fn compare_pages<D: Database>(database: D) -> D {
         pool: name("p"),
         class: 0,
         max_tries: 5,
+        max_attempts: 50,
         after,
         payload: payload.into(),
     };

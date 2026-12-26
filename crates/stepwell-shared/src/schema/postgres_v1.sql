@@ -54,6 +54,7 @@ CREATE TABLE task (
   pool_id       text COLLATE "C" NOT NULL,
   class         smallint         NOT NULL,
   max_tries     smallint         NOT NULL,
+  max_attempts  smallint         NOT NULL,
   spec_hash     bytea            NOT NULL,
   generation    integer          NOT NULL,
   state         smallint         NOT NULL,
@@ -74,11 +75,14 @@ CREATE INDEX task_ready ON task (graph_no, pool_id, class, task_no) WHERE state 
 CREATE INDEX task_wake ON task (graph_no, wake_at) WHERE wake_at IS NOT NULL;
 
 CREATE TABLE task_body (
-  graph_no bigint  NOT NULL,
-  task_no  integer NOT NULL,
-  payload  bytea   NOT NULL,
-  result   bytea,
-  error    text,
+  graph_no              bigint  NOT NULL,
+  task_no               integer NOT NULL,
+  payload               bytea   NOT NULL,
+  result                bytea,
+  error                 text,
+  checkpoint            bytea,
+  checkpoint_generation integer,
+  checkpoint_no         integer,
   PRIMARY KEY (graph_no, task_no)
 );
 
@@ -154,6 +158,7 @@ CREATE TABLE pool (
   capacity       integer          NOT NULL,
   working        integer          NOT NULL,
   max_attempt_ms bigint           NOT NULL,
+  max_per_owner  integer,
   state          smallint         NOT NULL,
   state_until    bigint,
   failures       integer          NOT NULL,
