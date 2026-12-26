@@ -52,6 +52,11 @@ const configs = [
   prepare('engine', 'crates/stepwell-cloudflare'),
   prepare('app', 'examples/books-worker'),
 ];
+// The engine and the application need each other, so the first deployment of the engine has no
+// sinks.
+const withoutSinks = path.join(directory, 'engine/first.jsonc');
+const lines = readFileSync(configs[0], 'utf8').split('\n');
+writeFileSync(withoutSinks, lines.filter((line) => !line.includes('SINK')).join('\n'));
 const state = path.join(directory, 'state');
 const migrations = path.join(root, 'examples/books-worker/migrations');
 cpSync(migrations, path.join(directory, 'app/migrations'), { recursive: true });
@@ -68,13 +73,23 @@ const port = await new Promise((resolve) => {
   });
 });
 let log = '';
-const wrangler = spawn(
-  command,
-  [...prefix, 'dev', '-c', configs[0], '-c', configs[1], '--port', String(port), '--persist-to', state, '--test-scheduled', '--show-interactive-dev-session=false'],
-  { cwd: directory, env: environment, stdio: ['ignore', 'pipe', 'pipe'], detached: true },
-);
-wrangler.stdout.on('data', (data) => (log += data));
-wrangler.stderr.on('data', (data) => (log += data));
+let wrangler;
+function start(engine) {
+  wrangler = spawn(
+    command,
+    [...prefix, 'dev', '-c', engine, '-c', configs[1], '--port', String(port), '--persist-to', state, '--test-scheduled', '--show-interactive-dev-session=false'],
+    { cwd: directory, env: environment, stdio: ['ignore', 'pipe', 'pipe'], detached: true },
+  );
+  wrangler.stdout.on('data', (data) => (log += data));
+  wrangler.stderr.on('data', (data) => (log += data));
+}
+async function stop() {
+  if (wrangler.exitCode !== null) return;
+  const stopped = new Promise((resolve) => wrangler.once('exit', resolve));
+  process.kill(-wrangler.pid, 'SIGTERM');
+  await Promise.race([stopped, sleep(10_000)]);
+  await sleep(1000);
+}
 
 const base = `http://127.0.0.1:${port}`;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -97,6 +112,22 @@ async function until(what, seconds, check) {
     if (Date.now() > end) throw new Error(`waited too long: ${what}`);
     await sleep(100);
   }
+}
+
+/** Queries the traces of the local runtime. Returns nothing if this version has none. */
+async function query(sql) {
+  const url = `${base}/cdn-cgi/local/explorer/api/local/observability/query`;
+  const headers = { 'content-type': 'application/json' };
+  const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ sql }) });
+  return response.ok ? (await response.json()).result.rows : undefined;
+}
+
+/** How many requests to an address each invocation of a Worker has sent, the highest first. */
+async function calls(service, address) {
+  const counts = await query(`SELECT count(*) FROM spans WHERE service = '${service}' AND name = 'fetch'
+    AND json(attributes) LIKE '%${address}%' GROUP BY trace_id, parent_id ORDER BY 1 DESC`);
+  if (!counts) console.log('this version of wrangler does not tell how many requests a Worker has sent');
+  return counts?.map(([count]) => count);
 }
 
 const page = (number, failures = 0) => ({
@@ -129,8 +160,20 @@ const settled = (id, revision, seconds) =>
     return isDone && body.events.acked_seq === body.events.last_seq && body;
   });
 
+const running = () =>
+  until('the engine starts', 60, async () => (await call('admin', 'GET', '/v1/info')).status === 200);
+
 try {
-  await until('the engine starts', 60, async () => (await call('admin', 'GET', '/v1/info')).status === 200);
+  // The first deployment of the engine accepts everything except graphs with a sink.
+  start(withoutSinks);
+  await running();
+  const none = { owner: 'user-42', tasks: [] };
+  assert.equal((await call('client', 'PUT', '/v1/graphs/first', { ...none, sink: 'books' })).body.error.code, 'unknown_sink');
+  assert.equal((await call('client', 'PUT', '/v1/graphs/first', none)).status, 201);
+  assert.equal((await call('client', 'DELETE', '/v1/graphs/first')).status, 202);
+  await stop();
+  start(configs[0]);
+  await running();
   assert.equal((await call('client', 'GET', '/v1/info')).body.host, 'cloudflare');
 
   // Requests are checked.
@@ -181,6 +224,21 @@ try {
   const file = readdirSync(folder).find((name) => name.endsWith('.sqlite') && name !== 'metadata.sqlite');
   const rows = new DatabaseSync(path.join(folder, file)).prepare('SELECT task, generation FROM outcome').all();
   assert.equal(rows.length, 8);
+
+  // A long backlog of events takes more pushes than one request may make. The rest follows in an
+  // alarm and not only when the engine repeats an unanswered push after one minute.
+  const skipped = 2_700;
+  const broken = { ...page(0), payload: 'not a page' };
+  const rest = Array.from({ length: skipped }, (_, index) => ({ ...page(index + 1), after: [{ key: 'page-0', on: 'succeeded' }] }));
+  const backlog = { owner: 'user-42', sink: 'books', tasks: [broken, ...rest] };
+  assert.equal((await call('client', 'PUT', '/v1/graphs/backlog', backlog)).status, 201);
+  await until('the task fails', 40, async () => {
+    return (await call('client', 'GET', '/v1/graphs/backlog')).body.state === 'settled';
+  });
+  const { tasks: counts } = await settled('backlog', 1, 40);
+  assert.deepEqual([counts.failed, counts.skipped], [1, skipped]);
+  const pushes = await calls('stepwell', 'https://sink/');
+  assert(!pushes || (pushes.length > 1 && pushes[0] <= 25), `pushes of each request: ${pushes}`);
   console.log('the engine and the application work together');
 
   const tasks = Number(options.tasks);
@@ -196,6 +254,10 @@ try {
       return (await call('client', 'GET', '/v1/graphs/many')).body.state === 'settled';
     });
     console.log(`run them: ${Math.round((tasks * 1000) / (Date.now() - started))} tasks/s`);
+    // A batch shares the calls of its invocation.
+    const requests = await calls('books', 'https://stepwell/');
+    assert(!requests || requests[0] <= 28, `requests of each batch: ${requests}`);
+    console.log(`requests of a batch: ${requests?.[0]}`);
   }
 } catch (error) {
   // Reads of the state repeat many times and say nothing.
@@ -204,7 +266,6 @@ try {
   console.error(JSON.stringify(body, null, 1)?.slice(0, 3000));
   throw error;
 } finally {
-  process.kill(-wrangler.pid, 'SIGTERM');
-  await sleep(1000);
+  await stop();
   rmSync(directory, { recursive: true, force: true });
 }

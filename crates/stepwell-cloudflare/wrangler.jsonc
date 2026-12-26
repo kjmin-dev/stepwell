@@ -24,11 +24,16 @@
 
   // One producer for each route.
   "queues": { "producers": [{ "binding": "ROUTE_BOOKS", "queue": "book-workers" }] },
+  // A sink that is a Worker has to exist before the engine can be deployed with it, and that
+  // Worker needs the engine. Leave out all lines that contain SINK in the first deployment:
+  //
+  //   grep -v SINK wrangler.jsonc > first.jsonc && wrangler deploy -c first.jsonc
+  //
   // One binding for each sink that is a Worker.
   "services": [{ "binding": "SINK_BOOKS", "service": "books" }],
   "vars": {
-    "STEPWELL_ROUTES": { "app": { "workers": "ROUTE_BOOKS" } },
-    "STEPWELL_SINKS": { "app": { "books": { "service": "SINK_BOOKS", "path": "/stepwell/events" } } }
+    "STEPWELL_SINKS": { "app": { "books": { "service": "SINK_BOOKS", "path": "/stepwell/events" } } },
+    "STEPWELL_ROUTES": { "app": { "workers": "ROUTE_BOOKS" } }
   }
   // Secrets: STEPWELL_TOKENS and STEPWELL_KEYS
 }
