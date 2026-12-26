@@ -1,0 +1,879 @@
+//! The order in which a transaction loads rows and handles events and follow-ups.
+
+use std::collections::{BTreeSet, VecDeque};
+
+use super::types::{Change, Code, Command, Event, Load, Note, Reject, Reply, Rows, Submission};
+use super::work::Work;
+use crate::constants::{
+    PAGE_BYTES, PUSH_EVENTS, PUSH_TIMEOUT, REPORT_DELAY, REPORT_REPEAT, TIMER_ROWS, WAITING_CAP,
+};
+use crate::message::{Gone, GraphRef, Report};
+use crate::model::{
+    AttemptState, Bytes, EventRow, GraphRow, GraphState, Millis, Outcome, TaskState,
+};
+use crate::transaction::{Context, Step, Unit, UnitId};
+use crate::{Name, event, hash, retry};
+
+/// Tasks that are resolved with one load.
+const RESOLVE_BATCH: usize = 500;
+
+/// A transaction of a graph.
+pub struct Graph {
+    pub(super) id: UnitId,
+    pub(super) context: Context,
+    waiting: VecDeque<Event>,
+    pub(super) replies: Vec<Reply>,
+    pub(super) commands: Vec<Command>,
+    pub(super) notes: Vec<Note>,
+    pub(super) work: Work,
+    stage: Stage,
+    /// Finished tasks whose dependents have not been told yet.
+    finished: Vec<u32>,
+    /// Tasks whose last dependency has finished.
+    resolve: VecDeque<u32>,
+    /// Pools that need a report now.
+    reports: BTreeSet<Name>,
+    /// Events of this transaction.
+    events: Vec<EventRow>,
+    /// Whether the last follow-ups have run.
+    closed: bool,
+}
+
+enum Stage {
+    Begin,
+    Events(Vec<Event>),
+    Dependents(Vec<u32>),
+    Resolve(Vec<u32>),
+    Finish { reports: Vec<Name> },
+}
+
+impl Unit for Graph {
+    type Event = Event;
+    type Load = Load;
+    type Rows = Rows;
+    type Change = Change;
+    type Command = Command;
+    type Reply = Reply;
+    type Note = Note;
+
+    fn new(id: UnitId, events: Vec<Event>, context: Context) -> Self {
+        Self {
+            id,
+            context,
+            waiting: events.into(),
+            replies: Vec::new(),
+            commands: Vec::new(),
+            notes: Vec::new(),
+            work: Work::default(),
+            stage: Stage::Begin,
+            finished: Vec::new(),
+            resolve: VecDeque::new(),
+            reports: BTreeSet::new(),
+            events: Vec::new(),
+            closed: false,
+        }
+    }
+
+    fn step(&mut self, mut rows: Rows) -> Step<Self> {
+        self.work.absorb(&mut rows);
+        match std::mem::replace(&mut self.stage, Stage::Begin) {
+            Stage::Begin => {
+                let loads = self.next_events(vec![Load::Graph]);
+                return Step::Load {
+                    changes: Vec::new(),
+                    loads,
+                };
+            }
+            Stage::Events(events) => {
+                for event in events {
+                    let reply = self.apply(event, &rows).unwrap_or_else(Reply::Rejected);
+                    self.replies.push(reply);
+                }
+            }
+            Stage::Dependents(parents) => self.unblock(&parents),
+            Stage::Resolve(tasks) => self.resolve_all(&tasks, &rows),
+            Stage::Finish { reports } => self.finish_transaction(&reports, &rows),
+        }
+        let loads = self.follow_ups();
+        let changes = self.work.flush();
+        if loads.is_empty() {
+            Step::Commit {
+                changes,
+                commands: std::mem::take(&mut self.commands),
+                replies: std::mem::take(&mut self.replies),
+                notes: std::mem::take(&mut self.notes),
+            }
+        } else {
+            Step::Load { changes, loads }
+        }
+    }
+}
+
+impl Graph {
+    pub(super) fn now(&self) -> Millis {
+        self.context.now
+    }
+
+    /// Takes the next events that can share one load.
+    fn next_events(&mut self, mut loads: Vec<Load>) -> Vec<Load> {
+        let mut group = Vec::new();
+        let mut classes: Vec<(Name, Vec<(u8, u32)>)> = Vec::new();
+        while let Some(event) = self.waiting.front() {
+            let shares = |other: &Event| match event {
+                Event::Grant(_) => matches!(other, Event::Grant(_)),
+                _ => is_small(event) && is_small(other),
+            };
+            if !group.last().is_none_or(shares) {
+                break;
+            }
+            match event {
+                Event::Submit(_) => loads.push(Load::Revision(1)),
+                Event::Amend(amendment) => {
+                    loads.push(Load::Everything);
+                    loads.push(Load::Revision(amendment.base_revision.saturating_add(1)));
+                }
+                Event::Cancel => loads.push(Load::Unfinished),
+                Event::Recover => loads.push(Load::Everything),
+                Event::Start(caller) | Event::Heartbeat(caller) | Event::Complete(caller, _) => {
+                    let load = Load::Attempt {
+                        task: caller.task.clone(),
+                        attempt: caller.attempt,
+                        body: matches!(event, Event::Start(_)),
+                        dependents: matches!(event, Event::Complete(..)),
+                    };
+                    if !loads.contains(&load) {
+                        loads.push(load);
+                    }
+                }
+                Event::Grant(grant) => {
+                    let at = classes.iter().position(|(pool, _)| *pool == grant.pool);
+                    let at = at.unwrap_or_else(|| {
+                        classes.push((grant.pool.clone(), Vec::new()));
+                        classes.len() - 1
+                    });
+                    let counts = &mut classes[at].1;
+                    for offer in &grant.offers {
+                        match counts.iter_mut().find(|(class, _)| *class == offer.class) {
+                            Some((_, count)) => *count += 1,
+                            None => counts.push((offer.class, 1)),
+                        }
+                    }
+                }
+                Event::Timer => loads.push(Load::Due {
+                    now: self.now(),
+                    limit: TIMER_ROWS,
+                }),
+                Event::Delete
+                | Event::Ack { .. }
+                | Event::FeedAcked { .. }
+                | Event::FeedFailed { .. } => {}
+            }
+            group.extend(self.waiting.pop_front());
+        }
+        loads.extend(
+            classes
+                .into_iter()
+                .map(|(pool, classes)| Load::Ready { pool, classes }),
+        );
+        self.stage = Stage::Events(group);
+        loads
+    }
+
+    /// Decides what runs next and which rows it needs. No loads mean that the transaction ends.
+    fn follow_ups(&mut self) -> Vec<Load> {
+        loop {
+            if !self.finished.is_empty() {
+                let parents = std::mem::take(&mut self.finished);
+                self.stage = Stage::Dependents(parents.clone());
+                return vec![Load::Dependents(parents)];
+            }
+            if !self.waiting.is_empty() {
+                let loads = self.next_events(Vec::new());
+                if loads.is_empty() {
+                    let Stage::Events(events) = std::mem::replace(&mut self.stage, Stage::Begin)
+                    else {
+                        unreachable!("next_events sets this stage")
+                    };
+                    for event in events {
+                        let reply = self
+                            .apply(event, &Rows::default())
+                            .unwrap_or_else(Reply::Rejected);
+                        self.replies.push(reply);
+                    }
+                    continue;
+                }
+                return loads;
+            }
+            if !self.resolve.is_empty() {
+                if self.work.written < self.context.follow_up_rows {
+                    let count = self
+                        .resolve
+                        .len()
+                        .min(RESOLVE_BATCH)
+                        .min(self.context.follow_up_rows);
+                    let mut tasks: Vec<u32> = self.resolve.drain(..count).collect();
+                    // The timer and a finished dependency can both name a task.
+                    tasks.sort_unstable();
+                    tasks.dedup();
+                    let results = tasks
+                        .iter()
+                        .copied()
+                        .filter(|no| self.work.task(*no).is_some_and(|t| t.result_hash.is_some()))
+                        .collect();
+                    self.stage = Stage::Resolve(tasks.clone());
+                    return vec![Load::Resolve { tasks, results }];
+                }
+                // The timer continues, because these tasks were stored with `wake_at = now`.
+                self.resolve.clear();
+            }
+            if self.closed {
+                return Vec::new();
+            }
+            self.closed = true;
+            let loads = self.final_loads();
+            if loads.is_empty() {
+                self.finish_transaction(&[], &Rows::default());
+                return Vec::new();
+            }
+            return loads;
+        }
+    }
+
+    fn final_loads(&mut self) -> Vec<Load> {
+        let mut loads = Vec::new();
+        let reports: Vec<Name> = std::mem::take(&mut self.reports).into_iter().collect();
+        if let Some(graph) = self.work.graph() {
+            if graph.state == GraphState::Active && graph.open_tasks == 0 {
+                loads.push(Load::Counts);
+            }
+            if graph.state == GraphState::Deleting
+                && self.work.links().all(|link| link.acked_seq == link.seq)
+            {
+                loads.push(Load::LiveSlots);
+            }
+            let known = i64::try_from(self.events.len()).unwrap_or(i64::MAX);
+            if self.feed_is_due(graph) && graph.last_seq() - graph.acked_seq > known {
+                loads.push(Load::Events { limit: PUSH_EVENTS });
+            }
+        }
+        if !reports.is_empty() {
+            loads.push(Load::Reports {
+                pools: reports.clone(),
+                cap: WAITING_CAP,
+            });
+        }
+        self.stage = Stage::Finish { reports };
+        loads
+    }
+
+    fn feed_is_due(&self, graph: &GraphRow) -> bool {
+        graph.sink.is_some() && graph.feed_wake_at.is_some_and(|at| at <= self.now())
+    }
+
+    /// Settles or erases the graph, builds the reports and pushes events.
+    fn finish_transaction(&mut self, reports: &[Name], rows: &Rows) {
+        let Some(graph) = self.work.graph() else {
+            return;
+        };
+        if graph.state == GraphState::Active && graph.open_tasks == 0 {
+            let mut counts = [0; 9];
+            for (state, count) in &rows.state_counts {
+                counts[*state as usize] = *count;
+            }
+            let (revision, now) = (graph.revision, self.now());
+            let row = self.work.graph_mut();
+            row.state = GraphState::Settled;
+            row.settled_at = Some(now);
+            self.append("graph.settled", None, event::graph(revision, Some(&counts)));
+            self.notes.push(Note::Settled { revision });
+        } else if graph.state == GraphState::Deleting
+            && self.work.links().all(|link| link.acked_seq == link.seq)
+            && rows.live_slots == 0
+        {
+            let incarnation = graph.incarnation;
+            self.work.erase();
+            self.notes.push(Note::Deleted { incarnation });
+            return;
+        }
+        for pool in reports {
+            self.build_report(pool, rows);
+        }
+        self.push_events(rows);
+    }
+
+    fn build_report(&mut self, pool: &Name, rows: &Rows) {
+        let graph = self.work.graph().expect("a report has a graph");
+        let (reference, owner, state) = (self.reference(graph), graph.owner.clone(), graph.state);
+        let mut waiting: Vec<(u8, u32)> = rows
+            .ready_counts
+            .iter()
+            .filter(|(id, _, count)| id == pool && *count > 0)
+            .map(|(_, class, count)| (*class, *count))
+            .collect();
+        waiting.sort_unstable();
+        let (mut held, mut released) = (Vec::new(), Vec::new());
+        for slot in self.work.slots().filter(|slot| slot.pool_id == *pool) {
+            match (slot.released_seq, slot.outcome) {
+                (Some(_), Some(outcome)) => released.push((slot.slot_no, outcome)),
+                _ => held.push(slot.slot_no),
+            }
+        }
+        let wake_at = Some(self.now() + REPORT_REPEAT);
+        let link = self.work.link_mut(pool);
+        link.wake_at = wake_at;
+        let report = Report {
+            graph: reference,
+            pool: pool.clone(),
+            owner,
+            seq: link.seq,
+            waiting,
+            closed: state == GraphState::Deleting && held.is_empty(),
+            held,
+            released,
+        };
+        self.commands.push(Command::SendReport(report));
+    }
+
+    fn push_events(&mut self, rows: &Rows) {
+        let Some(graph) = self.work.graph() else {
+            return;
+        };
+        if !self.feed_is_due(graph) {
+            return;
+        }
+        let limit = PUSH_EVENTS as usize;
+        let mut events: Vec<EventRow> = rows
+            .events
+            .iter()
+            .filter(|e| e.seq > graph.acked_seq)
+            .cloned()
+            .collect();
+        let mut next = events.last().map_or(graph.acked_seq, |event| event.seq) + 1;
+        for event in &self.events {
+            if event.seq == next && events.len() < limit {
+                events.push(event.clone());
+                next += 1;
+            }
+        }
+        if events.is_empty() {
+            // Everything was acknowledged in the meantime.
+            let now = self.now();
+            let row = self.work.graph_mut();
+            row.feed_wake_at = (row.acked_seq < row.last_seq()).then_some(now);
+            return;
+        }
+        events.truncate(event::batch_len(&events, PAGE_BYTES).min(limit));
+        let command = Command::PushEvents {
+            graph: self.reference(graph),
+            sink: graph.sink.clone().expect("a due feed has a sink"),
+            events,
+        };
+        let wake_at = self.now() + PUSH_TIMEOUT;
+        self.work.graph_mut().feed_wake_at = Some(wake_at);
+        self.commands.push(command);
+    }
+
+    pub(super) fn reference(&self, graph: &GraphRow) -> GraphRef {
+        GraphRef {
+            namespace: self.id.namespace.clone(),
+            id: self.id.name.clone(),
+            incarnation: graph.incarnation,
+        }
+    }
+
+    fn apply(&mut self, event: Event, rows: &Rows) -> Result<Reply, Reject> {
+        match event {
+            Event::Submit(submission) => self.submit(submission, rows),
+            Event::Amend(amendment) => self.amend(amendment, rows),
+            Event::Cancel => self.cancel(),
+            Event::Delete => self.delete(),
+            Event::Ack { incarnation, seq } => self.acknowledge(incarnation, seq),
+            Event::Start(caller) => self.start(&caller, rows),
+            Event::Heartbeat(caller) => self.heartbeat(&caller),
+            Event::Complete(caller, report) => Ok(self.complete(&caller, report)),
+            Event::Grant(grant) => {
+                self.accept_grant(grant);
+                Ok(Reply::Done)
+            }
+            Event::FeedAcked { incarnation, seq } => {
+                if self
+                    .work
+                    .graph()
+                    .is_some_and(|g| g.incarnation == incarnation)
+                {
+                    self.feed_acked(seq);
+                }
+                Ok(Reply::Done)
+            }
+            Event::FeedFailed { incarnation } => {
+                self.feed_failed(incarnation);
+                Ok(Reply::Done)
+            }
+            Event::Timer => {
+                self.timer();
+                Ok(Reply::Done)
+            }
+            Event::Recover => {
+                self.recover();
+                Ok(Reply::Done)
+            }
+        }
+    }
+
+    /// The graph as clients see it: a graph that is being deleted does not exist.
+    pub(super) fn visible(&self) -> Result<&GraphRow, Reject> {
+        self.work
+            .graph()
+            .filter(|graph| graph.state != GraphState::Deleting)
+            .ok_or_else(|| Reject::new(Code::NotFound, "the graph does not exist"))
+    }
+
+    pub(super) fn create(&mut self, submission: &Submission) {
+        let now = self.now();
+        self.work.create_graph(GraphRow {
+            namespace: self.id.namespace.clone(),
+            graph_id: self.id.name.clone(),
+            incarnation: now,
+            owner: submission.owner.clone(),
+            sink: submission.sink.clone(),
+            state: GraphState::Active,
+            revision: 0,
+            open_tasks: 0,
+            next_task: 1,
+            next_attempt: 1,
+            next_seq: 1,
+            acked_seq: 0,
+            feed_tries: 0,
+            feed_wake_at: None,
+            created_at: now,
+            settled_at: None,
+            retain_ms: submission.retain_ms,
+        });
+    }
+
+    fn cancel(&mut self) -> Result<Reply, Reject> {
+        let graph = self.visible()?;
+        let revision = graph.revision;
+        if graph.state == GraphState::Active {
+            let open: Vec<(u32, TaskState, Name)> = self
+                .work
+                .tasks()
+                .filter(|task| !task.state.is_finished())
+                .map(|task| (task.task_no, task.state, task.pool_id.clone()))
+                .collect();
+            for (no, state, pool) in open {
+                self.supersede(no);
+                if state == TaskState::Ready {
+                    self.touch_now(&pool);
+                }
+                let task = self.work.task_mut(no);
+                task.state = TaskState::Canceled;
+                task.wake_at = None;
+                self.notes.push(Note::Finished {
+                    pool,
+                    state: TaskState::Canceled,
+                });
+            }
+            let now = self.now();
+            let row = self.work.graph_mut();
+            row.state = GraphState::Canceled;
+            row.settled_at = Some(now);
+            row.open_tasks = 0;
+            self.append("graph.canceled", None, event::graph(revision, None));
+            self.notes.push(Note::Canceled);
+        }
+        let state = self.visible()?.state;
+        Ok(Reply::State { state, revision })
+    }
+
+    fn delete(&mut self) -> Result<Reply, Reject> {
+        let graph = self
+            .work
+            .graph()
+            .ok_or_else(|| Reject::new(Code::NotFound, "the graph does not exist"))?;
+        let revision = graph.revision;
+        match graph.state {
+            GraphState::Active => {
+                return Err(Reject::new(
+                    Code::GraphActive,
+                    "the graph is active; cancel it before you delete it",
+                ));
+            }
+            GraphState::Deleting => {}
+            GraphState::Settled | GraphState::Canceled => self.begin_deletion(),
+        }
+        Ok(Reply::State {
+            state: GraphState::Deleting,
+            revision,
+        })
+    }
+
+    fn begin_deletion(&mut self) {
+        let row = self.work.graph_mut();
+        row.state = GraphState::Deleting;
+        row.feed_wake_at = None;
+        let pools: Vec<Name> = self.work.links().map(|link| link.pool_id.clone()).collect();
+        for pool in pools {
+            self.touch_now(&pool);
+        }
+    }
+
+    fn acknowledge(&mut self, incarnation: Millis, seq: i64) -> Result<Reply, Reject> {
+        let graph = self.visible()?;
+        if graph.incarnation != incarnation {
+            return Err(Reject::new(
+                Code::IncarnationChanged,
+                format!("the current incarnation is {}", graph.incarnation),
+            ));
+        }
+        if seq < 0 || seq > graph.last_seq() {
+            return Err(Reject::new(
+                Code::InvalidRequest,
+                format!("the last event is {}", graph.last_seq()),
+            ));
+        }
+        self.feed_acked(seq);
+        Ok(Reply::Done)
+    }
+
+    fn feed_acked(&mut self, seq: i64) {
+        let graph = self.work.graph().expect("the caller has checked the graph");
+        let seq = seq.min(graph.last_seq());
+        if seq <= graph.acked_seq || graph.state == GraphState::Deleting {
+            return;
+        }
+        let more = graph.sink.is_some() && seq < graph.last_seq();
+        let now = self.now();
+        let row = self.work.graph_mut();
+        row.acked_seq = seq;
+        row.feed_tries = 0;
+        row.feed_wake_at = more.then_some(now);
+        self.work.delete_events(seq);
+    }
+
+    fn feed_failed(&mut self, incarnation: Millis) {
+        let current = self
+            .work
+            .graph()
+            .is_some_and(|graph| graph.incarnation == incarnation && graph.feed_wake_at.is_some());
+        if current {
+            let random = self.context.draw();
+            let now = self.now();
+            let row = self.work.graph_mut();
+            row.feed_tries += 1;
+            row.feed_wake_at = Some(now + retry::push_delay(row.feed_tries, random));
+        }
+    }
+
+    fn timer(&mut self) {
+        let now = self.now();
+        let Some(graph) = self.work.graph() else {
+            return;
+        };
+        let expired = matches!(graph.state, GraphState::Settled | GraphState::Canceled)
+            && graph.feed_wake_at.is_none()
+            && graph.wake_at().is_some_and(|at| at <= now);
+        let due: Vec<u32> = self
+            .work
+            .tasks()
+            .filter(|task| task.wake_at.is_some_and(|at| at <= now))
+            .map(|task| task.task_no)
+            .collect();
+        for no in due {
+            self.task_due(no);
+        }
+        let slots: Vec<(Name, i64)> = self
+            .work
+            .slots()
+            .filter(|slot| slot.wake_at.is_some_and(|at| at <= now))
+            .map(|slot| (slot.pool_id.clone(), slot.slot_no))
+            .collect();
+        for (pool, slot) in slots {
+            self.release(&pool, slot, Outcome::Lost);
+        }
+        let links: Vec<Name> = self
+            .work
+            .links()
+            .filter(|link| link.wake_at.is_some_and(|at| at <= now))
+            .map(|link| link.pool_id.clone())
+            .collect();
+        self.reports.extend(links);
+        if expired {
+            self.begin_deletion();
+        }
+    }
+
+    fn recover(&mut self) {
+        let Some(graph) = self.work.graph() else {
+            return;
+        };
+        let now = self.now();
+        let incarnation = now.max(graph.incarnation + 1);
+        let pending = graph.sink.is_some()
+            && graph.acked_seq < graph.last_seq()
+            && graph.state != GraphState::Deleting;
+        let row = self.work.graph_mut();
+        row.incarnation = incarnation;
+        row.feed_tries = 0;
+        row.feed_wake_at = pending.then_some(now);
+        let live: Vec<(u32, u32)> = self
+            .work
+            .attempts()
+            .filter(|a| matches!(a.state, AttemptState::Granted | AttemptState::Running))
+            .map(|a| (a.task_no, a.attempt))
+            .collect();
+        for (task, attempt) in live {
+            let row = self.work.attempt_mut(task, attempt);
+            row.state = AttemptState::Lost;
+            row.ended_at = Some(now);
+            self.become_ready(task);
+        }
+        self.work.delete_all_slots();
+        let pools: Vec<Name> = self.work.links().map(|link| link.pool_id.clone()).collect();
+        for pool in pools {
+            let link = self.work.link_mut(&pool);
+            (link.seq, link.acked_seq, link.last_slot, link.wake_at) = (1, 0, 0, Some(now));
+            self.reports.insert(pool);
+        }
+    }
+
+    // Shared steps.
+
+    /// Records that the pool has to hear about a change in this transaction.
+    pub(super) fn touch_now(&mut self, pool: &Name) {
+        self.work.link_mut(pool).seq += 1;
+        self.reports.insert(pool.clone());
+    }
+
+    /// Records that the pool has to hear about a change soon.
+    pub(super) fn touch_later(&mut self, pool: &Name) {
+        let at = self.now() + REPORT_DELAY;
+        let link = self.work.link_mut(pool);
+        link.seq += 1;
+        link.wake_at.get_or_insert(at);
+    }
+
+    /// Returns a slot. Does nothing if it was already returned.
+    pub(super) fn release(&mut self, pool: &Name, slot: i64, outcome: Outcome) {
+        let Some(row) = self
+            .work
+            .slot(pool, slot)
+            .filter(|row| row.released_seq.is_none())
+        else {
+            return;
+        };
+        let started = match (row.task_no, row.attempt) {
+            (Some(task), Some(attempt)) => self
+                .work
+                .attempt(task, attempt)
+                .and_then(|attempt| attempt.started_at),
+            _ => None,
+        };
+        let run_ms = started.map(|at| self.now() - at);
+        self.touch_now(pool);
+        let seq = self.work.link(pool).map(|link| link.seq);
+        let row = self.work.slot_mut(pool, slot);
+        row.released_seq = seq;
+        row.outcome = Some(outcome);
+        row.wake_at = None;
+        self.notes.push(Note::Ended {
+            pool: pool.clone(),
+            outcome,
+            run_ms,
+        });
+    }
+
+    /// Ends the current attempt, because its result is no longer wanted.
+    pub(super) fn supersede(&mut self, task: u32) {
+        let Some(attempt) = self.work.task(task).and_then(|task| task.last_attempt) else {
+            return;
+        };
+        let Some(row) = self.work.attempt(task, attempt) else {
+            return;
+        };
+        let (state, pool, slot, lease) =
+            (row.state, row.pool_id.clone(), row.slot_no, row.lease_until);
+        match state {
+            AttemptState::Granted => {
+                self.undispatch(&pool, slot, attempt);
+                self.release(&pool, slot, Outcome::Unused);
+            }
+            AttemptState::Running => {
+                self.work.slot_mut(&pool, slot).wake_at = Some(lease);
+            }
+            _ => return,
+        }
+        let now = self.now();
+        let row = self.work.attempt_mut(task, attempt);
+        row.state = AttemptState::Superseded;
+        row.ended_at = Some(now);
+    }
+
+    pub(super) fn undispatch(&mut self, pool: &Name, slot: i64, attempt: u32) {
+        if let Some(row) = self.work.slot(pool, slot) {
+            let route = row.route.clone();
+            self.commands.push(Command::Undispatch { route, attempt });
+        }
+    }
+
+    pub(super) fn become_ready(&mut self, task: u32) {
+        let now = self.now();
+        let row = self.work.task_mut(task);
+        row.state = TaskState::Ready;
+        row.wake_at = None;
+        row.ready_at.get_or_insert(now);
+        let pool = row.pool_id.clone();
+        self.touch_now(&pool);
+    }
+
+    /// Appends an event to the feed.
+    pub(super) fn append(&mut self, kind: &str, task: Option<u32>, body: Vec<u8>) {
+        let now = self.now();
+        let (task_key, generation) = match task.and_then(|no| self.work.task(no)) {
+            Some(task) => (Some(task.task_key.clone()), Some(task.generation)),
+            None => (None, None),
+        };
+        let row = self.work.graph_mut();
+        let seq = row.next_seq;
+        row.next_seq += 1;
+        if row.sink.is_some() {
+            row.feed_wake_at.get_or_insert(now);
+        }
+        let event = EventRow {
+            seq,
+            recorded_at: now,
+            kind: kind.into(),
+            task_key,
+            generation,
+            body: Bytes::from(body),
+        };
+        self.events.push(event.clone());
+        self.work.insert_event(event);
+    }
+
+    /// Ends the current generation of a task and appends its event.
+    pub(super) fn finish(&mut self, task: u32, state: TaskState, kind: &str, body: Vec<u8>) {
+        let row = self.work.task(task).expect("the task was loaded");
+        let pool = row.pool_id.clone();
+        if row.state == TaskState::Ready {
+            self.touch_later(&pool);
+        }
+        let row = self.work.task_mut(task);
+        row.state = state;
+        row.wake_at = None;
+        self.work.graph_mut().open_tasks -= 1;
+        self.append(kind, Some(task), body);
+        self.notes.push(Note::Finished { pool, state });
+        self.finished.push(task);
+    }
+
+    /// Dependents were loaded: count down, and resolve those that wait for nothing else.
+    pub(super) fn unblock(&mut self, parents: &[u32]) {
+        let now = self.now();
+        for parent in parents {
+            let children = self
+                .work
+                .dependents
+                .get(parent)
+                .cloned()
+                .unwrap_or_default();
+            for child in children {
+                let Some(row) = self.work.task(child) else {
+                    continue;
+                };
+                if row.state != TaskState::Blocked || row.deps_left == 0 {
+                    continue;
+                }
+                let left = row.deps_left - 1;
+                if left == 0 {
+                    let row = self.work.task_mut(child);
+                    row.deps_left = 0;
+                    row.wake_at = Some(now);
+                    self.resolve.push_back(child);
+                } else {
+                    self.work.set_deps_left(child, left);
+                }
+            }
+        }
+    }
+
+    /// Marks a task without open dependencies, so that it is resolved now or by the timer.
+    pub(super) fn resolve_later(&mut self, task: u32) {
+        let now = self.now();
+        self.work.task_mut(task).wake_at = Some(now);
+        self.resolve.push_back(task);
+    }
+
+    /// Queues a task that the timer found.
+    pub(super) fn resolve_due(&mut self, task: u32) {
+        self.resolve.push_back(task);
+    }
+
+    /// Dependents that were loaded together with an attempt need no further load.
+    pub(super) fn unblock_finished(&mut self) {
+        let finished = std::mem::take(&mut self.finished);
+        self.unblock(&finished);
+    }
+
+    fn resolve_all(&mut self, tasks: &[u32], rows: &Rows) {
+        let mut deps: Vec<_> = rows.deps.iter().collect();
+        deps.sort_unstable_by(|a, b| (a.child, &a.key).cmp(&(b.child, &b.key)));
+        for no in tasks {
+            let Some(row) = self.work.task(*no) else {
+                continue;
+            };
+            if row.state != TaskState::Blocked || row.deps_left != 0 {
+                continue;
+            }
+            let from = deps.partition_point(|dep| dep.child < *no);
+            let to = deps.partition_point(|dep| dep.child <= *no);
+            let deps = &deps[from..to];
+            let failed = deps.iter().find(|dep| {
+                dep.on == crate::model::Condition::Succeeded && dep.state != TaskState::Succeeded
+            });
+            if let Some(dep) = failed {
+                let body = event::skipped(&dep.key);
+                self.finish(*no, TaskState::Skipped, "task.skipped", body);
+                continue;
+            }
+            let inputs = hash::inputs_hash(
+                &row.spec_hash,
+                deps.iter()
+                    .map(|dep| (dep.key.as_str(), dep.state, dep.digest)),
+            );
+            let reuse = match (
+                row.result_hash,
+                row.result_digest,
+                self.work.results.get(no),
+            ) {
+                (Some(hash), Some(digest), Some(result)) if hash == inputs => {
+                    Some(event::succeeded(result, &digest, true, None))
+                }
+                _ => None,
+            };
+            self.work.task_mut(*no).inputs_hash = Some(inputs);
+            match reuse {
+                Some(body) => self.finish(*no, TaskState::Succeeded, "task.succeeded", body),
+                None => self.become_ready(*no),
+            }
+        }
+    }
+
+    pub(super) fn gone(&mut self, graph: GraphRef, pool: Name) {
+        self.commands.push(Command::SendGone(Gone { graph, pool }));
+    }
+}
+
+/// Events that load a few rows by key. Several of them can share one load, because none of them
+/// depends on a search whose result another one could change.
+fn is_small(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Start(_)
+            | Event::Heartbeat(_)
+            | Event::Complete(..)
+            | Event::Ack { .. }
+            | Event::FeedAcked { .. }
+            | Event::FeedFailed { .. }
+    )
+}

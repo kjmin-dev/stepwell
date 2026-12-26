@@ -1,6 +1,6 @@
 # Core
 
-This document specifies the state machines in `stepwell-core`: what they read, which transitions they make, and which messages graphs and pools exchange. [design.md](design.md) explains the reasoning and defines the terms. Nothing here is implemented yet.
+This document specifies the state machines in `stepwell-core`: what they read, which transitions they make, and which messages graphs and pools exchange. [design.md](design.md) explains the reasoning and defines the terms.
 
 The rules here are complete. If an implementation needs a decision not covered here, treat it as a gap and fix this document first.
 
@@ -9,53 +9,51 @@ The rules here are complete. If an implementation needs a decision not covered h
 A graph and a pool are separate state machines with the same shape:
 
 ```rust
-pub fn plan(event: &Event) -> Load;
-pub fn apply(rows: Rows, event: Event, context: &Context) -> Step;
+pub trait Unit {
+    type Event; type Load; type Rows; type Change; type Command; type Reply; type Note;
+
+    fn new(id: UnitId, events: Vec<Self::Event>, context: Context) -> Self;
+    fn step(&mut self, rows: Self::Rows) -> Step<Self>;
+}
 
 pub struct Context {
     pub now: Millis,       // milliseconds since the Unix epoch, from the host
     pub random: u64,       // fresh for every transaction
     pub token_key: u32,    // number of the secret that signs new run tokens
+    // …
 }
 
-pub struct Step {
-    pub changes: Vec<Change>,    // rows to insert, update or delete
-    pub commands: Vec<Command>,  // work for the host after the commit
-    pub next: Vec<Event>,        // follow-up events for this unit
-    pub reply: Option<Reply>,    // answer to the caller of the first event
-}
-```
-
-`Graph` and `Pool` each have their own `Event`, `Load`, `Rows`, `Change`, `Command`, and `Reply` types. A `Load` is an enum with one variant per row set in [What each event loads](storage.md#what-each-event-loads), and a `Change` names one row and the columns that change. Neither contains SQL.
-
-`apply` is deterministic: the same rows, event, and context produce the same step. When it needs several random numbers, it derives them from `random` with SplitMix64.
-
-Hosts do not call `plan` and `apply` themselves. They use `Transaction`, which runs the first event and all follow-ups and tells the host what to do next:
-
-```rust
-impl<U: Unit> Transaction<U> {
-    pub fn new(event: U::Event, context: Context) -> Self;
-    /// Pass the rows of the last `Load`, or `None` at the start and after a `Write`.
-    pub fn advance(&mut self, rows: Option<U::Rows>) -> Action<U>;
-}
-
-pub enum Action<U: Unit> {
-    Load(U::Load),
-    Write(Vec<U::Change>),
-    Commit { commands: Vec<U::Command>, reply: Option<U::Reply> },
+pub enum Step<U: Unit> {
+    /// Store the changes in this order, then read the rows and call `step` with them.
+    Load { changes: Vec<U::Change>, loads: Vec<U::Load> },
+    /// Store the changes, commit, answer the callers, and carry out the commands.
+    Commit { changes: Vec<U::Change>, commands: Vec<U::Command>, replies: Vec<U::Reply>, notes: Vec<U::Note> },
 }
 ```
 
-`Transaction` performs no I/O, so the same loop works in a synchronous Durable Object transaction and with an asynchronous database driver.
+The host opens a transaction, creates the state machine with one or more events, and calls `step` until it returns `Commit`. The first call gets no rows. If anything fails before the commit, the host rolls back and starts again with the same events.
 
-### Follow-up events
+A `Load` is an enum with one variant for each row set in [What each event loads](storage.md#what-each-event-loads), and a `Change` names one row and the columns that change. Neither contains SQL. A `Note` says what happened, for logs and metrics.
 
-A transition often affects rows that were not loaded, such as the dependents of a finished task. The core then returns a follow-up event for the host to run in the same transaction:
+`step` performs no I/O, so the same loop works in a synchronous Durable Object transaction and with an asynchronous database driver. It is deterministic: the same rows, events, and context produce the same steps. When it needs several random numbers, it derives them from `random` with SplitMix64.
 
-1. Follow-ups run in the order they were returned.
-2. Once the transaction has changed 1,000 rows, remaining `Resolve` events are deferred to the next transaction. Nothing is lost, because every task waiting for `Resolve` is already stored with `wake_at = now`.
-3. `Settle` runs once after all other follow-ups.
-4. `BuildReport` runs last, once for each pool that needs a report sent now, so the report matches the rows about to be committed.
+### Several events in one transaction
+
+Events that arrive while a transaction of the same graph or pool is running can share the next one. This makes commits cheaper, because a busy graph then commits once for many small events.
+
+1. Events are handled in the order in which they arrived, and each one gets its own reply. An event that is refused changes nothing and does not affect the others.
+2. `Start`, `Heartbeat`, `Complete`, `AckEvents`, `FeedAcked`, and `FeedFailed` name the rows that they need, so consecutive events of these kinds share one load. Consecutive grants share a load as well. Every other event loads its rows after the changes of the previous ones were stored.
+3. The follow-ups below run once, after all events. A graph therefore sends at most one report to each pool in a transaction.
+
+### Follow-ups
+
+An event often affects rows that were not loaded, such as the dependents of a finished task. The core then continues in the same transaction:
+
+1. **Resolve** runs for each task whose last dependency has finished.
+2. Once the transaction has changed 1,000 rows, the remaining tasks are resolved in the next transaction. Nothing is lost, because every task that waits for this step is stored with `wake_at = now`.
+3. **Settle** runs once.
+4. **Report** runs once for each pool that needs a report now, so the report matches the rows that are about to be committed.
+5. **Push** adds the next events for the sink if the feed is due.
 
 ### Commands
 
@@ -109,18 +107,17 @@ Within a graph:
 |---|---|
 | `Submit`, `Amend`, `Cancel`, `Delete` | [Client API](protocol.md#client-api) |
 | `AckEvents` | Client API |
-| `Start`, `Heartbeat`, `Complete`, `Inputs` | [Executor API](protocol.md#executor-api) |
+| `Start`, `Heartbeat`, `Complete` | [Executor API](protocol.md#executor-api) |
 | `Grant` | A pool |
 | `FeedAcked`, `FeedFailed` | The host, after a push |
 | `Timer` | The host, when the earliest `wake_at` has passed |
-| `Resolve(task)`, `Settle`, `BuildReport(pool)` | Follow-ups |
 | `Recover` | The operator, after restoring a backup |
 
 ### Shared steps
 
 The transitions below refer to these steps by name.
 
-**touch(pool, now or later).** Records a change for the pool and increases `pool_link.seq` by one. *Now* adds a `BuildReport` for this transaction. *Later* sets `pool_link.wake_at` to `now + REPORT_DELAY` unless it is already set. Two changes can wait: accepting a slot, because the pool already counts it as used, and a `ready` task that finishes without needing one.
+**touch(pool, now or later).** Records a change for the pool and increases `pool_link.seq` by one. *Now* adds a report to this transaction. *Later* sets `pool_link.wake_at` to `now + REPORT_DELAY` unless it is already set. Two changes can wait: accepting a slot, because the pool already counts it as used, and a `ready` task that finishes without needing one.
 
 **release(slot, outcome).** Does nothing if the slot is already released. Otherwise runs touch(pool, now), stores `released_seq = pool_link.seq` and the outcome in the slot, and clears its `wake_at`. The row stays until the pool confirms that sequence number.
 
@@ -135,7 +132,7 @@ The transitions below refer to these steps by name.
 
 1. If the task was `ready`, touch(pool, later).
 2. Store the state, clear `wake_at`, decrease `graph.open_tasks`, and append the task's event.
-3. For each `blocked` dependent, decrease `deps_left`. If it reaches zero, set `wake_at = now` and return `Resolve` for it.
+3. For each `blocked` dependent, decrease `deps_left`. If it reaches zero, set `wake_at = now` and resolve it.
 
 **retry or fail(task, class).** Runs when the current started attempt ends without a result:
 
@@ -155,14 +152,14 @@ A submission is an amendment of an empty graph with revision 0. Both follow the 
 5. **Store new and changed tasks.** A new task gets the next `task_no`. If a `ready` task changes its pool or class, touch both pools now. An attempt that is already granted or running keeps the slot it has.
 6. **Find the affected tasks.** These are all new tasks, all tasks whose `spec_hash` changed, all tasks in `rerun`, and every task that depends on any of them directly or indirectly.
 7. **Reset the affected tasks.** For each affected task, supersede the current attempt and touch the pool if the task was `ready`. Then set `state = blocked`, `generation` to the new revision, `tries = 0`, and `attempts = 0`, and clear `ready_at`, `wake_at`, and `inputs_hash`. For tasks in `rerun`, also clear `result_hash`.
-8. **Count dependencies.** For each affected task, set `deps_left` to the number of unfinished dependencies. If it is zero, set `wake_at = now` and return `Resolve` in `task_no` order.
+8. **Count dependencies.** For each affected task, set `deps_left` to the number of unfinished dependencies. If it is zero, [resolve](#resolve) the task, in `task_no` order. A task without any dependency becomes `ready` in the same step.
 9. Increase `revision`, store the request hash, set the graph to `active`, clear `settled_at`, and recompute `open_tasks`.
 
 An amendment that affects no tasks, such as a priority change on a settled graph, still ends with a new `graph.settled` event. The application can therefore wait for that event after every amendment.
 
 ### Resolve
 
-`Resolve` runs when a task's last dependency finishes, loading the state and result digest of each dependency.
+This step runs when a task's last dependency has finished, loading the state and result digest of each dependency.
 
 | Condition | Result |
 |---|---|
@@ -181,7 +178,7 @@ If the graph is `deleting`, no slot is in use, and every `pool_link` has `acked_
 
 ### Build a report
 
-`BuildReport(pool)` counts the `ready` tasks of each class, up to `WAITING_CAP`, reads the slots of that pool, and returns `SendReport` with the current `seq`. It sets `pool_link.wake_at = now + REPORT_REPEAT`, so the report is repeated until the pool confirms it.
+This step counts the `ready` tasks of each class, up to `WAITING_CAP`, reads the slots of that pool, and returns `SendReport` with the current `seq`. It sets `pool_link.wake_at = now + REPORT_REPEAT`, so the report is repeated until the pool confirms it.
 
 ### Accept a grant
 
@@ -208,7 +205,7 @@ The host verifies the [run token](#run-tokens) before creating any of these even
 
 **Heartbeat:** if the attempt is `running`, belongs to this executor, and has not reached `lease_until`, set `lease_until = min(now + LEASE, deadline)` and the task's `wake_at` to the same time. Otherwise, reply `attempt_over`. A superseded attempt gets this reply, which is how executors learn to stop.
 
-**Inputs:** if the attempt is `running`, return one page of the task's dependencies in key order, with their states, results, and errors. Otherwise, reply `attempt_over`. Dependencies cannot change while the attempt is running, because any amendment that affects them also supersedes the attempt.
+**Reading inputs** changes nothing, so it is a query and not an event. It needs the same token and the same `executor` as `Complete`. If the attempt is `running`, return one page of the task's dependencies in key order, with their states, results, and errors. Otherwise, reply `attempt_over`. Dependencies cannot change while the attempt is running, because any amendment that affects them also supersedes the attempt.
 
 **Complete:**
 
@@ -231,13 +228,13 @@ The timer handles all rows whose `wake_at` has passed, at most 1,000 per transac
 
 | Row | Action |
 |---|---|
-| Task `blocked` | `Resolve` |
+| Task `blocked` | [Resolve](#resolve) |
 | Task `granted`, before `lease_until` | `Dispatch` again and set `wake_at` to the next time in `DISPATCH_REPEATS`, or to `lease_until` after the last one |
 | Task `granted`, `lease_until` reached | The attempt becomes `lost`, the slot is released as `unused`, `Undispatch` is returned, and the task becomes ready. No try is counted |
 | Task `running`, `lease_until` reached | The attempt becomes `lost`, the slot is released as `lost`, and retry or fail runs with `lost` |
 | Task `retry_wait` | The task becomes ready |
 | Slot of a superseded attempt | Release it as `lost` |
-| `pool_link` | `BuildReport` |
+| `pool_link` | [Report](#build-a-report) |
 | `feed_wake_at` of the graph | `PushEvents`; see [Event feed](#event-feed) |
 | Graph `settled` or `canceled`, all events acknowledged, `settled_at + retain_ms` reached | The same as [Delete](#cancel-and-delete) |
 
@@ -245,7 +242,7 @@ The timer handles all rows whose `wake_at` has passed, at most 1,000 per transac
 
 **Cancel** changes an `active` graph only. Every unfinished task is superseded and becomes `canceled` in one transaction. The graph becomes `canceled`, `settled_at` is set, and one `graph.canceled` event is appended. Canceled tasks have no events of their own.
 
-**Delete** is refused with `graph_active` while the graph is `active`. Otherwise, the graph becomes `deleting`, `feed_wake_at` is cleared, and every pool is touched now. `Settle` erases the rows once all slots are released and all pools have confirmed the final report. Until then, the graph appears deleted to clients, and submitting the same ID returns `graph_deleting`.
+**Delete** is refused with `graph_active` while the graph is `active`. Otherwise, the graph becomes `deleting`, `feed_wake_at` is cleared, and every pool is touched now. [Settle](#settle) erases the rows once all slots are released and all pools have confirmed the final report. Until then, the graph appears deleted to clients, and submitting the same ID returns `graph_deleting`.
 
 ### Event feed
 

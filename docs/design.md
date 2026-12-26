@@ -1,6 +1,6 @@
 # Design
 
-This document explains what stepwell does, how it is divided, and why. Nothing described here is implemented yet; [ROADMAP.md](../ROADMAP.md) tracks progress. Read this document first, then the specification for the part you work on:
+This document explains what stepwell does, how it is divided, and why. [ROADMAP.md](../ROADMAP.md) tracks progress. Read this document first, then the specification for the part you work on:
 
 | Document | Specifies |
 |---|---|
@@ -109,25 +109,25 @@ The standalone server selects its storage backend from a single connection setti
 The core is a library of pure functions that performs no I/O, reads no clock, and generates no random numbers:
 
 ```
-plan(event) → load
-apply(rows, event, context) → { changes, commands, next, reply }
+new(events, time, random number)
+step(rows) → load { changes, rows to read }  or  commit { changes, commands, replies }
 ```
 
-To process an incoming message or timer, the host opens a transaction, asks the core which rows it needs, loads them, and passes them into the core along with the current timestamp and random input. The host writes the returned row changes, commits the transaction, and executes the outgoing commands (sending messages and setting timers) after commit. [core.md](core.md#interface) defines the types, and [storage.md](storage.md#how-a-transition-is-stored) walks through a transaction.
+To process incoming messages or a timer, the host opens a transaction and creates a state machine with the events, the current time, and a random number. It then calls `step` repeatedly, writes the row changes that the core returns, and reads the rows that it asks for, until the core says that the transaction is complete. After the commit, the host sends the messages and sets the timer. [core.md](core.md#interface) defines the types, and [storage.md](storage.md#how-a-transition-is-stored) walks through a transaction.
 
 | Crate | Contents | Depends on |
 |---|---|---|
-| `stepwell-core` | State machines for graphs and pools | Nothing |
-| `stepwell-protocol` | Public protocol message types | Nothing |
-| `stepwell-sqlite` | SQLite schema, queries, and migrations | `core` |
-| `stepwell-postgres` | PostgreSQL schema, queries, and migrations | `core` |
-| `stepwell-mysql` | MySQL schema, queries, and migrations | `core` |
-| `stepwell-cloudflare` | Cloudflare Worker host | `core`, `protocol`, `sqlite` |
-| `stepwell-server` | Standalone server host | `core`, `protocol`, `sqlite`, `postgres`, `mysql` |
+| `stepwell-core` | State machines for graphs and pools | Only libraries for SHA-256 and HMAC |
+| `stepwell-protocol` | Public protocol message types and event signatures | Nothing |
+| `stepwell-host` | What both hosts do in the same way: routing, tokens, checking requests, responses, logs | `core`, `protocol` |
+| `stepwell-sqlite` | SQLite schemas, queries, and migrations | `core` |
+| `stepwell-shared` | PostgreSQL and MySQL schemas, queries, and migrations | `core` |
+| `stepwell-cloudflare` | Cloudflare Worker host | `host`, `sqlite` |
+| `stepwell-server` | Standalone server host | `host`, `sqlite`, `shared` |
 | `stepwell-sim` | Fault-injecting simulator that checks the [invariants](#invariants) | `core` |
-| `stepwell` | SDK for applications and executors | `protocol`; `core` only for the feature `testing` |
+| `stepwell` | SDK for applications and executors | `protocol`; `core` and `host` only for the feature `testing` |
 
-The three database crates also use `stepwell-sim` as a development dependency so each can run the simulator against its own storage.
+The database crates also use `stepwell-sim` as a development dependency, so that each can run the simulator against its own storage.
 
 ## Tasks
 
