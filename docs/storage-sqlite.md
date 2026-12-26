@@ -233,8 +233,9 @@ CREATE INDEX pool_entry_check ON pool_entry (check_at);
 ```
 
 - A graph is announced with `announced_at = now` and `check_at = now + 5 min` before its submission is stored. Afterwards, the entry gets the `incarnation`, and `announced_at` becomes 0 unless another submission was announced in the meantime. An amendment also moves `check_at` to five minutes from now or earlier, because it can make a settled graph active again.
-- A sweep runs once per minute and wakes every unit whose `check_at` has passed. Each woken unit handles whatever is due and replies with its next `wake_at`; `check_at` is then set to five minutes after that time, and at least five minutes from now. A unit without a next `wake_at` is checked again after one day.
-- A graph removes its entry after its rows are deleted, but only up to its own `incarnation`. If the sweep finds a graph without rows, it removes the entry. Neither removes an entry that was announced in the last five minutes, because a new graph with the same ID may be on its way.
+- A sweep runs once per minute and wakes every unit whose `check_at` has passed. Each woken unit handles whatever is due and replies with its next `wake_at` and, for a graph, with its `incarnation`, which is stored in case the host stopped before it did so; `check_at` is then set to five minutes after that time, and at least five minutes from now. A unit without a next `wake_at` is checked again after one day.
+- A graph removes its entry after its rows are deleted, but only up to its own `incarnation`. If the sweep finds a graph without rows, it removes the entry. If the entry was announced in the last five minutes, both only set its `incarnation` to 0, because a new graph with the same ID may be on its way.
+- An entry with the `incarnation` 0 belongs to a submission that may still be refused, so `GET /v1/graphs` does not list it.
 
 In normal operation, the sweep wakes only units that have nothing to do. It matters when a timer is lost.
 

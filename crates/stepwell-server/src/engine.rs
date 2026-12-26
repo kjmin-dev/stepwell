@@ -580,7 +580,11 @@ async fn run_sweep(engine: Arc<Engine>, files: Arc<Files>) {
         for unit in due {
             let started = now();
             let result = match files.wake(unit.clone()).await {
-                Ok(Some(Woken { wake_at, .. })) => {
+                Ok(Some(Woken {
+                    incarnation,
+                    wake_at,
+                    ..
+                })) => {
                     if wake_at.is_some_and(|at| at < now() - catalog::GRACE) {
                         let label = if unit.kind == UnitKind::Graph {
                             "graph"
@@ -594,13 +598,13 @@ async fn run_sweep(engine: Arc<Engine>, files: Arc<Files>) {
                         engine.wake(&unit);
                     }
                     let next = catalog::next_check(now(), wake_at);
-                    files.set_check(unit, next).await
+                    files.set_check(unit, incarnation, next).await
                 }
                 Ok(None) if unit.kind == UnitKind::Graph => {
                     // A graph that was submitted since then exists.
                     files.erase(unit, started - catalog::GRACE).await
                 }
-                Ok(None) => files.set_check(unit, now() + catalog::IDLE).await,
+                Ok(None) => files.set_check(unit, None, now() + catalog::IDLE).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = result {

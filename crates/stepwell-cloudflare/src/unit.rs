@@ -12,7 +12,7 @@ use stepwell_host::response::Response as Answer;
 use stepwell_host::{ApiError, Call, Endpoint};
 use stepwell_protocol::{ErrorCode, RUN_TOKEN_HEADER};
 use stepwell_sqlite::schema::{self, Kind};
-use stepwell_sqlite::{Stored, identity, transact, transact_absent};
+use stepwell_sqlite::{Stored, identity, incarnation, transact, transact_absent};
 use worker::durable::ScheduledTime;
 use worker::{Env, Request, Response, State};
 
@@ -28,6 +28,8 @@ const RETRY: Millis = 60_000;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Woken {
     pub exists: bool,
+    /// Nothing for a pool.
+    pub incarnation: Option<Millis>,
     pub wake_at: Option<Millis>,
 }
 
@@ -245,11 +247,15 @@ impl<U: Hosted> Host<U> {
         let id = self.read(|db| identity(db, U::KIND))?.flatten();
         let mut woken = Woken {
             exists: id.is_some(),
+            incarnation: None,
             wake_at: None,
         };
         if let Some(id) = id {
             let wake_at = || self.read(|db| U::wake_at(db)).map(Option::flatten);
             woken.wake_at = wake_at()?;
+            if U::KIND == UnitKind::Graph {
+                woken.incarnation = self.read(incarnation)?.flatten();
+            }
             if woken
                 .wake_at
                 .is_some_and(|at| at < now() - stepwell_sqlite::catalog::GRACE)

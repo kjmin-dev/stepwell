@@ -297,6 +297,11 @@ async fn requests_are_checked() {
     );
     let error = client.graph("g").await.unwrap_err();
     assert!(error.is(&ErrorCode::NotFound));
+    // The list shows a graph as soon as its submission is confirmed, and never a refused one.
+    client.submit("h", &wide(1, "work")).await.unwrap();
+    let list = server.admin().graphs(None).await.unwrap().graphs;
+    let list: Vec<&str> = list.iter().map(|entry| entry.graph.as_str()).collect();
+    assert_eq!(list, ["h"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
