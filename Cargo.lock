@@ -138,6 +138,9 @@ version = "0.0.0"
 [[package]]
 name = "stepwell-sim"
 version = "0.0.0"
+dependencies = [
+ "stepwell-core",
+]
 
 [[package]]
 name = "stepwell-sqlite"

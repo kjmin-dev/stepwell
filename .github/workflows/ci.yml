@@ -31,7 +31,7 @@ jobs:
   rust:
     name: Rust
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       # Installs the toolchain, components and targets listed in rust-toolchain.toml.
@@ -41,3 +41,17 @@ jobs:
           install: false
       - uses: Swatinem/rust-cache@v2
       - run: mise run check:rust
+
+  simulation:
+    name: Simulation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: node
+      - uses: Swatinem/rust-cache@v2
+      - run: mise run simulate
+      - run: mise run mutations

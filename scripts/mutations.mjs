@@ -1,0 +1,69 @@
+// Puts one deliberate error at a time into a copy of the core and checks that the simulator or a
+// unit test notices it. docs/testing.md#testing-the-tests explains why.
+import { spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const graph = "crates/stepwell-core/src/graph";
+const pool = "crates/stepwell-core/src/pool.rs";
+const errors = [
+  ["ignore last_slot", `${graph}/attempt.rs`, "if offer.slot <= last_slot {", "if false {"],
+  ["release the slot of a superseded attempt at once", `${graph}/machine.rs`, "self.work.slot_mut(&pool, slot).wake_at = Some(lease);", "let _ = lease; self.release(&pool, slot, Outcome::Lost);"],
+  ["admit a second executor", `${graph}/attempt.rs`, "if attempt.executor.as_ref() != Some(&caller.executor) {\n                    return Err(Reject::new(\n                        Code::AlreadyStarted", "if false {\n                    return Err(Reject::new(\n                        Code::AlreadyStarted"],
+  ["store a follow-up without a timer", `${graph}/machine.rs`, "row.deps_left = 0;\n                    row.wake_at = Some(now);", "row.deps_left = 0;"],
+  ["apply a report with an old number", pool, "Some(known) if known.seq >= report.seq => {", "Some(known) if known.seq == i64::MAX => {"],
+  ["reuse a result without comparing hashes", `${graph}/machine.rs`, "if hash == inputs => {", "if hash == inputs || true => {"],
+  ["keep result_hash after a rerun", `${graph}/amend.rs`, "if forget {", "if false && forget {"],
+  ["accept a result of an older generation", `${graph}/attempt.rs`, "let same_generation = attempt.generation == task.generation;", "let same_generation = true;"],
+  ["count generations from 1 for each task", `${graph}/amend.rs`, "task.generation = revision;", "let _ = revision; task.generation += 1;"],
+  ["accept a grant of any age", `${graph}/attempt.rs`, "if active && in_time {", "if active || in_time {"],
+  ["ignore the incarnation in the pool", pool, "Some(known) if known.incarnation > sender => return,", ""],
+  ["forget that a graph waits after a retry", `${graph}/machine.rs`, "row.ready_at.get_or_insert(now);\n        let pool = row.pool_id.clone();\n        self.touch_now(&pool);", "row.ready_at.get_or_insert(now);"],
+  ["count an attempt that nobody started", `${graph}/attempt.rs`, "self.release(&pool, slot, Outcome::Unused);\n            self.become_ready(no);", "self.release(&pool, slot, Outcome::Unused);\n            self.work.task_mut(no).tries += 1;\n            self.become_ready(no);"],
+  ["keep released slots during a recovery", `${graph}/work.rs`, "self.first.push(Change::DeleteAllSlots);", ""],
+  ["grant more than the limit", pool, "PoolState::Open => pool.working.saturating_sub(used),", "PoolState::Open => (pool.working + 1).saturating_sub(used),"],
+  ["let every new owner go first", pool, "let turn = row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);", "let turn = -row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);"],
+];
+
+const root = join(import.meta.dirname, "..");
+const copy = mkdtempSync(join(tmpdir(), "stepwell-mutations-"));
+const target = process.env.CARGO_TARGET_DIR ?? join(root, "target", "mutations");
+const run = (args) =>
+  spawnSync("cargo", args, { cwd: copy, env: { ...process.env, CARGO_TARGET_DIR: target }, encoding: "utf8" });
+let missed = 0;
+try {
+  for (const part of ["crates", "examples", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]) {
+    if (existsSync(join(root, part))) cpSync(join(root, part), join(copy, part), { recursive: true });
+  }
+  const unchanged = run(["run", "--release", "--quiet", "-p", "stepwell-sim", "--", "--runs", "20000"]);
+  if (unchanged.status !== 0) {
+    console.log(`the simulator fails without any deliberate error:\n${unchanged.stderr}${unchanged.stdout}`);
+    process.exitCode = 1;
+    errors.length = 0;
+  }
+  for (const [name, file, before, after] of errors) {
+    const path = join(copy, file);
+    const original = readFileSync(path, "utf8");
+    if (original.split(before).length !== 2) {
+      console.log(`OUTDATED  ${name}: the text to replace does not occur exactly once in ${file}`);
+      missed += 1;
+      continue;
+    }
+    writeFileSync(path, original.replace(before, () => after));
+    const build = run(["build", "--release", "--quiet", "-p", "stepwell-sim"]);
+    if (build.status !== 0) {
+      console.log(`INVALID   ${name}:\n${build.stderr}`);
+      missed += 1;
+    } else {
+      const simulation = run(["run", "--release", "--quiet", "-p", "stepwell-sim", "--", "--runs", "20000"]);
+      const found = simulation.status !== 0 ? "simulation" : run(["test", "--quiet", "-p", "stepwell-core"]).status !== 0 ? "unit test" : null;
+      console.log(`${found ? "found" : "MISSED"}     ${name}${found ? ` (${found})` : ""}`);
+      missed += found ? 0 : 1;
+    }
+    writeFileSync(path, original);
+  }
+} finally {
+  rmSync(copy, { recursive: true, force: true });
+}
+if (missed > 0) process.exitCode = 1;

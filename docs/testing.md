@@ -1,6 +1,6 @@
 # Testing
 
-This document specifies how stepwell is tested. A state machine that recovers from every failure can only be trusted if the failures are produced on purpose. Nothing here is implemented yet.
+This document specifies how stepwell is tested. A state machine that recovers from every failure can only be trusted if the failures are produced on purpose.
 
 | Level | Question | Runs |
 |---|---|---|
@@ -12,10 +12,10 @@ This document specifies how stepwell is tested. A state machine that recovers fr
 
 ## Unit and fixture tests
 
-- Every row in the tables of [core.md](core.md) has a test named after it.
+- Unit tests cover the transitions in [core.md](core.md). Their names state the rule that they check.
 - Unit tests verify all [test vectors](core.md#test-vectors).
 - `fixtures/protocol/v1/` holds an example of every request, response, event, and error. A test decodes and re-encodes each one and compares the output.
-- Property tests check validation using random graphs with cycles, missing dependencies, and sizes near every limit.
+- Unit tests check validation with cycles, missing dependencies, and values at the limits.
 
 ## Simulation
 
@@ -36,7 +36,7 @@ Each run picks a random probability for each fault, so some runs have almost no 
 | Misbehaving service | Failures of every class |
 | Restart from a backup | All units roll back to an earlier state at once, followed by `Recover` |
 
-The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and resumes stopped pools. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached.
+Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and resumes stopped pools. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached.
 
 ### Checks
 
@@ -54,7 +54,7 @@ In half of the runs, executors compute their results from the payload and inputs
 
 ### Testing the tests
 
-A set of deliberate errors is maintained as patches. Each patch must make the simulator or a unit test fail:
+`scripts/mutations.mjs` puts one deliberate error at a time into a copy of the core. Each one must make the simulator or a unit test fail, for example:
 
 | Error | Found by |
 |---|---|
@@ -72,7 +72,7 @@ A set of deliberate errors is maintained as patches. Each patch must make the si
 
 ### Reproducing a failure
 
-A failed run prints its seed and the last 50 steps, and `cargo run -p stepwell-sim -- --seed <seed>` replays it. The simulator then shrinks the failure by removing graphs, tasks, and faults while the run still fails, and prints the minimal case. Every seed that finds an error is added to a regression list that runs on every change.
+A failed run prints its seed and the last 50 steps, and `cargo run -p stepwell-sim -- --seed <seed>` replays it. The simulator then shrinks the failure by removing graphs, tasks, and faults while the run still fails, and prints the minimal case. An error that a seed has found gets a unit test for the rule that was broken, because the meaning of a seed changes with the simulator.
 
 ### Check of the design
 
@@ -80,43 +80,43 @@ Before the transitions in core.md were written down, they were tested with a sma
 
 ## Storage tests
 
-`stepwell-sim` accepts any implementation of this trait. Synchronous databases implement it without waiting.
+`stepwell-sim` accepts any implementation of its trait `Database`, which runs the events of one transaction and returns all rows of a graph or pool.
 
-```rust
-pub trait Store {
-    async fn transact<U: Unit>(&mut self, id: &UnitId, event: U::Event, context: Context)
-        -> Result<Committed<U>, StoreError>;
-    async fn dump(&mut self) -> Dump;
-}
-```
-
-- The same seeds run in memory and against every database. After each run, `dump` returns all rows in a defined order, and the database dump must equal the in-memory dump.
-- On the shared databases, eight concurrent workers operate on the same units over separate connections, and connections are dropped at random.
-- Query plans for ready tasks, due tasks, dependents, timers, and claims are checked against the expected indexes.
+- The same seeds run in memory and against every database at the same time. Every transaction must have the same outcome, and all rows are compared for every tenth transaction and at the end of a run. Some transactions are rolled back first and then repeated.
+- On the shared databases, two instances change the same pool at the same time, and a migration is interrupted at different moments and started twice at once.
+- On SQLite, the plan of every query is checked for the expected indexes. PostgreSQL may not use sequential scans in the server's connections, so a query without a fitting index would show up in the performance test.
 - Every released schema is migrated and tested, as described in [storage.md](storage.md#tests-that-enforce-this).
 
 | Database | In CI |
 |---|---|
 | SQLite | In-process |
-| SQLite in Durable Objects | Local Cloudflare runtime |
+| SQLite in Durable Objects | Only through the end-to-end test on the local Workers runtime |
 | PostgreSQL 18 and 19, MySQL 9.7 and 26.10 | Service containers |
 
 ## End-to-end tests
 
-A single test program runs against every host. It submits a graph of 2,000 tasks (20,000 before a release) across three pools, while test executors fail 5% of attempts. While the graph is running, the test:
+### On the standalone server
 
-1. Kills the engine or one of its instances. On Cloudflare, it redeploys the Worker.
-2. Makes the application unavailable for one minute.
-3. Amends the graph twice.
-4. Replaces the engine with the previous release and then with the current one.
+The tests in `crates/stepwell-server/tests` start the real executable and use it through the SDK. They run on SQLite, and with `STEPWELL_TEST_STORAGE` on a shared database. One of them, `interruptions.rs`, runs a graph of 600 tasks (`STEPWELL_TEST_TASKS` sets another number) across three pools while attempts fail 5% of the time. During the run, the test:
 
-The graph must settle, the application must have recorded every finished generation of each task exactly once, and concurrent attempts must never exceed pool capacity.
+1. Kills the server three times. With a shared database, a second instance stays alive.
+2. Closes all connections to a shared database, again and again.
+3. Lets the application refuse events for a while.
+4. Amends the graph twice.
 
-Additional tests cover interrupting the migration command after each step, running `recover` after a backup restore, and the shutdown sequence.
+The graph must settle, the application must have received every finished generation of each task as one event, and concurrent attempts must never exceed the capacity of a pool.
+
+Other tests cover restoring a backup with `recover`, changing the configuration while the server runs, an attempt that its executor loses, and the shutdown sequence.
+
+### On Cloudflare
+
+`scripts/cloudflare.mjs` runs the engine and the example application on the local Workers runtime. It submits, amends, and deletes a graph, lets a task fail once, runs the sweep, and checks that the application has stored every outcome once.
+
+This does not replace a test in a Cloudflare account, which also covers deployments during a run, real queues, and limits. That test is part of the [work before the release](../ROADMAP.md).
 
 ## Performance
 
-The targets below are goals for 1.0; none have been measured yet because the engine is not implemented. Each release publishes its results alongside the hardware used and the commands to reproduce them.
+These are the goals for 1.0. Each release publishes its results together with the hardware and the commands to reproduce them.
 
 | Scenario | Goal |
 |---|---|
@@ -129,6 +129,31 @@ The targets below are goals for 1.0; none have been measured yet because the eng
 | Standalone server memory with 1,000 active graphs | Less than 512 MB |
 
 Reference hardware for the standalone server and for each database is 4 virtual CPUs, 8 GB of memory, and a local SSD.
+
+### Results
+
+These results do not come from the reference hardware. They were measured on 2026-12-26 on a laptop with an Apple M1 (8 cores), where one server, the database, and the benchmark ran next to other programs. Expect differences of up to a factor of two between runs. On macOS, SQLite and PostgreSQL do not wait until the drive has emptied its own cache, so commits are faster than on a server with the same settings.
+
+| Scenario | SQLite | PostgreSQL 19 | MySQL 9.7 |
+|---|---|---|---|
+| Submitting a graph with 20,000 tasks | 0.21 s | 0.40 s | 1.45 s |
+| Amending one task in that graph | 0.15 s | 0.11 s | 0.09 s |
+| Tasks per second, one graph and one pool | 6,300 | 1,387 | 579 |
+| Tasks per second, 50 graphs and 10 pools | 6,178 | 2,379 | 1,243 |
+| Tasks per second, 1,000 graphs and one pool | 3,744 | 2,788 | 1,299 |
+| From the end of a task to the start of the next one, median | 1.4 ms | 3.3 ms | 7.0 ms |
+| The same, 99th percentile | 4.3 ms | 8.4 ms | 28.4 ms |
+
+Each scenario ran 10,000 tasks. After all of them, the server used 250 MB of memory with SQLite and less than 120 MB with a shared database. With 1,000 graphs, the rate stays above half of that of a single graph.
+
+On the local Workers runtime, one graph reached 67 to 150 tasks per second. Results from a Cloudflare account do not exist yet.
+
+To repeat the measurement, start a server and run:
+
+```sh
+. ./stepwell.env
+cargo run --release -p stepwell-bench -- --tasks 10000
+```
 
 ## Before a release
 

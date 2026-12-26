@@ -1,0 +1,358 @@
+//! The rules that have to hold after every step, and at the end of a run.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use stepwell_core::graph::TaskSpec;
+use stepwell_core::hash::{Hash, inputs_hash};
+use stepwell_core::memory::{GraphData, Memory};
+use stepwell_core::model::{AttemptState, Condition, GraphRow, GraphState, TaskState};
+use stepwell_core::{Name, UnitId};
+
+use crate::app::Feed;
+use crate::executor::{digest, output};
+use crate::world::World;
+
+/// Checks the rows of a graph.
+#[allow(clippy::too_many_lines, reason = "one check after the other")]
+pub(crate) fn graph(memory: &Memory, unit: &UnitId) -> Result<(), String> {
+    let Some(data) = memory.graphs.get(unit) else {
+        return Ok(());
+    };
+    let graph = data.graph.as_ref().ok_or("rows without a graph")?;
+    let mut open = 0;
+    let mut users = BTreeSet::new();
+    for task in data.tasks.values() {
+        let key = &task.task_key;
+        let state = task.state;
+        open += u32::from(!state.is_finished());
+        let unfinished = data
+            .deps(task.task_no)
+            .iter()
+            .filter(|dep| !dep.state.is_finished())
+            .count();
+        if state == TaskState::Blocked && task.deps_left as usize != unfinished {
+            return Err(format!(
+                "{key} waits for {}, but {unfinished} are open",
+                task.deps_left
+            ));
+        }
+        if state != TaskState::Blocked
+            && unfinished > 0
+            && graph.state != GraphState::Canceled
+            && graph.state != GraphState::Deleting
+        {
+            return Err(format!(
+                "{key} is {state} before its dependencies have finished"
+            ));
+        }
+        let is_resolved = state != TaskState::Blocked && state != TaskState::Canceled;
+        if is_resolved && state != TaskState::Skipped {
+            let deps = data.deps(task.task_no);
+            let deps = deps
+                .iter()
+                .map(|dep| (dep.key.as_str(), dep.state, dep.digest));
+            if task.inputs_hash != Some(inputs_hash(&task.spec_hash, deps)) {
+                return Err(format!("{key} is {state} with the hash of other inputs"));
+            }
+        }
+        let needs_timer = match state {
+            TaskState::Blocked => task.deps_left == 0,
+            TaskState::Granted | TaskState::Running | TaskState::RetryWait => true,
+            _ => false,
+        };
+        if needs_timer != task.wake_at.is_some() {
+            return Err(format!(
+                "{key} is {state} with the timer {:?}",
+                task.wake_at
+            ));
+        }
+        let expected = match state {
+            TaskState::Granted => AttemptState::Granted,
+            TaskState::Running => AttemptState::Running,
+            _ => continue,
+        };
+        let attempt = task
+            .last_attempt
+            .and_then(|no| data.attempts.get(&(task.task_no, no)))
+            .ok_or_else(|| format!("{key} is {state} without an attempt"))?;
+        let slot = data.slots.get(&(attempt.pool_id.clone(), attempt.slot_no));
+        if attempt.state != expected || attempt.generation != task.generation {
+            return Err(format!(
+                "{key} is {state}, but its attempt is {}",
+                attempt.state
+            ));
+        }
+        if slot.is_none_or(|slot| slot.released_seq.is_some()) {
+            return Err(format!("{key} is {state} without a slot"));
+        }
+        users.insert((attempt.pool_id.clone(), attempt.slot_no));
+    }
+    if open != graph.open_tasks {
+        return Err(format!(
+            "open_tasks is {}, but {open} tasks are open",
+            graph.open_tasks
+        ));
+    }
+    let live = data
+        .attempts
+        .values()
+        .filter(|attempt| matches!(attempt.state, AttemptState::Granted | AttemptState::Running));
+    if live.count() != users.len() {
+        return Err("an attempt is active, but not the current one".into());
+    }
+    for ((pool, no), slot) in &data.slots {
+        let used = users.contains(&(pool.clone(), *no));
+        if slot.released_seq.is_none() && used == slot.wake_at.is_some() {
+            return Err(format!(
+                "slot {pool}/{no}: used {used}, timer {:?}",
+                slot.wake_at
+            ));
+        }
+    }
+    for link in data.links.values() {
+        if link.acked_seq < link.seq && link.wake_at.is_none() {
+            return Err(format!("the report for {} has no timer", link.pool_id));
+        }
+        if link.acked_seq > link.seq {
+            return Err(format!(
+                "{} confirmed a report that was never sent",
+                link.pool_id
+            ));
+        }
+    }
+    let expected = graph.acked_seq + 1..graph.next_seq;
+    if !data.events.keys().copied().eq(expected.clone()) {
+        return Err(format!(
+            "the events are {:?}, not {expected:?}",
+            data.events.keys()
+        ));
+    }
+    let has_events = !data.events.is_empty() && graph.state != GraphState::Deleting;
+    if has_events && graph.feed_wake_at.is_none() {
+        return Err("events wait without a timer".into());
+    }
+    Ok(())
+}
+
+/// Checks the rows of a pool.
+pub(crate) fn pool(memory: &Memory, unit: &UnitId) -> Result<(), String> {
+    let Some(data) = memory.pools.get(unit) else {
+        return Ok(());
+    };
+    let pool = data.pool.as_ref().ok_or("rows without a pool")?;
+    for (no, slot) in &data.slots {
+        if slot.offered != slot.wake_at.is_some() {
+            return Err(format!(
+                "slot {no}: offered {}, timer {:?}",
+                slot.offered, slot.wake_at
+            ));
+        }
+        if !data.graphs.contains_key(&slot.graph_id) {
+            return Err(format!("slot {no} belongs to an unknown graph"));
+        }
+    }
+    if pool.working > pool.capacity {
+        return Err(format!(
+            "the limit is {} of {}",
+            pool.working, pool.capacity
+        ));
+    }
+    let owners: BTreeSet<&Name> = data.demand.values().map(|row| &row.owner).collect();
+    if !owners.iter().copied().eq(data.turns.keys()) {
+        return Err("the turns do not belong to the waiting owners".into());
+    }
+    let turns: BTreeSet<i64> = data.turns.values().copied().collect();
+    if turns.len() != data.turns.len() {
+        return Err("two owners have the same turn".into());
+    }
+    Ok(())
+}
+
+/// Whether nothing is left to do.
+pub(crate) fn is_quiet(world: &mut World<'_>) -> bool {
+    if !world.app.is_idle() || !world.executors.are_idle() {
+        return false;
+    }
+    let memory = world.store.memory();
+    let graphs = memory.graphs.values().all(|data| {
+        data.graph.as_ref().is_some_and(|graph| {
+            matches!(graph.state, GraphState::Settled | GraphState::Canceled)
+                && graph.acked_seq == graph.last_seq()
+        }) && data.slots.is_empty()
+            && data.links.values().all(|link| link.acked_seq == link.seq)
+    });
+    graphs
+        && memory
+            .pools
+            .values()
+            .all(|data| data.slots.is_empty() && data.demand.is_empty())
+}
+
+/// Checks that the run came to rest, that every outcome was announced, and that amended graphs
+/// equal new ones.
+pub(crate) fn at_the_end(world: &mut World<'_>) -> Result<(), String> {
+    if !is_quiet(world) {
+        return Err(format!("the run does not come to rest: {}", summary(world)));
+    }
+    let graphs: Vec<_> = world
+        .store
+        .memory()
+        .graphs
+        .iter()
+        .map(|(id, data)| (id.clone(), data.clone()))
+        .collect();
+    for (unit, data) in graphs {
+        let Some(row) = &data.graph else { continue };
+        let feed = feed(world, row);
+        if row.state == GraphState::Settled && feed.settled != Some(row.revision) {
+            return Err(format!(
+                "{unit}: revision {} settled, but the last event names {:?}",
+                row.revision, feed.settled
+            ));
+        }
+        for task in data.tasks.values() {
+            let expected = match task.state {
+                TaskState::Canceled => None,
+                state => Some(format!("task.{state}")),
+            };
+            let seen = feed.outcomes.get(&(task.task_key.clone(), task.generation));
+            if seen != expected.as_ref() {
+                return Err(format!(
+                    "{unit}: {} is {} in generation {}, but the event was {seen:?}",
+                    task.task_key, task.state, task.generation
+                ));
+            }
+        }
+        if world.config.exact && row.state == GraphState::Settled {
+            let want = world.app.graphs.iter().find(|graph| graph.id == unit.name);
+            let want = want.map_or_default(|graph| graph.want.clone());
+            compare(&data, &want).map_err(|message| format!("{unit}: {message}"))?;
+            world.count("compared");
+        }
+    }
+    Ok(())
+}
+
+/// Everything that the application knows about a graph. After a restore, the feed starts again
+/// under a new incarnation, and the application recognizes generations that it already has.
+fn feed(world: &World<'_>, row: &GraphRow) -> Feed {
+    let (id, incarnation) = (&row.graph_id, row.incarnation);
+    if !world.config.restore {
+        return world
+            .app
+            .feeds
+            .get(&(id.clone(), incarnation))
+            .cloned()
+            .unwrap_or_default();
+    }
+    let mut all = Feed::default();
+    for ((graph, incarnation), feed) in &world.app.feeds {
+        // Earlier incarnations belong to another graph with the same ID.
+        if graph == id && *incarnation >= row.created_at {
+            all.outcomes.extend(feed.outcomes.clone());
+            all.settled = feed.settled.or(all.settled);
+        }
+    }
+    all
+}
+
+/// Compares a graph with the outcome that a new graph with the same definition has.
+fn compare(data: &GraphData, want: &BTreeMap<Name, TaskSpec>) -> Result<(), String> {
+    type Outcome = (TaskState, Option<(String, Hash)>);
+    fn evaluate(
+        key: &Name,
+        want: &BTreeMap<Name, TaskSpec>,
+        known: &mut BTreeMap<Name, Outcome>,
+    ) -> Outcome {
+        if let Some(outcome) = known.get(key) {
+            return outcome.clone();
+        }
+        let spec = &want[key];
+        let mut after = spec.after.clone();
+        after.sort_by(|a, b| a.key.cmp(&b.key));
+        let inputs: Vec<_> = after
+            .iter()
+            .map(|dep| {
+                let (state, result) = evaluate(&dep.key, want, known);
+                (dep, state, result.map(|(_, digest)| digest))
+            })
+            .collect();
+        let skipped = inputs.iter().any(|(dep, state, _)| {
+            dep.on == Condition::Succeeded && *state != TaskState::Succeeded
+        });
+        let outcome = if skipped {
+            (TaskState::Skipped, None)
+        } else if &*spec.kind == "bad" {
+            (TaskState::Failed, None)
+        } else {
+            let payload = String::from_utf8_lossy(&spec.payload).into_owned();
+            let inputs: Vec<_> = inputs
+                .into_iter()
+                .map(|(dep, state, digest)| (dep.key.clone(), state, digest))
+                .collect();
+            let text = output(&spec.kind, &payload, &inputs);
+            let digest = digest(&spec.kind, &text);
+            (TaskState::Succeeded, Some((text, digest)))
+        };
+        known.insert(key.clone(), outcome.clone());
+        outcome
+    }
+    if data.tasks.len() != want.len() {
+        return Err(format!(
+            "it has {} tasks instead of {}",
+            data.tasks.len(),
+            want.len()
+        ));
+    }
+    let mut known = BTreeMap::new();
+    for (key, spec) in want {
+        let (state, result) = evaluate(key, want, &mut known);
+        let task = data.task(key).ok_or_else(|| format!("{key} is missing"))?;
+        let stored = data.bodies[&task.task_no].result.as_ref();
+        let stored = stored.map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+        let equal = task.state == state
+            && result.is_none_or(|(text, digest)| {
+                // A reused result of the kind `const` can come from other inputs.
+                task.result_digest == Some(digest)
+                    && (&*spec.kind == "const" || stored.as_ref() == Some(&text))
+            });
+        if !equal {
+            return Err(format!(
+                "{key} is {} with {stored:?}, but in a new graph it is {state}",
+                task.state
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn summary(world: &mut World<'_>) -> String {
+    let idle = world.app.is_idle();
+    let mut parts = vec![format!("application idle: {idle}")];
+    let memory = world.store.memory();
+    for (id, data) in &memory.graphs {
+        let Some(graph) = &data.graph else { continue };
+        let tasks: Vec<String> = data
+            .tasks
+            .values()
+            .map(|t| format!("{}={}", t.task_key, t.state))
+            .collect();
+        parts.push(format!(
+            "{} {} events {}/{} slots {:?} links {:?} [{}]",
+            id.name,
+            graph.state,
+            graph.acked_seq,
+            graph.last_seq(),
+            data.slots.values(),
+            data.links.values(),
+            tasks.join(" "),
+        ));
+    }
+    for (id, data) in &memory.pools {
+        parts.push(format!(
+            "{} {:?} slots {:?}",
+            id.name, data.pool, data.slots
+        ));
+    }
+    parts.join("\n    ")
+}

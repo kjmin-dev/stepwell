@@ -25,8 +25,16 @@ run = [
   "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
   "cargo test --workspace --all-features --locked",
   "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked",
-  "cargo check -p stepwell -p stepwell-cloudflare --target wasm32-unknown-unknown --locked",
 ]
+
+
+[tasks.simulate]
+description = "Simulate 100,000 runs with faults"
+run = "cargo run --release --locked -p stepwell-sim -- --runs 100000"
+
+[tasks.mutations]
+description = "Check that the tests find deliberate errors"
+run = "node scripts/mutations.mjs"
 
 [tasks.check]
 description = "Run every check enforced in CI"

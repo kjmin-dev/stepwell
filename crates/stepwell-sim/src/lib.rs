@@ -1,7 +1,84 @@
 //! Fault-injecting simulator for stepwell.
 //!
-//! Will drive the state machines in `stepwell-core` with a seeded schedule of duplicated, lost,
-//! delayed and reordered messages, host crashes and cancellations, and check the invariants in
-//! `docs/design.md` after every step.
+//! It drives the state machines in `stepwell-core` with a seeded schedule of lost, repeated,
+//! delayed and reordered messages, crashes, amendments, cancellations and deletions, and checks
+//! the invariants in `docs/design.md` after every step. `docs/testing.md` is the specification.
 //!
-//! **Status:** design stage. This crate contains no code yet.
+//! A run is determined completely by its [`Config`], which is derived from a seed.
+
+mod app;
+mod check;
+mod config;
+mod executor;
+mod rng;
+mod store;
+mod world;
+
+pub use config::{Config, Faults};
+pub use store::{Database, Shadow, Store};
+pub use world::{Failure, Stats, run, run_on};
+
+/// Everything that must happen at least once in a sufficiently long series of runs. A check that
+/// is never reached proves nothing.
+pub const COVERAGE: &[&str] = &[
+    "amended",
+    "batch",
+    "canceled",
+    "claimed: already_started",
+    "compared",
+    "deleted",
+    "ended: lost",
+    "ended: operator",
+    "ended: permanent",
+    "ended: succeeded",
+    "ended: throttled",
+    "ended: transient",
+    "ended: unavailable",
+    "ended: unused",
+    "expired slot",
+    "fault: crash",
+    "fault: delayed",
+    "fault: executor died",
+    "fault: lost",
+    "fault: repeated",
+    "fault: rollback",
+    "fault: timer lost",
+    "finished: canceled",
+    "finished: failed",
+    "finished: skipped",
+    "finished: succeeded",
+    "gone",
+    "late success",
+    "over: heartbeat",
+    "over: start",
+    "pool: open",
+    "pool: probing",
+    "pool: stopped",
+    "pool: tripped",
+    "push failed",
+    "refused: attempt_over",
+    "refused: graph_canceled",
+    "refused: superseded",
+    "refused: task_finished",
+    "replayed",
+    "restored",
+    "reused",
+    "settled",
+    "submitted",
+    "throttled",
+];
+
+/// Smaller configurations that still fail, starting with the given one.
+pub fn shrink(config: &Config) -> Config {
+    let mut best = config.clone();
+    loop {
+        let next = best
+            .smaller()
+            .into_iter()
+            .find(|candidate| run(candidate).is_err());
+        match next {
+            Some(smaller) => best = smaller,
+            None => return best,
+        }
+    }
+}
