@@ -747,7 +747,7 @@ async fn run_sweep(engine: Arc<Engine>, files: Arc<Files>) {
     }
 }
 
-/// Offers claimed attempts again, and closes files that are not used.
+/// Offers claimed attempts again, and closes or shrinks databases that are not used.
 async fn repeat_offers(engine: Arc<Engine>, files: Arc<Files>) {
     let mut seconds = 0u32;
     while !engine.is_stopping() {
@@ -757,7 +757,7 @@ async fn repeat_offers(engine: Arc<Engine>, files: Arc<Files>) {
         if seconds.is_multiple_of(10) {
             let files = files.clone();
             // Closing a database writes its log back.
-            let _ = tokio::task::spawn_blocking(move || files.close_idle()).await;
+            let _ = tokio::task::spawn_blocking(move || files.tidy(now())).await;
         }
     }
 }

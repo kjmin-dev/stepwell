@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
 
@@ -27,6 +27,8 @@ use super::{Machine, Result, StorageError, context, now};
 
 /// Time after which an unused database is closed.
 const IDLE: Millis = 60_000;
+/// Time after which an unused database frees memory, or is closed if its timer comes much later.
+const REST: Millis = 5_000;
 /// Transactions that run at the same time. Most of their time is spent on waiting for the disk.
 const PARALLEL: usize = 64;
 
@@ -48,6 +50,10 @@ impl From<stepwell_sqlite::Error<rusqlite::Error>> for StorageError {
 struct Open {
     database: Mutex<Option<Connection>>,
     used_at: AtomicI64,
+    /// The next timer after the last transaction, or 0 if there was none since the start.
+    wake_at: AtomicI64,
+    /// Whether it has freed its memory after the last use.
+    is_resting: AtomicBool,
 }
 
 type Apply = Box<dyn FnOnce(&Connection) -> Result<()> + Send>;
@@ -224,9 +230,12 @@ impl Files {
             Arc::new(Open {
                 database: Mutex::new(None),
                 used_at: AtomicI64::new(0),
+                wake_at: AtomicI64::new(0),
+                is_resting: AtomicBool::new(false),
             })
         });
         slot.used_at.store(now(), Ordering::Relaxed);
+        slot.is_resting.store(false, Ordering::Relaxed);
         let slot = slot.clone();
         drop(open);
         if let Some((id, slot)) = oldest {
@@ -263,7 +272,16 @@ impl Files {
         create: bool,
         run: impl FnOnce(&mut Connection) -> Result<T>,
     ) -> Result<Option<T>> {
-        let slot = self.slot(id);
+        self.with_slot(&self.slot(id), id, create, run)
+    }
+
+    fn with_slot<T>(
+        &self,
+        slot: &Open,
+        id: &UnitId,
+        create: bool,
+        run: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<Option<T>> {
         let mut database = lock(&slot.database);
         let mut is_new = false;
         if database.is_none() {
@@ -337,11 +355,14 @@ impl Files {
             let context = context(now(), token_key);
             // Events for a unit without rows are answered without creating a file.
             let absent = (!create).then(|| events.clone());
-            let result = files.with(&id, create, |database| {
+            let slot = files.slot(&id);
+            let result = files.with_slot(&slot, &id, create, |database| {
                 let transaction =
                     database.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let committed = transact(&*transaction, id.clone(), events, context)?;
                 transaction.commit()?;
+                let wake_at = committed.wake_at.unwrap_or(Millis::MAX);
+                slot.wake_at.store(wake_at, Ordering::Relaxed);
                 Ok(committed)
             })?;
             match (result, absent) {
@@ -442,19 +463,28 @@ impl Files {
         .await
     }
 
-    /// Closes databases that nobody has used for a while.
-    pub fn close_idle(&self) {
-        let limit = now() - IDLE;
-        let is_idle = |slot: &Arc<Open>| {
-            Arc::strong_count(slot) == 1 && slot.used_at.load(Ordering::Relaxed) <= limit
+    /// Closes databases that will not be needed soon, and frees memory of others that rest.
+    pub fn tidy(&self, now: Millis) {
+        let resting = |slot: &Arc<Open>| {
+            let time = now - slot.used_at.load(Ordering::Relaxed);
+            Arc::strong_count(slot) == 1 && time >= REST
         };
-        let idle: Vec<_> = lock(&self.open)
+        let resting: Vec<_> = lock(&self.open)
             .iter()
-            .filter(|(_, slot)| is_idle(slot))
+            .filter(|(_, slot)| resting(slot))
             .map(|(id, slot)| (id.clone(), slot.clone()))
             .collect();
-        for (id, slot) in idle {
-            self.close_unused(&id, &slot);
+        for (id, slot) in resting {
+            let is_idle = now - slot.used_at.load(Ordering::Relaxed) >= IDLE;
+            if is_idle || slot.wake_at.load(Ordering::Relaxed) >= now + IDLE {
+                self.close_unused(&id, &slot);
+            } else if !slot.is_resting.swap(true, Ordering::Relaxed)
+                && let Some(database) = &*lock(&slot.database)
+            {
+                // Half of the memory belongs to compiled statements, and most of the rest to pages.
+                database.flush_prepared_statement_cache();
+                let _ = database.execute_batch("PRAGMA shrink_memory");
+            }
         }
     }
 
@@ -659,5 +689,67 @@ impl Files {
             let _ = writer.join();
         }
         lock(&self.open).clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stepwell_core::graph::{Event, Submission, TaskSpec};
+
+    use super::*;
+
+    fn name(text: &str) -> Name {
+        Name::new(text).unwrap()
+    }
+
+    /// Submits a graph with this number of tasks.
+    async fn submit(files: &Arc<Files>, id: &UnitId, tasks: usize) {
+        let task = |number| TaskSpec {
+            key: name(&format!("t{number}")),
+            kind: name("k"),
+            pool: name("p"),
+            class: 0,
+            max_tries: 1,
+            max_attempts: 1,
+            after: Vec::new(),
+            payload: (*b"1").into(),
+            known: None,
+        };
+        let submission = Submission {
+            owner: name("o"),
+            sink: None,
+            retain_ms: 86_400_000,
+            tasks: (0..tasks).map(task).collect(),
+        };
+        let events = vec![Event::Submit(submission)];
+        files
+            .transact::<Graph>(id.clone(), events, 1)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_database_is_closed_as_soon_as_its_timer_is_far_away() {
+        let directory = std::env::temp_dir().join(format!("stepwell-tidy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let files = Files::open(&directory, 8).unwrap();
+        let [active, settled] = ["active", "settled"].map(|id| UnitId::graph(name("n"), name(id)));
+        // The first one repeats its report soon. The second one has no tasks, so it has settled.
+        submit(&files, &active, 1).await;
+        submit(&files, &settled, 0).await;
+        let is_open = |id: &UnitId| lock(&files.open).contains_key(id);
+        files.tidy(now());
+        assert!(is_open(&active) && is_open(&settled));
+        files.tidy(now() + REST);
+        assert!(is_open(&active) && !is_open(&settled));
+        // Both can still be used.
+        for id in [&active, &settled] {
+            assert!(files.wake(id.clone()).await.unwrap().is_some());
+        }
+        submit(&files, &active, 1).await;
+        files.tidy(now() + IDLE);
+        assert!(!is_open(&active));
+        files.close();
+        let _ = fs::remove_dir_all(&directory);
     }
 }
