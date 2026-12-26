@@ -283,9 +283,12 @@ impl Graph {
     }
 
     pub(super) fn complete(&mut self, caller: &Caller, report: Report) -> Reply {
+        let is_success = matches!(report, Report::Succeeded { .. });
         let result = self.completed(caller, report);
-        // The dependents of this task were loaded together with the attempt.
-        self.unblock_finished();
+        if is_success && let Some(task) = self.work.task_no(&caller.task) {
+            // Its dependents were loaded together with the attempt.
+            self.unblock_loaded(task);
+        }
         match result {
             Ok(completed) => Reply::Completed(completed),
             Err(reject) => Reply::Rejected(reject),

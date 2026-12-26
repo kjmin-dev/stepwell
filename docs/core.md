@@ -14,6 +14,7 @@ pub trait Unit {
 
     fn new(id: UnitId, events: Vec<Self::Event>, context: Context) -> Self;
     fn step(&mut self, rows: Self::Rows) -> Step<Self>;
+    fn last_commands(&mut self, rows: Self::Rows) -> Vec<Self::Command>;
 }
 
 pub struct Context {
@@ -26,12 +27,15 @@ pub struct Context {
 pub enum Step<U: Unit> {
     /// Store the changes in this order, then read the rows and call `step` with them.
     Load { changes: Vec<U::Change>, loads: Vec<U::Load> },
-    /// Store the changes, commit, answer the callers, and carry out the commands.
-    Commit { changes: Vec<U::Change>, commands: Vec<U::Command>, replies: Vec<U::Reply>, notes: Vec<U::Note> },
+    /// Store the changes, read the rows, commit, and call `last_commands` with the rows.
+    /// Then answer the callers, and carry out all commands.
+    Commit { changes: Vec<U::Change>, loads: Vec<U::Load>, commands: Vec<U::Command>, replies: Vec<U::Reply>, notes: Vec<U::Note> },
 }
 ```
 
 The host opens a transaction, creates the state machine with one or more events, and calls `step` until it returns `Commit`. The first call gets no rows. If anything fails before the commit, the host rolls back and starts again with the same events.
+
+The rows of `Commit` are only needed for the contents of messages: the numbers of waiting tasks for a report, and older events for a push. Everything that is stored, such as the time at which the message is repeated, is known before. A host with a networked database can therefore send the changes, the queries, and the commit together.
 
 A `Load` is an enum with one variant for each row set in [What each event loads](storage.md#what-each-event-loads), and a `Change` names one row and the columns that change. Neither contains SQL. A `Note` says what happened, for logs and metrics.
 
@@ -55,6 +59,8 @@ An event often affects rows that were not loaded, such as the dependents of a fi
 3. **Settle** runs once.
 4. **Report** runs once for each pool that needs a report now, so the report matches the rows that are about to be committed.
 5. **Push** adds the next events for the sink if the feed is due.
+
+The rows of the graph and its pool links often change several times on the way. They are stored once, with the commit, because no load reads them again.
 
 ### Commands
 

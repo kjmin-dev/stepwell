@@ -79,11 +79,13 @@ pub fn transact<U: Unit, D: Data<U>>(
             }
             Step::Commit {
                 changes,
-                commands,
+                loads,
+                mut commands,
                 replies,
                 notes,
             } => {
                 data.write(changes);
+                commands.extend(unit.last_commands(data.load(&loads)));
                 return Committed {
                     commands,
                     replies,

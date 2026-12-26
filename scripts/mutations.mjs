@@ -26,6 +26,8 @@ const errors = [
   ["resolve a task before its dependency is stored", `${graph}/work.rs`, "let is_blocked = cell.row.state == TaskState::Blocked;", "let is_blocked = true;"],
   ["count generations from 1 for each task", `${graph}/amend.rs`, "task.generation = revision;", "let _ = revision; task.generation += 1;"],
   ["accept a grant of any age", `${graph}/attempt.rs`, "if active && in_time {", "if active || in_time {"],
+  ["forget the dependents of a task that fails", `${graph}/attempt.rs`, "if is_success && let Some(task) = self.work.task_no(&caller.task) {", "if let Some(task) = self.work.task_no(&caller.task) {"],
+  ["send a report without a timer", `${graph}/machine.rs`, "self.work.link_mut(pool).wake_at = Some(now + REPORT_REPEAT);", "let _ = (pool, now + REPORT_REPEAT);"],
   ["ignore the incarnation in the pool", pool, "Some(known) if known.incarnation > sender => return,", ""],
   ["forget that a graph waits after a retry", `${graph}/machine.rs`, "row.ready_at.get_or_insert(now);\n        let pool = row.pool_id.clone();\n        self.touch_now(&pool);", "row.ready_at.get_or_insert(now);"],
   ["count an attempt that nobody started", `${graph}/attempt.rs`, "self.work.delete_attempt(no, number);\n            self.become_ready(no);", "self.work.delete_attempt(no, number);\n            self.work.task_mut(no).tries += 1;\n            self.become_ready(no);"],

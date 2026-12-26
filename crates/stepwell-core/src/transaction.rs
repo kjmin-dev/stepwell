@@ -104,10 +104,15 @@ pub enum Step<U: Unit> {
         /// Rows to read. They must reflect the changes.
         loads: Vec<U::Load>,
     },
-    /// Store the changes, commit, answer the callers, and carry out the commands.
+    /// Store the changes, read the rows, commit, and pass the rows to [`Unit::last_commands`]. Then answer
+    /// the callers, and carry out the commands of this step and of [`Unit::last_commands`].
+    ///
+    /// Nothing that is stored depends on these rows, so a host can send everything together.
     Commit {
         /// Rows to insert, update or delete.
         changes: Vec<U::Change>,
+        /// Rows to read before the commit. They must reflect the changes.
+        loads: Vec<U::Load>,
         /// Work for the host after the commit.
         commands: Vec<U::Command>,
         /// One reply for each event, in the order of the events.
@@ -120,7 +125,7 @@ pub enum Step<U: Unit> {
 /// A state machine that handles events in one transaction.
 ///
 /// The host creates it with one or more events and calls [`Unit::step`] until it returns
-/// [`Step::Commit`]. If anything fails before the commit, the host rolls back and starts again
+/// [`Step::Commit`], and then [`Unit::last_commands`]. If anything fails before the commit, the host rolls back and starts again
 /// with the same events.
 pub trait Unit: Sized + Send + Sync + 'static {
     /// An incoming message or timer.
@@ -143,4 +148,7 @@ pub trait Unit: Sized + Send + Sync + 'static {
 
     /// Continues with the rows of the last [`Step::Load`]. The first call gets no rows.
     fn step(&mut self, rows: Self::Rows) -> Step<Self>;
+
+    /// Builds the commands that need the rows of [`Step::Commit`].
+    fn last_commands(&mut self, rows: Self::Rows) -> Vec<Self::Command>;
 }

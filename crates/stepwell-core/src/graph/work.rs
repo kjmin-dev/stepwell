@@ -344,10 +344,15 @@ impl Work {
     /// Takes the changes since the last call, grouped by kind. The `unsettled` tasks that are still
     /// blocked change again in this transaction, so their state is not taken yet. A task that is
     /// not blocked any more is always taken, because its dependents read its state from storage.
-    pub fn flush(&mut self, unsettled: &BTreeSet<u32>) -> Vec<Change> {
+    ///
+    /// Most events change the graph and its links several times, and no load reads them again. They
+    /// are taken when the transaction ends.
+    pub fn flush(&mut self, unsettled: &BTreeSet<u32>, is_last: bool) -> Vec<Change> {
         let mut out = Vec::new();
         let mut graph_update = None;
-        if let Some(cell) = &mut self.graph {
+        if let Some(cell) = &mut self.graph
+            && (is_last || cell.dirty == Dirty::New)
+        {
             match std::mem::replace(&mut cell.dirty, Dirty::No) {
                 Dirty::No => {}
                 Dirty::New => out.push(Change::InsertGraph(cell.row.clone())),
@@ -411,7 +416,7 @@ impl Work {
                 }
             }
         }
-        for cell in self.links.values_mut() {
+        for cell in self.links.values_mut().filter(|_| is_last) {
             if std::mem::replace(&mut cell.dirty, Dirty::No) != Dirty::No {
                 out.push(Change::PutLink(cell.row.clone()));
             }

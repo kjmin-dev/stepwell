@@ -1669,3 +1669,106 @@ fn a_dependent_that_reuses_its_result_is_written_once() {
     assert_eq!(writes, [1, 2, 3]);
     assert_eq!(bench.state("t1"), TaskState::Succeeded);
 }
+
+/// Handles an event. Returns the loads of each step and all changes.
+fn trace(bench: &mut Bench, event: Event) -> (Vec<Vec<Load>>, Vec<Change>) {
+    let id = UnitId::graph(name("n"), name("g"));
+    let mut unit = Graph::new(id, vec![event], Context::new(bench.now, 7, 1));
+    let mut rows = Rows::default();
+    let (mut steps, mut all) = (Vec::new(), Vec::new());
+    loop {
+        let (changes, loads, is_last) = match unit.step(rows) {
+            Step::Load { changes, loads } => (changes, loads, false),
+            Step::Commit { changes, loads, .. } => (changes, loads, true),
+        };
+        all.extend(changes.iter().cloned());
+        bench.data.write(changes);
+        rows = bench.data.load(&loads);
+        steps.push(loads);
+        if is_last {
+            unit.last_commands(rows);
+            return (steps, all);
+        }
+    }
+}
+
+#[test]
+fn the_graph_and_its_links_are_written_once() {
+    let next = |no: u32| (format!("t{no}"), Condition::Succeeded);
+    let mut tasks = vec![spec("t0", &[])];
+    tasks.extend((1..100).map(|no| {
+        let (key, on) = next(no - 1);
+        spec(&format!("t{no}"), &[(&key, on)])
+    }));
+    for report in [success("1"), failure(Outcome::Permanent)] {
+        let mut bench = Bench::new(tasks.clone());
+        let attempt = bench.begin("t0");
+        let (_, changes) = trace(&mut bench, Event::Complete(caller("t0", attempt), report));
+        let links = changes.iter().filter(|c| matches!(c, Change::PutLink(_)));
+        let graphs = changes
+            .iter()
+            .filter(|c| matches!(c, Change::UpdateGraph(_)));
+        assert_eq!((links.count(), graphs.count()), (1, 1));
+    }
+}
+
+#[test]
+fn a_report_is_built_from_rows_that_are_read_with_the_commit() {
+    let mut bench = Bench::new(vec![spec("a", &[]), spec("b", &[]), spec("c", &[])]);
+    let attempt = bench.begin("a");
+    let event = Event::Complete(caller("a", attempt), success("1"));
+    let (steps, _) = trace(&mut bench, event);
+    let [first, last] = &steps[..] else {
+        panic!("{steps:?}")
+    };
+    assert!(matches!(first[..], [Load::Graph, Load::Attempt { .. }]));
+    // The sink is still busy with the events before.
+    assert!(matches!(last[..], [Load::Reports { .. }]), "{last:?}");
+}
+
+#[test]
+fn only_a_success_reads_the_dependents_at_once() {
+    let mut bench = Bench::new(vec![
+        spec("a", &[]),
+        spec("b", &[("a", Condition::Succeeded)]),
+    ]);
+    let attempt = bench.begin("a");
+    for (report, expected) in [
+        (WAIT, false),
+        (failure(Outcome::Transient), false),
+        (success("1"), true),
+    ] {
+        let mut copy = Bench {
+            data: bench.data.clone(),
+            ..bench
+        };
+        let event = Event::Complete(caller("a", attempt), report);
+        let (steps, _) = trace(&mut copy, event);
+        let is_read = |load: &Load| {
+            let at_once = matches!(load, Load::Attempt { dependents, .. } if *dependents);
+            at_once || matches!(load, Load::Dependents(_))
+        };
+        assert_eq!(steps.iter().flatten().any(is_read), expected);
+    }
+}
+
+#[test]
+fn a_final_failure_and_a_success_in_one_transaction_reach_their_dependents() {
+    let mut bench = Bench::new(vec![
+        spec("a", &[]),
+        spec("b", &[]),
+        spec("after-a", &[("a", Condition::Settled)]),
+        spec("after-b", &[("b", Condition::Succeeded)]),
+    ]);
+    let (a, b) = (bench.begin("a"), bench.begin("b"));
+    let committed = bench.run_together(vec![
+        Event::Complete(caller("a", a), failure(Outcome::Permanent)),
+        Event::Complete(caller("b", b), success("1")),
+    ]);
+    assert_eq!(
+        committed.replies,
+        [Reply::Completed(Ok(())), Reply::Completed(Ok(()))]
+    );
+    assert_eq!(bench.state("after-a"), TaskState::Ready);
+    assert_eq!(bench.state("after-b"), TaskState::Ready);
+}

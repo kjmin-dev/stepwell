@@ -1,13 +1,13 @@
 //! Reading and writing the rows of a pool.
 
-use stepwell_core::Name;
 use stepwell_core::columns::tables::{demand, owner_turn, pool_class, pool_graph, pool_slot};
 use stepwell_core::model::{DemandRow, PoolGraphRow, PoolRow, PoolSlotRow};
 use stepwell_core::pool::{Change, Command, Load, Pool, Rows};
+use stepwell_core::{Millis, Name};
 
 use crate::batch::{Query, Write, Writes};
-use crate::database::{Machine, Parent, pools};
-use crate::statement::{Int, Select, Texts, statements};
+use crate::database::{Machine, Parent, Wake, pools};
+use crate::statement::{Int, Texts, statements};
 use crate::tables::{
     DELETE_CLASS, DELETE_DEMAND, DELETE_POOL_GRAPH, DELETE_POOL_SLOT, DELETE_TURN, INSERT_POOL,
     PUT_CLASS, PUT_DEMAND, PUT_POOL_GRAPH, PUT_POOL_SLOT, PUT_TURN, UPDATE_POOL,
@@ -17,16 +17,10 @@ type Graph = (pool_graph::graph_id, PoolGraphRow);
 
 statements! { ALL;
     POOL: Int => PoolRow = "SELECT {columns} FROM pool WHERE pool_no = $1";
-    /// Stores the time of the next timer, together with `WAKE_SELF`.
-    WAKE: Int => () =
-        "UPDATE pool SET wake_at = (SELECT min(at) FROM ( \
-         SELECT min(wake_at) AS at FROM pool_slot WHERE pool_no = $1 \
-         UNION ALL SELECT min(expires_at) FROM pool_slot WHERE pool_no = $1) w) \
-         WHERE pool_no = $1";
-    WAKE_SELF: Int => () =
-        "UPDATE pool SET wake_at = nullif(least( \
-         coalesce(wake_at, 9223372036854775807), coalesce(state_until, 9223372036854775807), \
-         coalesce(recover_at, 9223372036854775807)), 9223372036854775807) WHERE pool_no = $1";
+    /// Stores the time of the next timer. The highest number stands for none.
+    WAKE: (Int, Int) => () =
+        "UPDATE pool SET wake_at = nullif($2, 9223372036854775807) \
+         WHERE pool_no = $1 AND coalesce(wake_at, 9223372036854775807) <> $2";
     CLASSES: Int => (pool_class::class, pool_class::reserved) =
         "SELECT {columns} FROM pool_class WHERE pool_no = $1";
     DEMAND: Int => ((demand::graph_id, demand::class), DemandRow) =
@@ -68,7 +62,12 @@ pub(crate) fn queries(no: i64, graphs: Option<&[Name]>) -> Vec<Query<'_, Rows>> 
 
 impl Machine for Pool {
     const PARENT: &'static Parent = &pools::PARENT;
-    const WAKE: [&'static Select<Int, ()>; 2] = [&WAKE, &WAKE_SELF];
+
+    fn wake(&self, no: i64) -> Wake {
+        // All slots were loaded, so the pool knows the time already.
+        let at = self.next_timer();
+        Wake::Known(at, WAKE.with((no, at.unwrap_or(Millis::MAX))))
+    }
 
     fn queries(no: i64, loads: &[Load]) -> Vec<Query<'_, Rows>> {
         loads
