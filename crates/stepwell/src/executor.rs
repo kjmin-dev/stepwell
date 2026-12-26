@@ -21,8 +21,13 @@ use crate::{Attempt, Client, Error, Failure, MaybeSend, MaybeSync, Success, Tran
 /// Time that a handler has to finish after its attempt was canceled. An attempt that reaches a time
 /// limit is canceled this much earlier, so that the handler has ended when the slot is free.
 const GRACE: Duration = Duration::from_secs(5);
-/// Time for which a report is repeated.
-const REPORT_FOR: Duration = Duration::from_mins(10);
+/// Time for which a report is repeated. After an interruption, the engine gives each attempt
+/// another lease, so a finished result is still accepted then. A Worker cannot run that long.
+const REPORT_FOR: Duration = if cfg!(target_arch = "wasm32") {
+    Duration::from_mins(10)
+} else {
+    Duration::from_hours(1)
+};
 /// Time for which saving a checkpoint is repeated. The lease ends the attempt if this takes longer.
 const SAVE_FOR: Duration = Duration::from_mins(5);
 /// Time for which the start of an attempt is repeated. If the engine has started it although no

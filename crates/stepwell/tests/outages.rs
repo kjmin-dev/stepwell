@@ -536,6 +536,23 @@ async fn reports_are_repeated_less_often_after_the_lease() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_result_outlives_an_outage_of_almost_an_hour() {
+    let outage = |end| {
+        let end = seconds(end);
+        reports_after(1, move |now| {
+            (seconds(1)..end).contains(&now).then_some(Answer::Refused)
+        })
+    };
+    let (processed, reports) = outage(3_500).await;
+    assert_eq!(processed, Processed::Reported { accepted: true });
+    // The new lease lasts for a minute after the engine is back.
+    let last = reports.last().unwrap();
+    assert!(*last < seconds(3_500 + 60), "{last:?}");
+    let (processed, _) = outage(4_000).await;
+    assert_eq!(processed, Processed::Unreachable);
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_the_engine_can_refuse_a_request_of_an_attempt() {
     for status in [400, 403, 404, 408] {
         let outcome = outcome(1, 3_600, move |now, _| {
