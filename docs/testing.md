@@ -74,6 +74,8 @@ In half of the runs, executors compute their results from the payload and inputs
 | Keep `result_hash` after a `rerun` | Simulation |
 | Accept a result of an older generation | Simulation |
 | Extend a lease beyond the deadline of its attempt | Simulation |
+| Let the timer of a running task come after its lease | Simulation |
+| Forget to store a task that is resolved later | Simulation |
 | Count generations from 1 for each task | Simulation |
 | Ignore the limit of an owner | Simulation |
 | Let an owner at its limit block the others | Simulation |

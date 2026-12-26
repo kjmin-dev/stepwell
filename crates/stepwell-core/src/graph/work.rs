@@ -45,6 +45,8 @@ pub(super) struct Work {
     graph: Option<Cell<GraphRow>>,
     tasks: BTreeMap<u32, Cell<TaskRow>>,
     by_key: HashMap<Name, u32>,
+    /// The stored `wake_at` of each known task.
+    timers: HashMap<u32, Option<Millis>>,
     attempts: BTreeMap<(u32, u32), Cell<AttemptRow>>,
     slots: BTreeMap<(Name, i64), Cell<GraphSlotRow>>,
     links: BTreeMap<Name, Cell<LinkRow>>,
@@ -75,6 +77,7 @@ impl Work {
         }
         for row in rows.tasks.drain(..) {
             self.by_key.insert(row.task_key.clone(), row.task_no);
+            self.timers.entry(row.task_no).or_insert(row.wake_at);
             self.tasks
                 .entry(row.task_no)
                 .or_insert_with(|| Cell::clean(row));
@@ -174,6 +177,7 @@ impl Work {
     pub fn delete_task(&mut self, no: u32) {
         if let Some(cell) = self.tasks.remove(&no) {
             self.by_key.remove(&cell.row.task_key);
+            self.timers.remove(&no);
         }
         self.attempts.retain(|(task, _), _| *task != no);
         self.first.push(Change::DeleteTask(no));
@@ -337,8 +341,9 @@ impl Work {
         };
     }
 
-    /// Takes the changes since the last call, grouped by kind.
-    pub fn flush(&mut self) -> Vec<Change> {
+    /// Takes the changes since the last call, grouped by kind. The state of the `unsettled` tasks
+    /// changes again in this transaction, so it is not taken yet.
+    pub fn flush(&mut self, unsettled: &BTreeSet<u32>) -> Vec<Change> {
         let mut out = Vec::new();
         let mut graph_update = None;
         if let Some(cell) = &mut self.graph {
@@ -351,11 +356,20 @@ impl Work {
         out.append(&mut self.first);
         let mut updates = [const { Vec::new() }; 3];
         for (no, cell) in &mut self.tasks {
+            if cell.dirty == Dirty::State && unsettled.contains(no) {
+                continue;
+            }
             let row = &cell.row;
-            match std::mem::replace(&mut cell.dirty, Dirty::No) {
+            let dirty = std::mem::replace(&mut cell.dirty, Dirty::No);
+            let timer =
+                dirty != Dirty::No && self.timers.insert(*no, row.wake_at) != Some(row.wake_at);
+            match dirty {
                 Dirty::No => {}
                 Dirty::Counter => updates[2].push(Change::UpdateDepsLeft(*no, row.deps_left)),
-                Dirty::State => updates[1].push(Change::UpdateTask(row.clone())),
+                Dirty::State => {
+                    let row = row.clone();
+                    updates[1].push(Change::UpdateTask { row, timer });
+                }
                 Dirty::Spec => updates[0].push(Change::UpdateTaskSpec(row.clone())),
                 Dirty::New => {
                     let payload = self

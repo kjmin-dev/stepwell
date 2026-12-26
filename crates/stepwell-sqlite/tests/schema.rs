@@ -1,9 +1,9 @@
 //! Opening and migrating databases, and the plans of frequent queries.
 #![cfg(feature = "rusqlite")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, StatementStatus};
 use stepwell_core::graph::{Caller, Graph, Load};
 use stepwell_core::model::TaskState;
 use stepwell_core::pool::{self, Pool};
@@ -171,7 +171,7 @@ fn frequent_queries_search_an_index() {
     for query in queries {
         stepwell_sqlite::view(&db, &query).unwrap();
     }
-    // These tables have at most one row for each pool, slot or graph.
+    // These tables have at most one row for each pool, slot, graph, or class.
     let small = [
         "SCAN graph",
         "SCAN pool_link",
@@ -181,6 +181,7 @@ fn frequent_queries_search_an_index() {
         // The rows of one page.
         "SCAN c <-",
         "SCAN k <-",
+        "SCAN found",
     ];
     for plan in db
         .plans
@@ -197,6 +198,66 @@ fn frequent_queries_search_an_index() {
         let is_used = db.plans.borrow().iter().any(|plan| plan.contains(index));
         assert!(is_used, "{index} is not used");
     }
+}
+
+/// Counts the steps of the virtual machine of SQLite, which grow with the rows that are read.
+struct Steps {
+    db: Connection,
+    steps: Cell<i32>,
+}
+
+impl stepwell_sqlite::Connection for Steps {
+    type Error = rusqlite::Error;
+
+    fn execute(&self, sql: &str, params: &[Value<'_>]) -> rusqlite::Result<()> {
+        stepwell_sqlite::Connection::execute(&self.db, sql, params)
+    }
+
+    fn query(
+        &self,
+        sql: &str,
+        params: &[Value<'_>],
+        each: &mut dyn FnMut(&dyn Row),
+    ) -> rusqlite::Result<()> {
+        stepwell_sqlite::Connection::query(&self.db, sql, params, each)?;
+        let steps = self
+            .db
+            .prepare_cached(sql)?
+            .get_status(StatementStatus::VmStep);
+        self.steps.set(self.steps.get() + steps);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_report_reads_only_as_many_ready_tasks_as_it_counts() {
+    let steps = |tasks: u32| {
+        let db = Connection::open_in_memory().unwrap();
+        schema::open(&db, Kind::Graph).unwrap();
+        // Classes 2, 5, and 9 in the pool, and others in other pools.
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+             INSERT INTO task SELECT i, 't' || i, 'k', CASE i % 5 WHEN 0 THEN 'a' WHEN 1 THEN 'z' \
+             ELSE 'p' END, CASE i % 5 WHEN 2 THEN 2 WHEN 3 THEN 5 WHEN 4 THEN 9 ELSE 0 END, \
+             5, 50, x'01', 1, 1, 0, 0, 0, NULL, 1, NULL, NULL, NULL, NULL FROM n",
+            [tasks],
+        )
+        .unwrap();
+        let db = Steps {
+            db,
+            steps: Cell::new(0),
+        };
+        let pool = Name::new("p").unwrap();
+        let load = Load::Reports {
+            pools: vec![pool.clone(), Name::new("none").unwrap()],
+            cap: 10,
+        };
+        let rows = Graph::load(&db, &[load]).unwrap();
+        let expected = [2, 5, 9].map(|class| (pool.clone(), class, 10));
+        assert_eq!(rows.ready_counts, expected);
+        db.steps.get()
+    };
+    assert_eq!(steps(100), steps(20_000));
 }
 
 #[test]

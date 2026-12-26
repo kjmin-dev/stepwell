@@ -374,8 +374,13 @@ impl Data<Graph> for GraphData {
                     let old = self.tasks.insert(no, row);
                     assert!(old.is_none(), "task {no} exists");
                 }
-                Change::UpdateTaskSpec(row) | Change::UpdateTask(row) => {
+                Change::UpdateTaskSpec(row) => {
                     self.tasks.insert(row.task_no, row);
+                }
+                Change::UpdateTask { row, timer } => {
+                    let old = self.tasks.insert(row.task_no, row.clone());
+                    let is_same = old.is_some_and(|old| old.wake_at == row.wake_at);
+                    assert!(timer || is_same, "the timer of {} is lost", row.task_no);
                 }
                 Change::SetPayload(no, payload) => {
                     self.bodies.get_mut(&no).expect("the task exists").payload = payload;

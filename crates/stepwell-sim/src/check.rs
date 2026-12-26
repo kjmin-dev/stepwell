@@ -119,6 +119,11 @@ pub(crate) fn graph(memory: &Memory, unit: &UnitId) -> Result<(), String> {
         {
             return Err(format!("the lease of {key} is longer than its attempt"));
         }
+        if task.wake_at.is_some_and(|at| at > attempt.lease_until) {
+            return Err(format!(
+                "the timer of {key} comes after the end of its lease"
+            ));
+        }
         users.insert((attempt.pool_id.clone(), attempt.slot_no));
     }
     if open != graph.open_tasks {

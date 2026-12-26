@@ -1263,3 +1263,83 @@ fn a_graph_reuses_results_before_it_is_canceled_or_deleted() {
         assert_eq!(together.data.events, separate.data.events);
     }
 }
+
+/// The changes of a transaction that write a task, and whether they move its timer.
+fn task_writes(bench: &mut Bench, event: Event) -> Vec<(u32, bool)> {
+    let id = UnitId::graph(name("n"), name("g"));
+    let mut unit = Graph::new(id, vec![event], Context::new(bench.now, 7, 1));
+    let mut rows = Rows::default();
+    let mut writes = Vec::new();
+    loop {
+        let step = unit.step(rows);
+        let (changes, loads) = match step {
+            Step::Load { changes, loads } => (changes, Some(loads)),
+            Step::Commit { changes, .. } => (changes, None),
+        };
+        writes.extend(changes.iter().filter_map(|change| match change {
+            Change::UpdateTask { row, timer } => Some((row.task_no, *timer)),
+            _ => None,
+        }));
+        bench.data.write(changes);
+        match loads {
+            Some(loads) => rows = bench.data.load(&loads),
+            None => return writes,
+        }
+    }
+}
+
+#[test]
+fn heartbeats_do_not_move_the_timer() {
+    let mut bench = Bench::new(vec![spec("a", &[])]);
+    let attempt = bench.grant();
+    let wake_at = |bench: &Bench| bench.data.task("a").unwrap().wake_at.unwrap() - NOW;
+    assert_eq!(wake_at(&bench), 30_000);
+    let start = Event::Start(caller("a", attempt));
+    assert_eq!(task_writes(&mut bench, start), [(1, false)]);
+    assert_eq!(wake_at(&bench), 30_000);
+    // The timer comes too early once and then looks at the end of the lease.
+    bench.now = NOW + 30_000;
+    assert_eq!(task_writes(&mut bench, Event::Timer), [(1, true)]);
+    assert_eq!(wake_at(&bench), LEASE);
+    for beat in [60_000, 120_000, 170_000] {
+        bench.now = NOW + beat;
+        let heartbeat = Event::Heartbeat(caller("a", attempt), None);
+        assert_eq!(task_writes(&mut bench, heartbeat), []);
+    }
+    bench.now = NOW + LEASE;
+    assert_eq!(task_writes(&mut bench, Event::Timer), [(1, true)]);
+    assert_eq!(wake_at(&bench), 170_000 + LEASE);
+    bench.now = NOW + 170_000 + LEASE;
+    bench.run(Event::Timer);
+    assert_eq!(bench.attempt("a", attempt), AttemptState::Lost);
+}
+
+#[test]
+fn an_attempt_that_is_shorter_than_the_start_window_moves_the_timer() {
+    let mut bench = Bench::new(vec![spec("a", &[])]);
+    bench.limit = 5_000;
+    bench.begin("a");
+    assert_eq!(bench.data.task("a").unwrap().wake_at, Some(NOW + 5_000));
+}
+
+#[test]
+fn a_dependent_that_becomes_ready_is_written_once() {
+    let succeeded = Condition::Succeeded;
+    let mut bench = Bench::new(vec![spec("a", &[]), spec("b", &[("a", succeeded)])]);
+    let attempt = bench.begin("a");
+    let report = Event::Complete(caller("a", attempt), success("1"));
+    assert_eq!(task_writes(&mut bench, report), [(1, true), (2, false)]);
+    assert_eq!(bench.state("b"), TaskState::Ready);
+}
+
+#[test]
+fn a_dependent_that_reuses_its_result_is_written_once() {
+    let (mut bench, attempt) = large_results(2);
+    let report = Event::Complete(caller("a", attempt), success("1"));
+    let writes: Vec<u32> = task_writes(&mut bench, report)
+        .iter()
+        .map(|(no, _)| *no)
+        .collect();
+    assert_eq!(writes, [1, 2, 3]);
+    assert_eq!(bench.state("t1"), TaskState::Succeeded);
+}
