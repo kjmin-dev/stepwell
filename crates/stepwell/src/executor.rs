@@ -15,7 +15,7 @@ use stepwell_protocol::{
 };
 
 use crate::attempt::Signal;
-use crate::client::{encode, random};
+use crate::client::{encode, random, random_part};
 use crate::{Attempt, Client, Error, Failure, MaybeSend, MaybeSync, Success, Transport};
 
 /// Time that a handler has to finish after its attempt was canceled. An attempt that reaches a time
@@ -27,6 +27,12 @@ const REPORT_FOR: Duration = Duration::from_mins(10);
 const SAVE_FOR: Duration = Duration::from_mins(5);
 /// Time for which the start of an attempt is repeated.
 const START_FOR: Duration = Duration::from_secs(20);
+/// Longest time for the answer to a heartbeat.
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Shortest pause after a heartbeat that failed. The longest one is twice as long.
+const HEARTBEAT_RETRY: Duration = Duration::from_secs(1);
+/// Bytes of a result that the engine accepts.
+const MAX_RESULT: usize = 64 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -117,12 +123,12 @@ impl<T: Transport> Session<T> {
         Ok(serde_json::from_slice(&response.body)?)
     }
 
-    async fn heartbeat(&self, retry_for: Duration) -> Result<Lease, Error> {
+    async fn heartbeat(&self, timeout: Duration) -> Result<Lease, Error> {
         let mut request =
             self.client
                 .request("POST", self.path("heartbeat"), Some(&self.body()))?;
-        request.timeout = Duration::from_secs(10);
-        let response = self.client.send(request, retry_for).await?;
+        request.timeout = timeout;
+        let response = self.client.send_once(request).await?;
         Ok(serde_json::from_slice(&response.body)?)
     }
 
@@ -420,6 +426,13 @@ impl<T: Transport> Executor<T> {
             );
         }
         let outcome = match result {
+            // Even the refusal of a large body can get lost, and the work would run again.
+            Ok(Success { result, .. }) if result.get().len() > MAX_RESULT => {
+                let size = result.get().len();
+                let message = format!("the result has {size} bytes; the limit is {MAX_RESULT}");
+                tracing::error!(?attempt, size, "the result is too large");
+                failed(&Failure::permanent(message))
+            }
             Ok(Success { result, digest }) => Outcome::Succeeded(Succeeded { result, digest }),
             Err(failure) => failed(&failure),
         };
@@ -459,6 +472,8 @@ fn failed(failure: &Failure) -> Outcome {
 /// Until when an executor may work, by its own clock.
 #[derive(Clone, Copy)]
 struct LeaseTimes {
+    /// When the last successful request was sent.
+    sent: Duration,
     lease_end: Duration,
     end: Duration,
 }
@@ -468,6 +483,7 @@ impl LeaseTimes {
     fn new(sent: Duration, lease_ms: i64, remaining_ms: i64) -> Self {
         let after = |ms: i64| sent + Duration::from_millis(u64::try_from(ms).unwrap_or(0));
         Self {
+            sent,
             lease_end: after(lease_ms),
             end: after(remaining_ms),
         }
@@ -497,32 +513,38 @@ async fn keep_alive<T: Transport>(
     let time_left =
         || (lock(lease).limit().saturating_sub(grace)).saturating_sub(transport.elapsed());
     let beat = async {
+        let mut next = lock(lease).sent + interval;
         loop {
+            let pause = next.saturating_sub(transport.elapsed());
+            transport.sleep(pause.min(time_left())).await;
+            let sent = transport.elapsed();
             let left = time_left();
             if left.is_zero() {
                 return "a time limit was reached";
             }
-            transport.sleep(interval.min(left)).await;
-            let sent = transport.elapsed();
-            let left = time_left();
-            if left.is_zero() {
+            if sent < next {
                 continue;
             }
-            // A request that hangs must not outlive the lease.
-            let request = pin!(session.heartbeat(left));
-            match select(request, pin!(transport.sleep(left))).await {
-                Either::Left((Ok(next), _)) => {
-                    *lock(lease) = LeaseTimes::new(sent, next.lease_ms, next.remaining_ms);
+            // A request that hangs must leave time for another one.
+            let timeout = HEARTBEAT_TIMEOUT.min(left / 2);
+            let request = pin!(session.heartbeat(timeout));
+            match select(request, pin!(transport.sleep(timeout))).await {
+                Either::Left((Ok(answer), _)) => {
+                    *lock(lease) = LeaseTimes::new(sent, answer.lease_ms, answer.remaining_ms);
+                    next = sent + interval;
+                    continue;
                 }
                 Either::Left((Err(error), _)) if error.is(&ErrorCode::AttemptOver) => {
                     return "the engine has ended it";
                 }
-                // The work goes on until the lease ends. Until then, the engine may answer again.
                 Either::Left((Err(error), _)) => {
                     tracing::warn!(%error, "a heartbeat has failed");
                 }
-                Either::Right(_) => {}
+                Either::Right(_) => tracing::warn!("a heartbeat was not answered in time"),
             }
+            // The work goes on until the lease ends. A longer pause, whoever asks for it, could
+            // miss the moment when the engine answers again.
+            next = transport.elapsed() + HEARTBEAT_RETRY + random_part(HEARTBEAT_RETRY);
         }
     };
     match select(pin!(beat), pin!(stop.wait())).await {
@@ -534,6 +556,7 @@ async fn keep_alive<T: Transport>(
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 mod run {
     use super::{Duration, Error, Executor, GRACE, Signal, Transport, pin};
+    use crate::client::IdlePause;
     use tokio::task::JoinSet;
 
     /// Longest time of one claim.
@@ -562,6 +585,8 @@ mod run {
             let (stop, stopping) = Signal::new();
             let mut running = JoinSet::new();
             let mut delay = Duration::from_millis(500);
+            let mut idle = IdlePause::new();
+            let transport = &self.0.client.0.transport;
             loop {
                 while let Some(result) = running.try_join_next() {
                     log_panic(result);
@@ -577,6 +602,7 @@ mod run {
                     }
                 }
                 let limit = u32::try_from(free.min(100)).unwrap_or(1);
+                let sent = transport.elapsed();
                 let claimed = tokio::select! {
                     claimed = self.0.client.claim(&self.0.route, limit, CLAIM) => claimed,
                     () = &mut shutdown => break,
@@ -585,6 +611,16 @@ mod run {
                     Ok(claimed) => {
                         is_accepted = true;
                         delay = Duration::from_millis(500);
+                        if claimed.attempts.is_empty() {
+                            let waited = transport.elapsed().saturating_sub(sent);
+                            let pause = idle.after(waited, CLAIM);
+                            tokio::select! {
+                                () = transport.sleep(pause) => {}
+                                () = &mut shutdown => break,
+                            }
+                            continue;
+                        }
+                        idle = IdlePause::new();
                         for message in claimed.attempts {
                             let (executor, stopping) = (self.clone(), stopping.clone());
                             running.spawn(async move {
@@ -618,5 +654,13 @@ mod run {
         if let Err(error) = result {
             tracing::error!(%error, "the handling of an attempt has failed");
         }
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod tests {
+    #[test]
+    fn the_limit_of_a_result_is_the_one_of_the_engine() {
+        assert_eq!(super::MAX_RESULT, stepwell_core::constants::MAX_PAYLOAD);
     }
 }

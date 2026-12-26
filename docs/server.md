@@ -125,7 +125,7 @@ If an instance crashes while it sends events to a sink, the events are sent agai
 
 ### Overload
 
-A request that exceeds `limits.requests` or waits more than 5 seconds for a database connection receives 503 with code `overloaded` and `Retry-After: 1`. When `limits.waiting_requests` is reached, further `claim` and `events` requests return immediately, as if `wait_ms` were 0.
+A request that exceeds `limits.requests` or waits more than 5 seconds for a database connection receives 503 with code `overloaded` and `Retry-After: 1`. When `limits.waiting_requests` is reached, further `claim` and `events` requests return immediately, as if `wait_ms` were 0. The SDK then pauses for up to 5 seconds between its requests.
 
 ## Health and shutdown
 

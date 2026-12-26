@@ -42,7 +42,9 @@ let amended = client
 ```
 
 - The client provides one method for each request in the [client API](protocol.md#client-api) and the [pool API](protocol.md#pool-api), and one for the [engine information](protocol.md#engine-information).
-- Requests that fail with a retryable error or a connection failure are retried for up to 60 seconds by default. Retrying is safe because all requests can be repeated.
+- Requests that fail with a retryable error or a connection failure are retried for up to 60 seconds by default, the last time at the end. Retrying is safe because all requests can be repeated.
+- The SDK follows `Retry-After` for up to 30 seconds. The engine never asks for more, but a proxy might, and a finished result must not be given up because of that.
+- A 413 without a body from the engine comes from a proxy with a lower limit. It is reported as `too_large`.
 - `Error` has the variants `Api` (with the code and details), `Transport`, `Decode`, and `Configuration`. `error.is(&ErrorCode::NotFound)` checks for a code. Unknown codes are kept as text.
 - A payload is serialized once when the task is created. Retries send the same bytes because the engine compares bytes.
 - `Pool` holds the settings of a pool: `max_attempt`, `reserve`, and `max_per_owner`, which keeps long tasks of one owner from occupying the whole pool.
@@ -58,7 +60,7 @@ for event in &batch.events {
 }
 ```
 
-`verify` checks the request's signature and age. `event.kind()` gives access to the fields of each type of event. For task events, `EventKey::of` returns the graph, task, and generation, forming the key for [processing an event once](protocol.md#processing-events-exactly-once). An application without a sink reads events with `Client::read_events`: `next()` waits for the next ones, and `ack()` acknowledges them.
+`verify` checks the request's signature and age. `event.kind()` gives access to the fields of each type of event. For task events, `EventKey::of` returns the graph, task, and generation, forming the key for [processing an event once](protocol.md#processing-events-exactly-once). An application without a sink reads events with `Client::read_events`: `next()` waits for the next ones, and `ack()` acknowledges them. If the engine answers without events and without waiting, because [too many requests wait already](server.md#overload), `next()` pauses before it asks again: about half a second at first and up to 5 seconds later.
 
 ## Executor
 
@@ -91,14 +93,14 @@ impl Handler for Render {
 For each message, the SDK:
 
 1. Generates a random `executor` value and calls `start`. If the attempt is over or was started elsewhere, it stops here.
-2. Runs the handler while sending heartbeats concurrently. Time limits are measured from the moment before each request is sent.
+2. Runs the handler while sending heartbeats concurrently. Time limits are measured from the moment before each request is sent. A heartbeat that fails is repeated after 1 to 2 seconds until the lease ends, whatever `Retry-After` says. Each one may take 10 seconds, but at most half of the time that is left, so a request that hangs leaves time for another one. An attempt therefore survives every outage that ends a few seconds before the handler has to stop.
 3. Cancels the attempt if a heartbeat returns `attempt_over`, or shortly before a time limit is reached: five seconds, or a tenth of the time if an attempt may run for less than 50 seconds. A handler that does not finish in this time is dropped, so it never works longer than its lease.
 4. Reports the outcome, retrying until acknowledged for up to 10 minutes. If the handler finishes even though the attempt was canceled, a success is still reported. Otherwise, the SDK reports why it has canceled the attempt: `timeout` if the attempt has run out of time, and `interrupted` if the executor stops or could not reach the engine.
 5. Converts a handler panic into a `transient` failure.
 
 Heartbeats are sent by the same Tokio task that runs the handler. A long computation therefore has to run on another thread, for example with `tokio::task::spawn_blocking`. Otherwise no heartbeat is sent, and the engine gives the attempt to another executor after 60 seconds.
 
-If the engine rejects a result, for example with `too_large`, the SDK reports a `permanent` failure instead.
+If the engine or a proxy rejects a result, for example with `too_large`, the SDK reports a `permanent` failure instead, because the work would only run again with the same end. A result above the [limit](protocol.md#limits) of 64 KiB is not sent at all.
 
 ### Running executors
 
@@ -113,7 +115,7 @@ Executor::new(client, "render-workers")
     .await?;
 ```
 
-- The loop claims at most as many attempts as it can start at once.
+- The loop claims at most as many attempts as it can start at once. A claim that returns attempts, or that has waited, is followed by the next one immediately. If the engine returns nothing without waiting, the loop pauses like `next()` [above](#events).
 - `run` and `run_until` return an error if the engine refuses the first claim, for example because the token has the wrong scope. Later errors are logged, and the loop tries again.
 - If an attempt's kind has no handler, the SDK logs an error without starting it, and the engine offers the attempt again. This allows new kinds to be introduced while older executors are still running.
 - After the shutdown signal arrives, no more attempts are claimed. Running attempts may finish within a configurable grace period, 60 seconds by default; any remaining attempts are canceled and reported as `interrupted`, so replacing executors costs no tries.
