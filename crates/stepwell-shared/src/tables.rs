@@ -222,7 +222,7 @@ table!(
     POOL,
     ["graph_id", "class"],
     2,
-    ["owner", "waiting", "since"]
+    ["owner", "waiting"]
 );
 table!(
     POOL_GRAPHS,

@@ -51,6 +51,7 @@ After each step, the simulator checks the [invariants](design.md#invariants) and
 - A `blocked` task without open dependencies has a `wake_at`, as does any unconfirmed pool link.
 - The number of executors actively working according to their own clocks never exceeds the highest capacity that the pool has had, because attempts that are already running may continue after a reduction. The simulator measures this directly on the simulated executors rather than deriving it from engine rows.
 - A pool grants no slots beyond its current limit. A `probing` pool at most doubles its trials, and only after all of them were held and a minute has passed. If it could add trials, it does so or has a timer.
+- No slot is granted to a graph while an older graph of the same owner waits in the same class.
 - No slot is granted to an owner beyond `max_per_owner`, and an `open` pool without reservations leaves a slot free only if no other owner is waiting.
 
 After some time, all faults stop. A simulated operator still resumes stopped pools. The run must then come to rest: all graphs settled or canceled, all events acknowledged, no slots in use, and no demand left. **A run that ends in any other way is a failure**, even if nothing remains scheduled. A passing run is worthless if its checks were never reached, so the simulator counts how often each kind of transition, fault, and comparison occurred, and CI fails if any of them never did.
@@ -80,6 +81,7 @@ In half of the runs, executors compute their results from the payload and inputs
 | Count generations from 1 for each task | Simulation |
 | Ignore the limit of an owner | Simulation |
 | Let an owner at its limit block the others | Simulation |
+| Serve the newest graph of an owner first | Simulation |
 | Add trials before the wait is over | Simulation |
 | Accept a grant of any age | Unit test |
 | Run a task again if its result is beyond `FOLLOW_UP_BYTES` | Unit test |

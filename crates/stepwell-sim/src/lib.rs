@@ -58,6 +58,7 @@ pub const COVERAGE: &[&str] = &[
     "lease: long",
     "lease: short",
     "more trials",
+    "older graph first",
     "opened by trials",
     "over: heartbeat",
     "over: start",

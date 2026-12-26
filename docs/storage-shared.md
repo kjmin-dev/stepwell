@@ -317,7 +317,6 @@ CREATE TABLE demand (
   class    smallint         NOT NULL,
   owner    text COLLATE "C" NOT NULL,
   waiting  integer          NOT NULL,
-  since    bigint           NOT NULL,
   PRIMARY KEY (pool_no, graph_id, class)
 );
 
@@ -554,7 +553,6 @@ CREATE TABLE demand (
   class    smallint     NOT NULL,
   owner    varchar(128) NOT NULL,
   waiting  int          NOT NULL,
-  since    bigint       NOT NULL,
   PRIMARY KEY (pool_no, graph_id, class)
 ) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
 

@@ -459,8 +459,6 @@ pub struct DemandRow {
     pub owner: Name,
     /// Number of waiting tasks.
     pub waiting: u32,
-    /// Since when the class has had waiting tasks.
-    pub since: Millis,
 }
 
 /// The last report of a graph that a pool has applied.

@@ -623,7 +623,7 @@ impl Shared {
         names.map_err(Error::Corrupt)
     }
 
-    /// All graphs or all pools of all namespaces.
+    /// All graphs or all pools of all namespaces, from the oldest to the newest.
     ///
     /// # Errors
     ///

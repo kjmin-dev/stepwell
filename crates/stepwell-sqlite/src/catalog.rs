@@ -225,6 +225,18 @@ pub fn all<C: Connection>(db: &C) -> Result<Vec<UnitId>, Error<C::Error>> {
     Ok(units.into_iter().map(|(unit, _)| unit).collect())
 }
 
+/// Every graph, from the oldest to the newest. Submissions that were only announced come first.
+///
+/// # Errors
+///
+/// Fails if a statement fails or a stored value is invalid.
+pub fn by_age<C: Connection>(db: &C) -> Result<Vec<UnitId>, Error<C::Error>> {
+    let sql = "SELECT namespace, graph_id, check_at FROM graph_entry \
+               ORDER BY incarnation, namespace, graph_id";
+    let units = read(db, sql, &[], unit(UnitKind::Graph))?;
+    Ok(units.into_iter().map(|(unit, _)| unit).collect())
+}
+
 /// Graphs of a namespace after the given ID, in the order of their IDs. Submissions that are only
 /// announced are not among them, because they may be refused.
 ///

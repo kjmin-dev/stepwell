@@ -273,6 +273,8 @@ A graph without a sink never pushes. `AckEvents` from the client has the same ef
 
 `Recover` runs once for each graph after a backup is restored. It sets the incarnation to `now`, marks every `granted` or `running` attempt as `lost`, makes the tasks of those attempts ready without counting a try, deletes all slots, and sets `seq = 1`, `acked_seq = 0`, and `last_slot = 0` in every `pool_link`, making each link due immediately. Unacknowledged events are pushed again under the new incarnation.
 
+The host recovers graphs from the oldest to the newest. Their new incarnations then have the same order, which decides [which graph of an owner](#allocate) gets a slot first. Graphs that are recovered in the same millisecond can change places.
+
 ## Pool
 
 ### Events
@@ -293,7 +295,7 @@ Every event ends with [Allocate](#allocate). Each graph that receives a new offe
 2. If `seq` is not higher than the stored value, change nothing. Still send the reply below, because the previous one may have been lost.
 3. For each released slot still recorded for this graph, delete the slot and apply its [outcome](#outcomes). Unknown slots were already handled.
 4. For each held slot, clear `offered` and `wake_at`. Delete slots of this graph that are neither offered nor held.
-5. Replace the graph's demand. `since` keeps its value while a class has waiting tasks and is set to `now` when waiting tasks appear.
+5. Replace the graph's demand.
 6. Run Allocate and reply with a grant for this graph.
 7. If the report is marked `closed`, delete all rows of the graph.
 
@@ -310,7 +312,7 @@ The pool's state determines how many slots may be handed out. `used` is the numb
 Then, for each class from 0 to 9:
 
 1. Compute the number of slots that must stay free: the sum of `max(0, reserved − used in that class)` across all more urgent classes. For the first trial of a `probing` pool, this number is 0.
-2. While more slots are free than must stay free, choose a graph. A graph qualifies if its waiting tasks in this class outnumber its open offers in this class, and if its owner has fewer than `max_per_owner` slots, whether offered or held, in all classes and graphs together. Take the owner with the lowest `turn`, then the graph with the oldest `since`, then the lowest graph ID in byte order.
+2. While more slots are free than must stay free, choose a graph. A graph qualifies if its waiting tasks in this class outnumber its open offers in this class, and if its owner has fewer than `max_per_owner` slots, whether offered or held, in all classes and graphs together. Take the owner with the lowest `turn`, then the graph with the lowest incarnation, which is the oldest one, then the lowest graph ID in byte order.
 3. Create a slot numbered `next_slot` with `offered = 1`, `wake_at = now + OFFER_REPEAT`, and `expires_at = now + START_WINDOW + max_attempt_ms + SLOT_MARGIN`. Set the owner's `turn` to `next_turn`, and increment `next_slot` and `next_turn`.
 
 `owner_turn` has one row per owner with waiting tasks. A newly waiting owner gets `next_turn`, placing it at the end of the line, and its row is deleted once it has no tasks waiting. New owners can therefore never delay an owner that is already waiting. An owner that has reached `max_per_owner` keeps its `turn` while it is passed over, so it is among the first to get a slot once it may have one again.

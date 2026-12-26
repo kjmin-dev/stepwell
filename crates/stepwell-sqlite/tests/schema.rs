@@ -304,6 +304,12 @@ fn the_catalog_finds_units_that_are_overdue() {
     assert_eq!(catalog::graphs(&db, "n", "", 10).unwrap(), [entry("a", 1)]);
     assert_eq!(catalog::pools(&db, "n", "", 10).unwrap(), [name("p")]);
     assert_eq!(catalog::all(&db).unwrap().len(), 2);
+    for (graph, incarnation) in [("d", 7), ("c", 9), ("b", 8)] {
+        catalog::put_graph(&db, "n", &entry(graph, incarnation), 1).unwrap();
+    }
+    let ages = catalog::by_age(&db).unwrap();
+    let ages: Vec<&str> = ages.iter().map(|unit| unit.name.as_str()).collect();
+    assert_eq!(ages, ["a", "d", "b", "c"]);
 }
 
 #[test]
@@ -313,7 +319,7 @@ fn a_pool_loads_only_the_graphs_that_matter() {
         .execute_batch(
             "INSERT INTO pool VALUES (1, 'n', 'p', 'r', 1, 1, 1000, NULL, 0, NULL, 0, NULL, NULL, 1, 1, 1);
              INSERT INTO pool_graph VALUES ('idle', 1, 1), ('sender', 1, 1), ('waits', 1, 1);
-             INSERT INTO demand VALUES ('waits', 0, 'o', 1, 1);",
+             INSERT INTO demand VALUES ('waits', 0, 'o', 1);",
         )
         .unwrap();
     let graphs = vec![Name::new("sender").unwrap()];

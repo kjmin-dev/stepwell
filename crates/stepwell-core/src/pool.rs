@@ -260,7 +260,7 @@ fn count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
-/// A graph in the queue of its owner: since when it waits, its ID, and the slots it wants.
+/// A graph in the queue of its owner: its incarnation, its ID, and the slots it wants.
 type Waiting = (Reverse<Millis>, Reverse<Name>, u32);
 
 /// A transaction of a pool.
@@ -503,7 +503,6 @@ impl Pool {
             }
             slot.offered || held.contains(no)
         });
-        let now = self.context.now;
         let waiting: BTreeMap<u8, u32> = report
             .waiting
             .into_iter()
@@ -523,7 +522,6 @@ impl Pool {
                 .or_insert_with(|| DemandRow {
                     owner: report.owner.clone(),
                     waiting: count,
-                    since: now,
                 });
         }
         closed.retain(|id| *id != graph);
@@ -703,8 +701,8 @@ impl Pool {
         turn
     }
 
-    /// Hands out free slots by class, then by the turn of the owner, then by waiting time. Leaves
-    /// out owners that already have as many slots as one owner may have.
+    /// Hands out free slots by class, then by the turn of the owner, then by the age of the graph.
+    /// Leaves out owners that already have as many slots as one owner may have.
     fn allocate(&mut self) {
         let (mut free, mut allowed, is_first_trial) = self.allowance();
         if free.min(allowed) == 0 {
@@ -731,7 +729,7 @@ impl Pool {
                 let open = offers.get(&(graph.clone(), class)).copied().unwrap_or(0);
                 if *of == class && row.waiting > open {
                     let entry = (
-                        Reverse(row.since),
+                        Reverse(self.rows.graphs[graph].incarnation),
                         Reverse(graph.clone()),
                         row.waiting - open,
                     );
