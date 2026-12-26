@@ -164,6 +164,52 @@ async fn a_repeated_dispatch_does_not_offer_a_claimed_attempt_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn offers_are_claimed_once_by_class_and_age() {
+    for server in servers() {
+        let options = create(&server).await;
+        migrate(&options).await.unwrap();
+        let shared = with_connections(&options, 4);
+        let id = graph("g");
+        let Event::Submit(mut submission) = submission() else {
+            unreachable!("the function returns a submission");
+        };
+        let first = submission.tasks.swap_remove(0);
+        let task = |(key, class)| TaskSpec {
+            key: name(key),
+            class,
+            ..first.clone()
+        };
+        let tasks = [("a", 5), ("b", 2), ("c", 5), ("d", 0), ("e", 2)];
+        submission.tasks = tasks.into_iter().map(task).collect();
+        let submit = Event::Submit(submission);
+        run(&shared, &id, submit, NOW).await.unwrap();
+        let Event::Grant(mut grant) = grant(&id, NOW) else {
+            unreachable!("the function returns a grant");
+        };
+        let slots = (1..).zip([5, 2, 5, 0, 2]);
+        let offer = |(slot, class)| Offer {
+            slot,
+            class,
+            expires_at: i64::MAX,
+        };
+        grant.offers = slots.map(offer).collect();
+        run(&shared, &id, Event::Grant(grant), NOW).await.unwrap();
+        let claim = async |limit| {
+            let claimed = shared.claim(&name("n"), &name("r"), limit).await.unwrap();
+            let keys = claimed.iter().map(|offer| offer.task.to_string());
+            keys.collect::<Vec<_>>()
+        };
+        assert_eq!(claim(3).await, ["d", "b", "e"], "{server}");
+        let (one, other) = tokio::join!(claim(1), claim(1));
+        let mut rest = [one, other].concat();
+        rest.sort_unstable();
+        assert_eq!(rest, ["a", "c"], "{server}");
+        assert_eq!(claim(5).await, [""; 0], "{server}");
+        drop_database(&options).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_lost_connection_leaves_a_whole_transaction_or_nothing() {
     for server in servers() {
         let (options, proxy) = create_behind_proxy(&server).await;
@@ -205,6 +251,7 @@ async fn common_transactions_need_few_round_trips() {
         let expected = [
             ("submit", 3),
             ("grant", 2),
+            ("claim", if server.starts_with("postgres") { 1 } else { 2 }),
             ("start", 2),
             ("heartbeat", 2),
             ("complete", 3),
@@ -224,6 +271,9 @@ async fn common_transactions_need_few_round_trips() {
             count("submit");
             run(&shared, &id, grant(&id, NOW), NOW).await.unwrap();
             count("grant");
+            let claimed = shared.claim(&name("n"), &name("r"), 5).await.unwrap();
+            assert_eq!(claimed.len(), 1);
+            count("claim");
             let caller = || Caller {
                 incarnation: NOW,
                 task: name("a"),

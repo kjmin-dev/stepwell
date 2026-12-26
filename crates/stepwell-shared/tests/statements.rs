@@ -25,8 +25,8 @@ const EXTRA: [&str; 5] = [
     "dispatch_no",
 ];
 
-/// Statements that MySQL does not prepare.
-const NOT_PREPARED: [&str; 2] = ["BEGIN", "BEGIN_READ"];
+/// Statements that MySQL does not prepare, or never receives.
+const NOT_PREPARED: [&str; 3] = ["BEGIN", "BEGIN_READ", "TAKE"];
 
 /// A column of a result: the table and the name, unless it is an expression, and the type.
 type Found = (Option<(String, String)>, Option<Type>);

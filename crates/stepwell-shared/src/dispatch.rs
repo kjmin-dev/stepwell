@@ -2,7 +2,7 @@
 
 use stepwell_core::columns::Computed;
 use stepwell_core::graph::Dispatch;
-use stepwell_core::{Millis, Name};
+use stepwell_core::{Name, decimal, join};
 
 use crate::batch::{BEGIN, COMMIT};
 use crate::database::{Shared, repeat};
@@ -10,19 +10,34 @@ use crate::error::{Error, Result};
 use crate::statement::{Int, Ints, Text, statements};
 
 /// Time to start a claimed attempt before it is offered again. It doubles with every claim.
-const CLAIM_WINDOW: Millis = 30_000;
+const CLAIM_WINDOW: usize = 30_000;
+/// The same in the text of a statement, after the number of claims.
+const WINDOW: &str = join!(
+    decimal!(CLAIM_WINDOW),
+    " * (CASE sends WHEN 0 THEN 1 WHEN 1 THEN 2 WHEN 2 THEN 4 WHEN 3 THEN 8 ELSE 16 END)"
+);
 
 statements! { ALL;
+    /// Finds and hides offers in one round trip. They come in any order. MySQL has no `RETURNING`
+    /// for updates.
+    TAKE: (Text, Text, Int, Int) => (Dispatch, Computed<i64>) = join!(
+        "WITH chosen AS MATERIALIZED (SELECT dispatch_no AS no FROM dispatch \
+         WHERE namespace = $1 AND route = $2 AND available_at <= $3 \
+         ORDER BY class, dispatch_no LIMIT $4 FOR UPDATE SKIP LOCKED) \
+         UPDATE dispatch SET available_at = $3 + ", WINDOW, ", sends = sends + 1 \
+         FROM chosen WHERE dispatch_no = no RETURNING {columns}, dispatch_no"
+    );
+    /// The commit does not wait for the disk. If the database fails, the offers are visible again.
+    RELAX: () => () = "SET LOCAL synchronous_commit = off", mysql "DO 0";
     /// Offers with their numbers, the most urgent and oldest first.
     OFFERS: (Text, Text, Int, Int) => (Dispatch, Computed<i64>) =
         "SELECT {columns}, dispatch_no FROM dispatch \
          WHERE namespace = $1 AND route = $2 AND available_at <= $3 \
          ORDER BY class, dispatch_no LIMIT $4 FOR UPDATE SKIP LOCKED";
-    /// The window `$2` doubles with every claim.
-    CLAIM: (Int, Int, Ints) => () =
-        "UPDATE dispatch SET available_at = $1 + $2 * (CASE sends WHEN 0 THEN 1 \
-         WHEN 1 THEN 2 WHEN 2 THEN 4 WHEN 3 THEN 8 ELSE 16 END), sends = sends + 1 \
-         WHERE dispatch_no = ANY($3)";
+    HIDE: (Int, Ints) => () = join!(
+        "UPDATE dispatch SET available_at = $1 + ", WINDOW, ", sends = sends + 1 \
+         WHERE dispatch_no = ANY($2)"
+    );
     ANY_OFFER: (Text, Text, Int) => Computed<i64> =
         "SELECT dispatch_no FROM dispatch \
          WHERE namespace = $1 AND route = $2 AND available_at <= $3 LIMIT 1";
@@ -41,6 +56,18 @@ impl Shared {
     async fn try_claim(&self, namespace: &Name, route: &Name, limit: u32) -> Result<Vec<Dispatch>> {
         let now = self.now();
         let mut connection = self.connection().await?;
+        if connection.is_postgres() {
+            let take = TAKE.with((namespace, route, now, i64::from(limit)));
+            let statements = [BEGIN.with(()), RELAX.with(()), take, COMMIT.with(())];
+            let mut answers = match connection.run(&statements).await {
+                Ok(answers) => answers,
+                Err(error) => return Err(self.failed(connection, error).await),
+            };
+            connection.release();
+            let mut offers = TAKE.rows(&answers.swap_remove(2))?;
+            offers.sort_unstable_by_key(|(offer, number)| (offer.class, *number));
+            return Ok(offers.into_iter().map(|(offer, _)| offer).collect());
+        }
         let select = OFFERS.with((namespace, route, now, i64::from(limit)));
         let mut answers = match connection.run(&[BEGIN.with(()), select]).await {
             Ok(answers) => answers,
@@ -50,7 +77,7 @@ impl Shared {
         let (offers, numbers): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
         let mut statements = Vec::new();
         if !numbers.is_empty() {
-            statements.push(CLAIM.with((now, CLAIM_WINDOW, numbers)));
+            statements.push(HIDE.with((now, numbers)));
         }
         statements.push(COMMIT.with(()));
         match connection.run(&statements).await {
