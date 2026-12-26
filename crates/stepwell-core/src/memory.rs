@@ -482,6 +482,8 @@ impl Data<Pool> for PoolData {
                 Change::DeleteTurn(owner) => drop(self.turns.remove(&owner)),
                 Change::PutSlot(no, row) => drop(self.slots.insert(no, row)),
                 Change::DeleteSlot(no) => drop(self.slots.remove(&no)),
+                Change::PutRate(at, slots) => drop(self.rates.insert(at, slots)),
+                Change::DeleteRate(at) => drop(self.rates.remove(&at)),
             }
         }
     }

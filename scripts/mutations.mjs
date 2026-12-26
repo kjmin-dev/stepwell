@@ -57,6 +57,9 @@ const errors = [
   ["offer more slots to a graph that does not answer", pool, "&& !silent.contains(graph)", ""],
   ["count an offer without an answer as a trial", pool, "trials.filter(|slot| !is_unanswered(slot, now));", "trials.filter(|_| now > 0);"],
   ["keep all reserved slots of a throttled pool", pool, "let reserved = reserved * working / capacity;", "let _ = (working, capacity);"],
+  ["grant more slots than the rate", pool, "Some(rate.slots.saturating_sub(granted))", "Some(rate.slots.saturating_sub(granted / 2))"],
+  ["forget the slots of a rate too early", pool, "began_at + self.part() + self.per_ms", "began_at + self.per_ms"],
+  ["hold tasks back without a timer", pool, "row.rate_until = next.filter(|_| is_held_back);", "row.rate_until = next.filter(|_| is_held_back && false);"],
   ["let every new owner go first", pool, "let turn = row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);", "let turn = -row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);"],
 ];
 

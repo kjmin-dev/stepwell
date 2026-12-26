@@ -17,7 +17,7 @@ pub enum Kind {
 }
 
 /// Version of the schema that this release uses.
-pub const SCHEMA: i64 = 1;
+pub const SCHEMA: i64 = 2;
 /// Oldest release that can use a database of this version, named by its schema version.
 const COMPATIBLE_FROM: i64 = 1;
 
@@ -45,11 +45,15 @@ statements! { ALL;
          ON CONFLICT (id) DO UPDATE SET schema_version = ?1, compatible_from = ?2";
 }
 
-/// All versions of the schema in their order.
+/// All versions of the schema in their order. A kind of database that does not change in a version
+/// leaves it out.
 pub const fn versions(kind: Kind) -> &'static [Version] {
     match kind {
         Kind::Graph => &[(1, COMPATIBLE_FROM, include_str!("schema/graph_v1.sql"))],
-        Kind::Pool => &[(1, COMPATIBLE_FROM, include_str!("schema/pool_v1.sql"))],
+        Kind::Pool => &[
+            (1, COMPATIBLE_FROM, include_str!("schema/pool_v1.sql")),
+            (2, COMPATIBLE_FROM, include_str!("schema/pool_v2.sql")),
+        ],
         Kind::Catalog => &[(1, COMPATIBLE_FROM, include_str!("schema/catalog_v1.sql"))],
     }
 }

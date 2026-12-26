@@ -198,14 +198,17 @@ The pool responds by granting slots to the graph, and the graph decides which re
 
 ### Which graph gets the next slot
 
-When a pool allocates capacity, it applies four rules:
+When a pool allocates capacity, it applies five rules:
 
 1. **Priority class.** Demand in the most urgent priority class is served ahead of less urgent classes.
 2. **Fair sharing.** Within a class, owners take turns, so one large graph cannot starve other owners. An owner goes to the end of the line after each grant, and a new owner starts there too. Among multiple graphs belonging to an owner, the oldest graph is served first. How long its tasks have waited does not matter: the last tasks of a graph may just come back from a retry, and must not wait until a newer graph has finished. For the same reason, an old graph that is amended goes before newer ones.
 3. **Reserved slots.** A class can reserve slots. Less urgent classes cannot use them, while more urgent ones can, ensuring urgent work starts immediately even when bulk work saturates the rest of the pool.
 4. **Limit per owner.** A pool can limit how many slots one owner has at the same time, in all classes and graphs together.
+5. **Rate.** A pool can limit how many slots it grants in a period, such as 600 in any minute.
 
 Fair sharing decides who gets the next free slot, but it cannot free a slot. An owner that is alone in a pool gets every slot, and if its tasks take 30 minutes, the next owner waits that long. `max_per_owner` prevents this. It is a hard limit, not a preference: while only owners that have reached it are waiting, the remaining slots stay free. The difference between `capacity` and `max_per_owner` is what a new owner finds free when another one keeps the pool busy.
+
+Many services limit the number of requests per minute and not how many run at the same time. With `capacity` alone, short tasks exceed such a limit, the service answers with `throttled`, and the pool searches for a capacity that fits by failing again and again. With a `rate`, the attempts do not start before the service accepts them. The limit holds for any period of this length, not only for full minutes, because services count in different ways. The pool counts in [parts of the period](core.md#rate) instead of storing every grant, which costs 5% of the rate and keeps its state small.
 
 Within a graph, ready tasks of the same class receive slots in submission order.
 

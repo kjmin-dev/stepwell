@@ -225,6 +225,52 @@ pub(crate) fn pool(memory: &Memory, unit: &UnitId) -> Result<(), String> {
     Ok(())
 }
 
+/// When a pool granted its slots.
+#[derive(Debug, Default)]
+pub(crate) struct Grants {
+    times: Vec<i64>,
+    /// Number of the first grant that the current rate has counted.
+    since: usize,
+}
+
+impl Grants {
+    /// Starts to count again.
+    pub fn forget(&mut self) {
+        self.since = self.times.len();
+    }
+
+    /// Records slots.
+    pub fn add(&mut self, slots: usize, now: i64) {
+        self.times.extend(std::iter::repeat_n(now, slots));
+    }
+
+    /// Checks that no period contains more slots than the rate allows. Returns whether the pool may
+    /// leave slots free because of its rate.
+    fn check(
+        &mut self,
+        before: &PoolRow,
+        pool: &PoolRow,
+        granted: usize,
+        now: i64,
+    ) -> Result<bool, String> {
+        if before.rate() != pool.rate() {
+            self.forget();
+        }
+        self.add(granted, now);
+        let Some(rate) = pool.rate() else {
+            return Ok(false);
+        };
+        let slots = rate.slots as usize;
+        let within = |times: &[i64], period| times.iter().filter(|at| now - **at < period).count();
+        let recent = within(&self.times[self.since..], rate.per_ms);
+        if recent > slots {
+            return Err(format!("{recent} slots within {} ms", rate.per_ms));
+        }
+        // The pool counts slots together that it grants shortly after each other.
+        Ok(within(&self.times, rate.per_ms + rate.per_ms / 20 + 1) >= slots)
+    }
+}
+
 /// Checks the slots that a transaction of a pool has granted, and those that it left free.
 /// Returns what should be counted.
 #[allow(clippy::too_many_lines, reason = "one check after the other")]
@@ -232,11 +278,13 @@ pub(crate) fn grants(
     before: &PoolRow,
     data: &PoolData,
     events: &[pool::Event],
+    times: &mut Grants,
     now: i64,
 ) -> Result<Vec<&'static str>, String> {
     let pool = data.pool.as_ref().ok_or("rows without a pool")?;
     let mut seen = Vec::new();
     let granted = data.slots.range(before.next_slot..).count();
+    let is_at_rate = times.check(before, pool, granted, now)?;
     let used = data.slots.len();
     if granted > 0 && used > pool.working as usize {
         return Err(format!("{used} slots are in use of {}", pool.working));
@@ -336,7 +384,12 @@ pub(crate) fn grants(
             && granted == 0
             && pool.state_until.is_none()
             && trials.iter().all(|slot| !slot.offered);
-    if may_grant && !below.is_empty() {
+    if may_grant && !below.is_empty() && is_at_rate {
+        if pool.rate_until.is_none_or(|at| at <= now) {
+            return Err("the rate holds tasks back without a timer".into());
+        }
+        seen.push("held back by the rate");
+    } else if may_grant && !below.is_empty() {
         return Err("a slot stays free although a task may have it".into());
     }
     Ok(seen)

@@ -57,7 +57,7 @@ Every load includes the graph or pool row itself. For a graph, it also includes 
 
 | Pool event | Rows |
 |---|---|
-| `Report`, `Gone` | All slots, all demand, all owner turns, the reservations, and the `pool_graph` rows of the sender and of every graph with demand or slots |
+| `Report`, `Gone` | All slots, all demand, all owner turns, the reservations, the counts of the rate, and the `pool_graph` rows of the sender and of every graph with demand or slots |
 | `Configure`, `Resume`, `Stop`, `Timer` | The same, without the row of a sender |
 | `Recover` | All rows |
 
@@ -163,6 +163,7 @@ The integer codes below are permanent, and retired codes are never reused.
 - `graph_slot.wake_at` is set only for a slot whose attempt was superseded while running.
 - `pool.working` is the current limit, which drops below `capacity` after throttling. `pool.epoch_slot` separates attempts from before and after the last change to `pool.state`, except that the [trials](core.md#probing) of a `probing` pool still count once it is `open`.
 - `pool.max_per_owner` is null if owners have no limit.
+- `pool.rate_slots` and `pool.rate_ms` are null if the pool has no [rate](core.md#rate). `pool_rate` counts the slots of each recent part of the period. `pool.rate_until` is set while the rate holds tasks back.
 - `pool.state_until` is the end of the pause while a pool is `tripped`, and the earliest time for more trials while it is `probing`.
 - `task.ready_at` records when the current generation first became ready and is the baseline for queue wait times reported in events.
 - `attempt.woken` is 1 if news of a [job outside](core.md#wait-and-wake) came while the attempt was running.

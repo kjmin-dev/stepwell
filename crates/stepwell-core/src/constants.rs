@@ -79,6 +79,12 @@ pub const MAX_CAPACITY: u32 = 1_000;
 pub const CLASSES: u8 = 10;
 /// Shortest and longest value of `max_attempt_ms`.
 pub const ATTEMPT_RANGE: (Millis, Millis) = (1_000, 24 * 3_600_000);
+/// Highest number of slots in a period of a rate.
+pub const MAX_RATE: u32 = 1_000_000;
+/// Shortest and longest period of a rate.
+pub const RATE_RANGE: (Millis, Millis) = (1_000, 24 * 3_600_000);
+/// Parts of a period whose slots are counted together.
+pub const RATE_PARTS: Millis = 20;
 /// Longest value of `retain_ms`, 100 years. Such a graph is kept until it is deleted.
 pub const MAX_RETAIN: Millis = 36_525 * 86_400_000;
 /// Default of `retain_ms`.

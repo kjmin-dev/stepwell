@@ -365,6 +365,10 @@ impl Engine {
             max_attempt_ms: settings.0.max_attempt_ms,
             reserved: reserved.map(|part| (part.class, part.slots)).collect(),
             max_per_owner: settings.0.max_per_owner,
+            rate: settings.0.rate.map(|rate| pool::Rate {
+                slots: rate.slots,
+                per_ms: rate.per_ms,
+            }),
         };
         let id = UnitId::pool(name(NAMESPACE), name(pool));
         let reply = self

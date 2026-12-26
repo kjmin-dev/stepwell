@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::constants::{
-    ATTEMPT_RANGE, CLASSES, MAX_CAPACITY, OFFER_AGE, OFFER_REPEAT, SLOT_MARGIN, START_WINDOW,
+    ATTEMPT_RANGE, CLASSES, MAX_CAPACITY, MAX_RATE, OFFER_AGE, OFFER_REPEAT, RATE_PARTS,
+    RATE_RANGE, SLOT_MARGIN, START_WINDOW,
 };
 use crate::message::{Gone, Grant, GraphRef, Offer, Report};
 use crate::model::{
@@ -25,6 +26,27 @@ const FAILURES: u32 = 10;
 /// Time after which a probing pool may grant more trials.
 const PROBE_STEP: Millis = 60_000;
 
+/// A limit for the number of slots that a pool grants in any period of this length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rate {
+    /// Highest number of slots.
+    pub slots: u32,
+    /// Length of the period.
+    pub per_ms: Millis,
+}
+
+impl Rate {
+    /// Length of the parts whose slots are counted together.
+    fn part(self) -> Millis {
+        (self.per_ms + RATE_PARTS - 1) / RATE_PARTS
+    }
+
+    /// When no slot of a part belongs to the current period any more.
+    fn end(self, began_at: Millis) -> Millis {
+        began_at + self.part() + self.per_ms
+    }
+}
+
 /// Settings of a pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -38,6 +60,8 @@ pub struct Settings {
     pub reserved: Vec<(u8, u32)>,
     /// Highest number of slots that one owner may have at the same time.
     pub max_per_owner: Option<u32>,
+    /// Highest number of slots in a period.
+    pub rate: Option<Rate>,
 }
 
 impl Settings {
@@ -63,6 +87,19 @@ impl Settings {
             return Err(format!(
                 "max_per_owner has to be between 1 and {MAX_CAPACITY}"
             ));
+        }
+        if let Some(Rate { slots, per_ms }) = self.rate {
+            let (shortest, longest) = RATE_RANGE;
+            if slots == 0 || slots > MAX_RATE {
+                return Err(format!(
+                    "the slots of the rate have to be between 1 and {MAX_RATE}"
+                ));
+            }
+            if !(shortest..=longest).contains(&per_ms) {
+                return Err(format!(
+                    "per_ms of the rate has to be between {shortest} and {longest}"
+                ));
+            }
         }
         let mut classes = BTreeSet::new();
         for (class, slots) in &self.reserved {
@@ -132,6 +169,8 @@ pub struct Rows {
     pub turns: BTreeMap<Name, i64>,
     /// All slots.
     pub slots: BTreeMap<i64, PoolSlotRow>,
+    /// How many slots were granted in each recent part of the period of the rate, by its beginning.
+    pub rates: BTreeMap<Millis, u32>,
 }
 
 /// A row to insert, update or delete. A `Put` inserts the row or updates the existing one.
@@ -150,6 +189,8 @@ pub enum Change {
     DeleteTurn(Name),
     PutSlot(i64, PoolSlotRow),
     DeleteSlot(i64),
+    PutRate(Millis, u32),
+    DeleteRate(Millis),
 }
 
 /// Work for the host after the commit.
@@ -193,6 +234,25 @@ pub struct Status {
     pub graphs: u32,
     /// Owners of these graphs.
     pub owners: u32,
+    /// How many slots were granted in each part of the period of the rate.
+    pub rates: BTreeMap<Millis, u32>,
+}
+
+impl Status {
+    /// The rate, and how many slots of its current period were granted.
+    pub fn rate(&self, now: Millis) -> Option<(Rate, u32)> {
+        let rate = self.pool.rate()?;
+        let recent = self.rates.iter().filter(|(at, _)| rate.end(**at) > now);
+        Some((rate, recent.map(|(_, slots)| slots).sum()))
+    }
+}
+
+impl PoolRow {
+    /// The rate, if the pool has one.
+    pub fn rate(&self) -> Option<Rate> {
+        let (slots, per_ms) = self.rate_slots.zip(self.rate_ms)?;
+        Some(Rate { slots, per_ms })
+    }
 }
 
 /// The answer to one event.
@@ -235,6 +295,7 @@ impl Rows {
             waiting,
             graphs: count(graphs.len()),
             owners: count(owners.len()),
+            rates: self.rates.clone(),
             pool,
         })
     }
@@ -246,7 +307,8 @@ impl Rows {
             .slots
             .values()
             .map(|slot| earliest(Some(slot.expires_at), slot.wake_at));
-        slots.fold(earliest(pool.state_until, pool.recover_at), earliest)
+        let own = earliest(pool.state_until, pool.recover_at);
+        slots.fold(earliest(own, pool.rate_until), earliest)
     }
 }
 
@@ -421,12 +483,14 @@ impl Pool {
             return Reply::Invalid(message);
         }
         self.rows.classes = settings.reserved.into_iter().collect();
+        let rate = settings.rate.map(|rate| (rate.slots, rate.per_ms)).unzip();
         match &mut self.rows.pool {
             Some(pool) => {
                 pool.route = settings.route;
                 pool.capacity = settings.capacity;
                 pool.max_attempt_ms = settings.max_attempt_ms;
                 pool.max_per_owner = settings.max_per_owner;
+                (pool.rate_slots, pool.rate_ms) = rate;
                 pool.working = if pool.recover_at.is_some() {
                     pool.working.min(settings.capacity)
                 } else {
@@ -450,6 +514,9 @@ impl Pool {
                     epoch_slot: 1,
                     next_slot: 1,
                     next_turn: 1,
+                    rate_slots: rate.0,
+                    rate_ms: rate.1,
+                    rate_until: None,
                 });
             }
         }
@@ -703,6 +770,10 @@ impl Pool {
             row.state_until = Some(now + PROBE_STEP);
         }
         let expires_at = now + START_WINDOW + row.max_attempt_ms + SLOT_MARGIN;
+        if let Some(rate) = row.rate() {
+            let part = now - now.rem_euclid(rate.part());
+            *self.rows.rates.entry(part).or_default() += 1;
+        }
         self.rows.turns.insert(owner.clone(), turn);
         if let Some(row) = self.rows.graphs.get(&graph) {
             self.grants.insert(graph.clone(), *row);
@@ -722,13 +793,42 @@ impl Pool {
         turn
     }
 
-    /// Hands out free slots by class, then by the turn of the owner, then by the age of the graph.
-    /// Leaves out owners that already have as many slots as one owner may have.
+    /// How many slots the rate allows now. Forgets the parts that belong to no current period.
+    fn rate_left(&mut self) -> Option<u32> {
+        let now = self.context.now;
+        let Some(rate) = self.row().rate() else {
+            self.rows.rates.clear();
+            return None;
+        };
+        // A part that begins in the future comes from a clock that was wrong.
+        let is_current = |at: Millis| rate.end(at) > now && at <= now + rate.per_ms;
+        self.rows.rates.retain(|at, _| is_current(*at));
+        let granted: u32 = self.rows.rates.values().sum();
+        Some(rate.slots.saturating_sub(granted))
+    }
+
+    /// Hands out free slots, as many as the state of the pool and its rate allow.
     fn allocate(&mut self) {
-        let (mut free, mut allowed, is_first_trial) = self.allowance();
-        if free.min(allowed) == 0 {
-            return;
+        let (free, allowed, is_first_trial) = self.allowance();
+        let left = self.rate_left();
+        let before = self.row().next_slot;
+        let most = allowed.min(left.unwrap_or(u32::MAX));
+        if free.min(most) > 0 {
+            self.hand_out(free, most, is_first_trial);
         }
+        let granted = u32::try_from(self.row().next_slot - before).unwrap_or(u32::MAX);
+        let is_held_back = free.min(allowed) > 0
+            && left.is_some_and(|left| granted >= left)
+            && !self.rows.demand.is_empty();
+        let first = self.rows.rates.keys().next().copied();
+        let row = self.row();
+        let next = row.rate().zip(first).map(|(rate, at)| rate.end(at));
+        row.rate_until = next.filter(|_| is_held_back);
+    }
+
+    /// Hands out slots by class, then by the turn of the owner, then by the age of the graph.
+    /// Leaves out owners that already have as many slots as one owner may have.
+    fn hand_out(&mut self, mut free: u32, mut allowed: u32, is_first_trial: bool) {
         let now = self.context.now;
         let row = self.row();
         let limit = row.max_per_owner.unwrap_or(u32::MAX);
@@ -888,6 +988,15 @@ fn changes(before: &Rows, after: &Rows) -> Vec<Change> {
         Some(row) => Change::PutSlot(*no, row.clone()),
         None => Change::DeleteSlot(*no),
     });
+    compare(
+        &before.rates,
+        &after.rates,
+        &mut out,
+        |at, slots| match slots {
+            Some(slots) => Change::PutRate(*at, *slots),
+            None => Change::DeleteRate(*at),
+        },
+    );
     out
 }
 

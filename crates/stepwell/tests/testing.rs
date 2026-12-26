@@ -542,6 +542,30 @@ async fn new_settings_replace_the_limit_of_an_owner() {
     assert_eq!(pool.unwrap().max_per_owner, None);
 }
 
+#[tokio::test]
+async fn a_pool_with_a_rate_starts_a_few_attempts_per_period() {
+    let period = Duration::from_secs(60);
+    let engine = Engine::new().pool("work", &Pool::new("work", 100).rate(3, period));
+    let client = engine.client();
+    let executor =
+        Executor::new(engine.client(), "work").handle_fn("short", async |_| Ok(Success::empty()));
+    let tasks = (0..10).map(|number| Task::new(format!("t-{number}"), "short", "work"));
+    let graph = Graph::new("o").tasks(tasks);
+    client.submit("g", &graph).await.unwrap();
+    let rate = async || client.pool("work").await.unwrap().rate.unwrap();
+    assert_eq!((rate().await.slots, rate().await.used), (3, 3));
+    engine.run_until_settled(&executor).await;
+    // Three at once, and then three in each of three further periods.
+    let status = client.graph("g").await.unwrap();
+    let took = status.settled_at.unwrap() - status.created_at;
+    assert!((3 * 60_000..4 * 60_000).contains(&took), "{took} ms");
+    let info = client.info().await.unwrap();
+    assert!(info.features.iter().any(|feature| feature == "pool_rate"));
+    let invalid = Pool::new("work", 4).rate(0, period);
+    let error = client.configure_pool("work", &invalid).await.unwrap_err();
+    assert!(error.is(&ErrorCode::InvalidRequest));
+}
+
 /// A service that works on jobs for ten minutes and counts how many run at the same time.
 #[derive(Default)]
 struct Outside {

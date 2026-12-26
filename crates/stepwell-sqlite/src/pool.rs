@@ -1,6 +1,8 @@
 //! Loading and writing the rows of a pool.
 
-use stepwell_core::columns::tables::{demand, owner_turn, pool, pool_class, pool_graph, pool_slot};
+use stepwell_core::columns::tables::{
+    demand, owner_turn, pool, pool_class, pool_graph, pool_rate, pool_slot,
+};
 use stepwell_core::columns::{Computed, PoolProgress};
 use stepwell_core::model::{DemandRow, PoolGraphRow, PoolRow, PoolSlotRow};
 use stepwell_core::pool::{Change, Rows};
@@ -14,6 +16,7 @@ type Demand = ((demand::graph_id, demand::class), DemandRow);
 type Graph = (pool_graph::graph_id, PoolGraphRow);
 type Turn = (owner_turn::owner, owner_turn::turn);
 type Slot = (pool_slot::slot_no, PoolSlotRow);
+type Rate = (pool_rate::began_at, pool_rate::slots);
 
 statements! { ALL;
     POOL: () => PoolRow = "SELECT {columns} FROM pool";
@@ -24,7 +27,8 @@ statements! { ALL;
         "SELECT min(at) FROM (SELECT min(wake_at) AS at FROM pool_slot \
          UNION ALL SELECT min(expires_at) FROM pool_slot \
          UNION ALL SELECT state_until FROM pool \
-         UNION ALL SELECT recover_at FROM pool)";
+         UNION ALL SELECT recover_at FROM pool \
+         UNION ALL SELECT rate_until FROM pool)";
 
     CLASSES: () => Class = "SELECT {columns} FROM pool_class";
     PUT_CLASS: Class => () =
@@ -59,6 +63,11 @@ statements! { ALL;
         "INSERT INTO pool_slot ({names}) VALUES ({values}) \
          ON CONFLICT (slot_no) DO UPDATE SET {set}";
     DELETE_SLOT: pool_slot::slot_no => () = "DELETE FROM pool_slot WHERE slot_no = ?1";
+
+    RATES: () => Rate = "SELECT {columns} FROM pool_rate";
+    PUT_RATE: Rate => () =
+        "INSERT INTO pool_rate ({names}) VALUES ({values}) ON CONFLICT (began_at) DO UPDATE SET {set}";
+    DELETE_RATE: pool_rate::began_at => () = "DELETE FROM pool_rate WHERE began_at = ?1";
 }
 
 /// Reads the rows of a pool. With `graphs`, rows of `pool_graph` are left out unless the graph is
@@ -81,6 +90,7 @@ pub(crate) fn load<C: Connection>(
         graphs: found?.into_iter().collect(),
         turns: TURNS.read(db, ())?.into_iter().collect(),
         slots: SLOTS.read(db, ())?.into_iter().collect(),
+        rates: RATES.read(db, ())?.into_iter().collect(),
     };
     for graph in graphs.unwrap_or_default() {
         if !rows.graphs.contains_key(graph) {
@@ -104,6 +114,8 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
         Change::DeleteTurn(owner) => DELETE_TURN.run(db, owner),
         Change::PutSlot(no, row) => PUT_SLOT.run(db, (no, row)),
         Change::DeleteSlot(no) => DELETE_SLOT.run(db, no),
+        Change::PutRate(at, slots) => PUT_RATE.run(db, (at, slots)),
+        Change::DeleteRate(at) => DELETE_RATE.run(db, at),
     }
 }
 

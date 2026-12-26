@@ -32,7 +32,7 @@ pub use graph::{
     Submission, TaskCounts, TaskDefinition, TaskDetail, TaskList, TaskState, TaskView, Woken,
 };
 pub use json::Json;
-pub use pool::{Info, PoolList, PoolSettings, PoolState, PoolView, Reserved};
+pub use pool::{Info, PoolList, PoolSettings, PoolState, PoolView, Rate, RateView, Reserved};
 
 /// Version of the message format in `v`.
 pub const VERSION: u32 = 1;

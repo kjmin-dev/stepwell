@@ -417,6 +417,11 @@ pub fn pool(status: &Status, now: Millis) -> Response {
                 })
                 .collect(),
             max_per_owner: row.max_per_owner,
+            rate: status.rate(now).map(|(rate, used)| wire::RateView {
+                slots: rate.slots,
+                per_ms: rate.per_ms,
+                used,
+            }),
             state: match row.state {
                 PoolState::Open => wire::PoolState::Open,
                 PoolState::Tripped => wire::PoolState::Tripped,
@@ -482,7 +487,7 @@ pub fn info(host: &str) -> Response {
             engine: env!("CARGO_PKG_VERSION").to_owned(),
             host: host.to_owned(),
             protocols: vec!["v1".to_owned()],
-            features: Vec::new(),
+            features: vec!["pool_rate".into()],
         },
     )
 }
@@ -503,6 +508,7 @@ mod tests {
             max_attempt_ms: 1_000,
             reserved: Vec::new(),
             max_per_owner: None,
+            rate: None,
         };
         let mut rows = pool::Rows::default();
         let id = UnitId::pool(name("n"), name("p"));

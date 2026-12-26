@@ -1,6 +1,8 @@
 //! Reading and writing the rows of a pool.
 
-use stepwell_core::columns::tables::{demand, owner_turn, pool_class, pool_graph, pool_slot};
+use stepwell_core::columns::tables::{
+    demand, owner_turn, pool_class, pool_graph, pool_rate, pool_slot,
+};
 use stepwell_core::model::{DemandRow, PoolGraphRow, PoolRow, PoolSlotRow};
 use stepwell_core::pool::{Change, Command, Load, Pool, Rows};
 use stepwell_core::{Millis, Name};
@@ -9,8 +11,9 @@ use crate::batch::{Query, Write, Writes};
 use crate::database::{Machine, Parent, Wake, pools};
 use crate::statement::{Int, Texts, statements};
 use crate::tables::{
-    DELETE_CLASS, DELETE_DEMAND, DELETE_POOL_GRAPH, DELETE_POOL_SLOT, DELETE_TURN, INSERT_POOL,
-    PUT_CLASS, PUT_DEMAND, PUT_POOL_GRAPH, PUT_POOL_SLOT, PUT_TURN, UPDATE_POOL,
+    DELETE_CLASS, DELETE_DEMAND, DELETE_POOL_GRAPH, DELETE_POOL_SLOT, DELETE_RATE, DELETE_TURN,
+    INSERT_POOL, PUT_CLASS, PUT_DEMAND, PUT_POOL_GRAPH, PUT_POOL_SLOT, PUT_RATE, PUT_TURN,
+    UPDATE_POOL,
 };
 
 type Graph = (pool_graph::graph_id, PoolGraphRow);
@@ -29,6 +32,8 @@ statements! { ALL;
         "SELECT {columns} FROM owner_turn WHERE pool_no = $1";
     SLOTS: Int => (pool_slot::slot_no, PoolSlotRow) =
         "SELECT {columns} FROM pool_slot WHERE pool_no = $1";
+    RATES: Int => (pool_rate::began_at, pool_rate::slots) =
+        "SELECT {columns} FROM pool_rate WHERE pool_no = $1";
     GRAPHS: Int => Graph = "SELECT {columns} FROM pool_graph WHERE pool_no = $1";
     /// The graphs in the list, and those with demand or slots.
     ACTIVE_GRAPHS: (Int, Texts) => Graph =
@@ -50,6 +55,7 @@ pub(crate) fn queries(no: i64, graphs: Option<&[Name]>) -> Vec<Query<'_, Rows>> 
         DEMAND.each(no, |row, rows: &mut Rows| rows.demand.extend([row])),
         TURNS.each(no, |row, rows: &mut Rows| rows.turns.extend([row])),
         SLOTS.each(no, |row, rows: &mut Rows| rows.slots.extend([row])),
+        RATES.each(no, |row, rows: &mut Rows| rows.rates.extend([row])),
         match graphs {
             None => GRAPHS.each(no, add_graph),
             Some(graphs) => {
@@ -102,6 +108,8 @@ impl Machine for Pool {
             Change::DeleteTurn(owner) => writes.add(&DELETE_TURN, owner),
             Change::PutSlot(no, row) => writes.add(&PUT_POOL_SLOT, (no, row)),
             Change::DeleteSlot(no) => writes.add(&DELETE_POOL_SLOT, no),
+            Change::PutRate(at, slots) => writes.add(&PUT_RATE, (at, slots)),
+            Change::DeleteRate(at) => writes.add(&DELETE_RATE, at),
         }
     }
 
