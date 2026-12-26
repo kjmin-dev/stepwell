@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use stepwell_protocol::{AttemptMessage, Heartbeat, Lease, Started};
 
-use crate::client::NO_CALLS_LEFT;
+use crate::client::{NO_CALLS_LEFT, engine_error};
 use crate::{Client, Executor, Processed, Request, Response, Transport, TransportError};
 
 /// Calls that are kept for the report of each attempt, which has to be repeated if it fails.
@@ -186,6 +186,13 @@ fn heartbeats(remaining_ms: i64, interval_ms: i64) -> u32 {
     u32::try_from((time - 1).div_euclid(interval_ms.max(1))).unwrap_or(0)
 }
 
+/// Whether the call will not be repeated. An answer of something else than the engine, such as a
+/// proxy, does not count.
+fn is_final(answer: &Response) -> bool {
+    let error = || engine_error(answer).is_some_and(|error| !error.retryable);
+    answer.status < 300 || answer.status == 413 || error()
+}
+
 /// The transport of one attempt.
 struct Limited<T> {
     client: Client<T>,
@@ -310,7 +317,7 @@ impl<T: Transport> Transport for Limited<T> {
         let answer = self.client.0.transport.send(request).await;
         {
             let mut progress = self.progress();
-            if answer.as_ref().is_ok_and(|answer| answer.status < 500) {
+            if answer.as_ref().is_ok_and(is_final) {
                 progress.failures = 0;
                 progress.next = Duration::ZERO;
             } else {

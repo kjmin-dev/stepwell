@@ -20,11 +20,14 @@ fn seconds(seconds: u64) -> Duration {
 }
 
 fn json(status: u16, body: &str) -> Answer {
-    Answer::Response(Response {
-        status,
-        retry_after: None,
-        body: body.into(),
-    })
+    Answer::Response(Response::new(status, body))
+}
+
+/// A proxy that asks for a pause of an hour.
+fn maintenance() -> Answer {
+    let mut response = Response::new(503, "");
+    response.retry_after = Some(3_600);
+    Answer::Response(response)
 }
 
 /// The answer to the start of an attempt that may run for an hour.
@@ -43,6 +46,8 @@ enum Answer {
     Refused,
     /// Nobody answers.
     Silence,
+    /// The answer takes some time.
+    Slow(Duration, Response),
 }
 
 type AnswerFn = dyn Fn(Duration, &Request) -> Answer + Send + Sync;
@@ -60,8 +65,12 @@ impl Transport for Fake {
         sleep(LATENCY).await;
         match answer {
             Answer::Response(response) => Ok(response),
+            Answer::Slow(time, response) if time < request.timeout => {
+                sleep(time).await;
+                Ok(response)
+            }
             Answer::Refused => Err(TransportError::new("connection refused")),
-            Answer::Silence => {
+            Answer::Silence | Answer::Slow(..) => {
                 sleep(request.timeout).await;
                 Err(TransportError::new("timeout"))
             }
@@ -156,14 +165,7 @@ async fn an_attempt_survives_every_outage_that_ends_before_its_lease() {
 
 #[tokio::test(start_paused = true)]
 async fn a_heartbeat_does_not_wait_as_long_as_a_proxy_asks() {
-    let away = || {
-        Answer::Response(Response {
-            status: 503,
-            retry_after: Some(3_600),
-            body: Vec::new(),
-        })
-    };
-    assert!(survives(seconds(25), seconds(70), away).await);
+    assert!(survives(seconds(25), seconds(70), maintenance).await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -199,11 +201,7 @@ async fn reports(
 #[tokio::test(start_paused = true)]
 async fn a_result_is_reported_even_if_a_proxy_asks_for_a_long_pause() {
     let (processed, reports) = reports(1, |now, _| match now {
-        now if now < seconds(100) => Answer::Response(Response {
-            status: 503,
-            retry_after: Some(3_600),
-            body: Vec::new(),
-        }),
+        now if now < seconds(100) => maintenance(),
         _ => json(200, ACCEPTED),
     })
     .await;
@@ -218,15 +216,17 @@ async fn a_start_is_tried_until_its_time_is_over() {
     let sent = starts.clone();
     let (client, _) = client(move |now, _| {
         sent.lock().unwrap().push(now);
-        Answer::Response(Response {
-            status: 503,
-            retry_after: Some(3_600),
-            body: Vec::new(),
-        })
+        maintenance()
     });
     let executor = Executor::new(client, "r").handle_fn("k", async |_| Ok(Success::empty()));
     assert_eq!(executor.process(message()).await, Processed::Unreachable);
-    assert_eq!(*starts.lock().unwrap(), [Duration::ZERO, seconds(20)]);
+    let starts: Vec<u64> = starts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(Duration::as_secs)
+        .collect();
+    assert_eq!(starts, [0, 30, 45]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -340,7 +340,7 @@ async fn a_start_whose_answer_is_lost_is_repeated() {
     let processed = executor.process(message()).await;
     assert_eq!(processed, Processed::Reported { accepted: true });
     assert_eq!(starts.load(Ordering::Relaxed), 3);
-    assert!(fake.elapsed() < seconds(15), "{:?}", fake.elapsed());
+    assert!(fake.elapsed() < seconds(17), "{:?}", fake.elapsed());
 }
 
 /// Reads inputs while the engine is away from second 1 to `end`. Returns the outcome.
@@ -397,7 +397,10 @@ async fn a_checkpoint_is_sent_again_if_its_predecessor_may_be_stored() {
         sent.push(body);
         // The engine has stored the first one, but its answer is lost.
         if sent.len() == 1 {
-            json(400, "a broken answer")
+            json(
+                400,
+                r#"{"error":{"code":"invalid_request","message":"","retryable":false}}"#,
+            )
         } else {
             json(200, EXTENDED)
         }
@@ -415,4 +418,212 @@ async fn a_checkpoint_is_sent_again_if_its_predecessor_may_be_stored() {
     assert_eq!(saves.len(), 2);
     let expected = r#""checkpoint":{"number":5,"value":null}"#;
     assert!(saves[1].contains(expected), "{}", saves[1]);
+}
+
+/// Runs an attempt whose handler needs `work` seconds. The answers to its start say that the
+/// attempt may run for `limit` seconds. Returns the last report.
+async fn outcome(
+    work: u64,
+    limit: u64,
+    answer: impl Fn(Duration, &Request) -> Option<Answer> + Send + Sync + 'static,
+) -> String {
+    let outcome = Arc::new(Mutex::new(String::new()));
+    let reported = outcome.clone();
+    let (client, _) = client(move |now, request| {
+        if let Some(answer) = answer(now, request) {
+            return answer;
+        }
+        match request.path.rsplit('/').next() {
+            Some("start") => {
+                let mut answer: serde_json::Value = serde_json::from_str(&started()).unwrap();
+                answer["remaining_ms"] = (limit * 1_000).into();
+                answer["lease_ms"] = (limit.min(60) * 1_000).into();
+                json(200, &answer.to_string())
+            }
+            Some("heartbeat") => json(200, EXTENDED),
+            _ => {
+                *reported.lock().unwrap() = String::from_utf8(request.body.clone()).unwrap();
+                json(200, ACCEPTED)
+            }
+        }
+    });
+    let executor = Executor::new(client, "r").handle_fn("k", move |attempt: stepwell::Attempt| {
+        let work = sleep(seconds(work));
+        async move {
+            attempt.until_canceled(work).await?;
+            Ok(Success::empty())
+        }
+    });
+    executor.process(message()).await;
+    let outcome = outcome.lock().unwrap();
+    outcome.clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn time_before_the_start_does_not_count() {
+    for away in [5, 16, 30, 44] {
+        let outcome = outcome(10, 20, move |now, _| {
+            (now < seconds(away)).then_some(Answer::Refused)
+        });
+        let outcome = outcome.await;
+        assert!(outcome.contains("succeeded"), "{away} s: {outcome}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_that_is_finished_during_an_outage_arrives_before_the_lease_ends() {
+    // The heartbeat after 40 seconds succeeds, so the lease ends after 100 seconds.
+    for end in [50, 60, 75, 90, 97] {
+        for away in [|| Answer::Refused, maintenance, || json(404, "no route")] {
+            let (_, reports) = reports_after(45, move |now| {
+                (seconds(42)..seconds(end)).contains(&now).then(away)
+            })
+            .await;
+            let at = *reports.last().unwrap();
+            assert!(at < seconds(100), "back after {end} s, reported at {at:?}");
+        }
+    }
+}
+
+/// Lets an attempt run for some seconds. Returns when its reports were sent.
+async fn reports_after(
+    work: u64,
+    away: impl Fn(Duration) -> Option<Answer> + Send + Sync + 'static,
+) -> (Processed, Vec<Duration>) {
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let sent = reports.clone();
+    let (client, _) = client(move |now, request| {
+        let is_report = request.path.ends_with("/complete");
+        if is_report {
+            sent.lock().unwrap().push(now);
+        }
+        if let Some(answer) = away(now) {
+            return answer;
+        }
+        match request.path.rsplit('/').next() {
+            Some("start") => json(200, &started()),
+            Some("heartbeat") => json(200, EXTENDED),
+            _ => json(200, ACCEPTED),
+        }
+    });
+    let executor = Executor::new(client, "r").handle_fn("k", move |_| {
+        let work = sleep(seconds(work));
+        async move {
+            work.await;
+            Ok(Success::empty())
+        }
+    });
+    let processed = executor.process(message()).await;
+    let reports = std::mem::take(&mut *reports.lock().unwrap());
+    (processed, reports)
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_are_repeated_less_often_after_the_lease() {
+    let (processed, reports) = reports_after(1, |now| {
+        (seconds(1)..seconds(500))
+            .contains(&now)
+            .then_some(Answer::Refused)
+    })
+    .await;
+    assert_eq!(processed, Processed::Reported { accepted: true });
+    let early = reports.iter().filter(|at| **at < seconds(60)).count();
+    assert!(
+        (25..60).contains(&early),
+        "{early} reports during the lease"
+    );
+    assert!(reports.len() - early < 60, "{} reports", reports.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_engine_can_refuse_a_request_of_an_attempt() {
+    for status in [400, 403, 404, 408] {
+        let outcome = outcome(1, 3_600, move |now, _| {
+            (now < seconds(10) || (seconds(11)..seconds(30)).contains(&now))
+                .then(|| json(status, "404 page not found"))
+        });
+        let outcome = outcome.await;
+        assert!(outcome.contains("succeeded"), "{status}: {outcome}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attempt_whose_start_is_answered_late_sends_a_heartbeat_in_time() {
+    // The first request has started the attempt, so its lease ends after a minute.
+    let outcome = outcome(60, 3_600, |now, request| {
+        match request.path.rsplit('/').next() {
+            Some("start") if now < seconds(1) => Some(Answer::Silence),
+            Some("start") if now < seconds(44) => Some(Answer::Refused),
+            Some("start") => {
+                let mut answer: serde_json::Value = serde_json::from_str(&started()).unwrap();
+                let left = LEASE.saturating_sub(now).as_millis();
+                answer["lease_ms"] = u64::try_from(left).unwrap().into();
+                Some(json(200, &answer.to_string()))
+            }
+            Some("heartbeat") if now > LEASE && now < seconds(62) => Some(json(410, OVER)),
+            _ => None,
+        }
+    });
+    let outcome = outcome.await;
+    assert!(outcome.contains("succeeded"), "{outcome}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_engine_gets_more_time_for_its_answer() {
+    let outcome = outcome(1, 3_600, |_, request| {
+        let body = if request.path.ends_with("/start") {
+            started()
+        } else {
+            return None;
+        };
+        Some(Answer::Slow(seconds(8), Response::new(200, body)))
+    });
+    let outcome = outcome.await;
+    assert!(outcome.contains("succeeded"), "{outcome}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attempt_that_is_told_to_stop_is_reported() {
+    let outcome = Arc::new(Mutex::new(String::new()));
+    let reported = outcome.clone();
+    let (client, fake) = client(move |_, request| {
+        if request.path.ends_with("/start") {
+            return json(200, &started());
+        }
+        *reported.lock().unwrap() = String::from_utf8(request.body.clone()).unwrap();
+        json(200, ACCEPTED)
+    });
+    let executor = Executor::new(client, "r").handle_fn("k", async |attempt: stepwell::Attempt| {
+        assert!(
+            attempt.time_left() > seconds(3_500),
+            "{:?}",
+            attempt.time_left()
+        );
+        attempt.until_canceled(std::future::pending()).await?
+    });
+    let processed = executor.process_until(message(), sleep(seconds(5))).await;
+    assert_eq!(processed, Processed::Reported { accepted: true });
+    assert!(fake.elapsed() < seconds(6));
+    let outcome = outcome.lock().unwrap();
+    assert!(outcome.contains(r#""class":"interrupted""#), "{outcome}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_can_repeat_requests_forever() {
+    let (client, _) = client(|now, _| {
+        if now < seconds(7_200) {
+            Answer::Refused
+        } else {
+            json(
+                404,
+                r#"{"error":{"code":"not_found","message":"","retryable":false}}"#,
+            )
+        }
+    });
+    let error = client
+        .retry_for(Duration::MAX)
+        .graph("g")
+        .await
+        .unwrap_err();
+    assert!(error.is(&stepwell::ErrorCode::NotFound), "{error}");
 }

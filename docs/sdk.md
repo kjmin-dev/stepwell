@@ -92,19 +92,22 @@ impl Handler for Render {
 | `Failure::waiting(time)` | Ends the attempt while a [job outside](protocol.md#jobs-outside) goes on. The handler runs again after this time, or when `Client::wake` is called for the task, and finds the job in its checkpoint. This is not a failure and costs no try |
 | `idempotency_key()` | A key for external services that recognize repeated requests. All attempts of a generation share it, so a retry does not pay twice for a request whose answer was lost. A handler that sends several requests adds something that tells them apart |
 | `until_canceled(future)` | Runs a future until it finishes or the attempt is over. If the attempt ends first, the future is dropped to cancel its requests, and a failure is returned that `?` passes on |
+| `time_left()` | The time until the attempt has to end because of the pool's `max_attempt_ms`. A handler can pass it on as the time limit of a request |
 | `canceled()`, `is_canceled()` | Resolves, or tells, when the attempt is over, for handlers that need to clean up |
 | `Failure` | One constructor per error class, except for `timeout`, which the SDK reports itself. `transient` accepts any error type, so `?` cannot accidentally pick a class that affects the pool |
 | `Failure::from_status` | Selects a class from an HTTP status: 429 is `throttled`; 401 and 402 are `operator`; 502, 503, and 504 are `unavailable`; 408 and other 5xx are `transient`; and other 4xx are `permanent`. If the service sent `Retry-After`, add it with `.retry_after(duration)` |
 
 For each message, the SDK:
 
-1. Generates a random `executor` value and calls `start`. If the attempt is over or was started elsewhere, it stops here. If the engine does not answer within five seconds, the request is repeated for up to 20 seconds, because the engine may have started the attempt already.
-2. Runs the handler while sending heartbeats concurrently. Time limits are measured from the moment before each request is sent. A heartbeat that fails is repeated after 1 to 2 seconds until the lease ends, whatever `Retry-After` says. Each one may take 10 seconds, but at most half of the time that is left, so a request that hangs leaves time for another one. An attempt therefore survives every outage that ends a few seconds before the handler has to stop.
+1. Generates a random `executor` value and calls `start`. If the attempt is over or was started elsewhere, it stops here. If the engine does not answer, the request is repeated for up to 45 seconds, because the engine may have started the attempt already. The first answer may take five seconds, and every further one twice as long, so that an engine that is only slow can answer.
+2. Runs the handler while sending heartbeats concurrently. Time limits are measured from the moment before the request is sent that the engine has answered. A heartbeat that fails is repeated after 1 to 2 seconds until the lease ends, whatever `Retry-After` says. Each one may take 10 seconds, but at most half of the time that is left, so a request that hangs leaves time for another one. An attempt therefore survives every outage that ends a few seconds before the handler has to stop.
 3. Cancels the attempt if a heartbeat returns `attempt_over`, or shortly before a time limit is reached: five seconds, or a tenth of the time if an attempt may run for less than 50 seconds. A handler that does not finish in this time is dropped, so it never works longer than its lease.
-4. Reports the outcome, retrying until acknowledged for up to 10 minutes. If the handler finishes even though the attempt was canceled, a success is still reported. Otherwise, the SDK reports why it has canceled the attempt: `timeout` if the attempt has run out of time, and `interrupted` if the executor stops or could not reach the engine.
+4. Reports the outcome, retrying until acknowledged for up to 10 minutes. Until the lease ends, the report is repeated every 1 to 2 seconds like a heartbeat, because afterwards the task can fail or run again. If the handler finishes even though the attempt was canceled, a success is still reported. Otherwise, the SDK reports why it has canceled the attempt: `timeout` if the attempt has run out of time, and `interrupted` if the executor stops or could not reach the engine.
 5. Converts a handler panic into a `transient` failure, except [on Workers](#panics-on-workers).
 
-An unreachable engine costs no try. Reading inputs is repeated as long as the attempt may run, and `save_checkpoint` for up to five minutes. If the lease ends first, the attempt is `interrupted`.
+Only the engine itself can refuse a request of an attempt. An error without its [body](protocol.md#errors) comes from something in between, for example a proxy that does not find the engine during a restart, and the request is repeated. The exception is the status 413.
+
+An outage of the engine costs no try if it ends before the lease. Otherwise, the engine counts the attempt as `lost`, although it accepts a success that arrives before the task has finished in another way. Reading inputs is repeated as long as the attempt may run, and `save_checkpoint` for up to five minutes. If the lease ends first, the attempt is `interrupted`.
 
 Heartbeats are sent by the same Tokio task that runs the handler. A long computation therefore has to run on another thread, for example with `tokio::task::spawn_blocking`. Otherwise no heartbeat is sent, and the engine gives the attempt to another executor when the lease ends, after [one or three minutes](core.md#constants).
 
@@ -149,6 +152,8 @@ Executor::new(client, "render-workers")
 - `run` and `run_until` return an error if the engine refuses the first claim, for example because the token has the wrong scope. Later errors are logged, and the loop tries again.
 - If an attempt's kind has no handler, the SDK logs an error without starting it, and the engine offers the attempt again. This allows new kinds to be introduced while older executors are still running.
 - After the shutdown signal arrives, no more attempts are claimed. Running attempts may finish within a configurable grace period, 60 seconds by default; any remaining attempts are canceled and reported as `interrupted`, so replacing executors costs no tries.
+
+A service that receives its messages in another way, for example from a [pull consumer](cloudflare.md#long-tasks), calls `process(message)` for each of them, or `process_until(message, stop)`, which cancels the attempt and reports it as `interrupted` when the future `stop` resolves.
 
 With the `worker` feature, `worker::Binding` is the transport, `worker::read_events` reads the events of a request, and `Executor::handle_batch(batch)` processes a queue batch and acknowledges each message [when it is finished](cloudflare.md#executors). It begins only as many attempts as the invocation has [calls and connections](cloudflare.md#calls-of-a-consumer) for.
 
