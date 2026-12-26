@@ -18,6 +18,11 @@ use crate::{Executor, Request, Response, Secret, SinkRequest, Transport, Transpo
 /// invocations of Workers in one request. The rest is for the consumer itself and for calls of
 /// the handlers.
 const SERVICE_CALLS: u32 = 28;
+/// Attempts of a batch that run at the same time if the engine is reached through the internet.
+/// Only six connections of an invocation can wait for an answer, and every further one waits in a
+/// queue, whether a handler or the SDK has opened it. If each handler waits for one, two are
+/// left for heartbeats and reports. Service bindings do not count.
+const ADDRESS_ATTEMPTS: usize = 4;
 
 /// How to reach the engine.
 #[derive(Debug)]
@@ -37,6 +42,10 @@ impl Binding {
     }
 
     /// Uses an address on the internet, for example `https://stepwell.example`.
+    ///
+    /// Prefer a service binding if the engine runs in the same account. Requests to an address
+    /// share the six connections of an invocation with the handlers, so a batch runs only four
+    /// attempts at the same time, and a handler should not wait for more than one connection.
     pub fn address(address: &str) -> Self {
         Self(Target::Address(address.trim_end_matches('/').to_owned()))
     }
@@ -100,6 +109,10 @@ impl Transport for Binding {
     fn call_limit(&self) -> Option<u32> {
         matches!(self.0, Target::Service(_)).then_some(SERVICE_CALLS)
     }
+
+    fn attempt_limit(&self) -> Option<usize> {
+        matches!(self.0, Target::Address(_)).then_some(ADDRESS_ATTEMPTS)
+    }
 }
 
 /// Reads the events that the engine sends to a Worker.
@@ -138,9 +151,14 @@ impl<T: Transport> Executor<T> {
     /// finished. If the engine could not be reached, the queue delivers it again.
     ///
     /// A [service binding](Binding::service) allows only a few calls in one invocation, and an
-    /// attempt begins only if enough of them are left for its heartbeats and its report. The
-    /// other messages go back to the queue when the batch ends. Consume queues with long tasks
-    /// with a `max_batch_size` of 1.
+    /// attempt begins only if enough of them seem to be left for its heartbeats and its report.
+    /// With an [address](Binding::address), at most four attempts run at the same time. The other
+    /// messages go back to the queue when the batch ends. Consume queues with long tasks with a
+    /// `max_batch_size` of 1.
+    ///
+    /// A panic in a handler ends the invocation and every attempt in it, because a Worker cannot
+    /// catch it. The engine gives these attempts up when their leases end, which costs each of
+    /// them a try.
     ///
     /// # Errors
     ///

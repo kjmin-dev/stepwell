@@ -35,6 +35,9 @@ const LONGEST_DELAY: Duration = Duration::from_secs(30);
 /// Longest pause after an empty answer that came too early. Work may arrive in the meantime.
 const LONGEST_IDLE_DELAY: Duration = Duration::from_secs(5);
 
+/// Error code of the SDK itself: the invocation of a Worker cannot send this request any more.
+pub(crate) const NO_CALLS_LEFT: &str = "no_calls_left";
+
 /// Up to 64 random bits.
 pub(crate) fn random() -> u64 {
     // Only delays and names of executors depend on it. The engine checks the latter.

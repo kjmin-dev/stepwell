@@ -155,13 +155,18 @@ One invocation of a consumer can make [32 calls](https://developers.cloudflare.c
 
 `handle_batch` uses at most 28 calls and leaves the rest to the handlers:
 
-- An attempt begins only if enough calls are left for all of its heartbeats and three tries to report it. Before the first attempt of a kind has started, the SDK assumes that it runs for 15 minutes.
+- Every attempt that has begun keeps three calls for its report, and nothing else can use them. A finished result is therefore never lost because heartbeats, checkpoints, or other attempts have used up the calls.
+- An attempt begins only if enough calls are left for its report and all of its heartbeats. Before the first attempt of a kind has started, the SDK assumes that it runs for 15 minutes. Afterwards, it assumes the longest time seen for this kind in the batch.
+- If a kind is used in pools with different `max_attempt_ms`, an attempt can turn out to be longer than expected, and the heartbeats of the batch can run out of calls. An attempt without a heartbeat stops when its lease ends, is reported as `interrupted`, and runs again without losing a try.
+- A checkpoint is saved only if enough calls remain for the heartbeats and reports of the batch. Otherwise, `save_checkpoint` returns an `interrupted` failure and the attempt goes on. An attempt that is alone in its batch can save at least about one checkpoint in each [interval of heartbeats](core.md#constants), because the checkpoint replaces the heartbeat.
 - The other messages return to the queue when the batch ends. This also happens to messages that could not begin within 30 seconds.
-- If the engine cannot be reached, the pauses between the calls of an attempt grow up to 16 seconds, so an outage does not use up the calls for the report.
+- If the engine cannot be reached, the pauses between the calls of an attempt grow up to 16 seconds, so an outage does not use up the calls. When a report has only its last three calls left, the pauses grow up to four minutes.
 
 All messages of a batch are acknowledged when the last attempt has ended. Therefore, **set `max_batch_size` to 1 unless all tasks of the route finish within a few seconds.** About 12 attempts of a pool with a `max_attempt_ms` of one minute fit into a batch, but only two of a pool with ten minutes, unless they end early. If handlers call other Workers through service bindings, keep their number below four in each batch.
 
-These limits do not apply to `Binding::address`, which sends requests to the public address of the engine. Such requests count as [subrequests](https://developers.cloudflare.com/workers/platform/limits/#subrequests).
+`Binding::address` sends requests to the public address of the engine. They count as [subrequests](https://developers.cloudflare.com/workers/platform/limits/#subrequests) and not as calls, but they need connections. At most [six connections](https://developers.cloudflare.com/workers/platform/limits/#simultaneous-open-connections) of an invocation can wait for the headers of an answer at the same time, and every further request waits until one of them is free. Connections of handlers count as well. If handlers wait for slow services on all six, no heartbeat gets through, and all attempts of the batch lose their leases. Service bindings do not count.
+
+With `Binding::address`, `handle_batch` therefore runs at most four attempts at the same time, which leaves two connections to the SDK if each handler waits for one. The SDK cannot see how many connections a handler opens. If a handler sends several requests at once, choose a `max_batch_size` for which the handlers together wait for at most four. Use a service binding if the engine runs in the same account.
 
 ### Long tasks
 
