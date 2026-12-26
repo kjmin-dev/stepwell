@@ -211,11 +211,12 @@ CREATE TABLE meta (
 ) STRICT;
 
 CREATE TABLE graph_entry (
-  namespace   TEXT    NOT NULL,
-  graph_id    TEXT    NOT NULL,
-  incarnation INTEGER NOT NULL,
-  owner       TEXT    NOT NULL,
-  check_at    INTEGER NOT NULL,
+  namespace    TEXT    NOT NULL,
+  graph_id     TEXT    NOT NULL,
+  incarnation  INTEGER NOT NULL,
+  owner        TEXT    NOT NULL,
+  announced_at INTEGER NOT NULL,
+  check_at     INTEGER NOT NULL,
   PRIMARY KEY (namespace, graph_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -231,15 +232,15 @@ CREATE TABLE pool_entry (
 CREATE INDEX pool_entry_check ON pool_entry (check_at);
 ```
 
-- A graph is entered with `check_at = now + 5 min` before its submission is confirmed. An amendment that makes a settled graph active again updates the entry the same way before the amendment is confirmed.
+- A graph is announced with `announced_at = now` and `check_at = now + 5 min` before its submission is stored. Afterwards, the entry gets the `incarnation`, and `announced_at` becomes 0 unless another submission was announced in the meantime. An amendment also moves `check_at` to five minutes from now or earlier, because it can make a settled graph active again.
 - A sweep runs once per minute and wakes every unit whose `check_at` has passed. Each woken unit handles whatever is due and replies with its next `wake_at`; `check_at` is then set to five minutes after that time, and at least five minutes from now. A unit without a next `wake_at` is checked again after one day.
-- A graph removes its entry after its rows are deleted. If the sweep finds a graph without rows, it removes the entry.
+- A graph removes its entry after its rows are deleted, but only up to its own `incarnation`. If the sweep finds a graph without rows, it removes the entry. Neither removes an entry that was announced in the last five minutes, because a new graph with the same ID may be on its way.
 
 In normal operation, the sweep wakes only units that have nothing to do. It matters when a timer is lost.
 
 ## Measurements
 
-On 2026-12-26, the schemas were run in a local Durable Object runtime (workerd 1.20260730.1) on an Apple M1 that was busy with other work. The engine does not exist yet, so a script executed the transition SQL. The graphs had 300-byte payloads and consisted of chains of four tasks, with one final task that depended on every chain.
+On 2026-12-26, the schemas were run in a local Durable Object runtime (workerd 1.20260730.1) on an Apple M1 that was busy with other work. This was before the engine existed, so a script executed the transition SQL. The graphs had 300-byte payloads and consisted of chains of four tasks, with one final task that depended on every chain.
 
 | Graph | Submit | All transitions | Rows written per task | Size at the end |
 |---|---|---|---|---|

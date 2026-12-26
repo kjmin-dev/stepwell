@@ -26,17 +26,16 @@ Every piece of engine state has its own column and is never stored as a serializ
 
 ### How a transition is stored
 
-The core also drives the transaction loop so every host runs it the same way. For each incoming event, the host creates a [`Transaction`](core.md#interface) and runs the actions it returns:
+The core also decides the order of reads and writes, so every host runs a transaction the same way. For one or more events, the host creates a [state machine](core.md#interface) and does what each step says:
 
 1. Open a transaction and acquire exclusive write access to the graph or pool.
-2. On `Load`, read the requested rows and pass them in.
-3. On `Write`, store the changes. Steps 2 and 3 repeat while follow-up events exist.
-4. On `Commit`, commit the transaction and send the reply to the caller.
-5. Carry out the commands: send messages and set the timer to the earliest `wake_at`.
+2. On `Load`, store the changes, then read the requested rows and pass them in. This repeats while the core needs more rows.
+3. On `Commit`, store the last changes, commit the transaction, and send the replies to the callers.
+4. Carry out the commands: send messages and set the timer to the earliest `wake_at`.
 
 If the host crashes after committing, the commands are lost, but the state is not. Every pending message has a row with a future `wake_at`, and the timer re-creates the message.
 
-If the database connection drops during commit, the host cannot tell whether the commit succeeded. It reruns the event from step 1, which is safe because every event can be repeated.
+If the database connection drops during the commit, the host cannot tell whether it succeeded. The caller gets a retryable error and repeats the request, which is safe because every event can be repeated.
 
 ### What each event loads
 
@@ -47,13 +46,12 @@ Every load includes the graph or pool row itself. For a graph, it also includes 
 | `Submit`, `Amend` | Every row of `task`, `edge`, and `pool_link`, the attempts and slots in use, and the `revision` row after `base_revision`. No payloads or results |
 | `Cancel` | All unfinished tasks, their current attempts, and all slots in use |
 | `Delete` | All pool links |
-| `Start`, `Heartbeat` | The task, the attempt, and its slot. For `Start`, also the payload and the number of dependencies |
-| `Inputs` | The attempt and one page of dependencies with their results |
-| `Complete` | The task, the attempt, the current attempt if different, their slots, and the direct dependents with their `deps_left` |
-| `Resolve` | The task with its stored result, and the key, condition, state, and result digest of each dependency |
+| `Start`, `Heartbeat` | The task, the attempt, the current attempt if different, and their slots. For `Start`, also the payload and the number of dependencies |
+| `Complete` | The same, and the direct dependents with their `deps_left` |
+| Resolve | The task with its stored result, and the key, condition, state, and result digest of each dependency |
 | `Grant` | The pool link, the released slots of this pool, and the first ready tasks in each offered class, one per offer |
-| `BuildReport` | The pool link, the slots of this pool, and the number of ready tasks in each class |
-| `Settle` | The number of tasks in each state if the graph has just settled. While deleting, the pool links and the slots in use |
+| Report | The pool link, the slots of this pool, and the number of ready tasks in each class |
+| Settle | The number of tasks in each state if the graph has just settled. While deleting, the pool links and the slots in use |
 | `Timer` | Up to 1,000 due tasks with their current attempts and slots, due slots, and due pool links |
 | Pushing events, after any event that makes the feed due | The first 100 unacknowledged events or 1 MiB |
 
@@ -64,7 +62,7 @@ Every load includes the graph or pool row itself. For a graph, it also includes 
 
 A pool loads all of its rows because deciding who gets a slot depends on all of them. There are at most 1,000 slots and one demand row per graph and class.
 
-Finishing a task with many dependents updates one row per dependent. A task may have thousands of dependents, so a host has to read and write in batches and never run one statement per row over a network.
+Finishing a task with many dependents updates one row per dependent. A task may have thousands of dependents, so a host that reaches its database over a network reads and writes them in batches.
 
 ### Tests for every database
 
