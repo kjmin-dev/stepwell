@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "books"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "stepwell",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "books-worker"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2201,7 +2201,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stepwell"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -2221,7 +2221,7 @@ dependencies = [
 
 [[package]]
 name = "stepwell-bench"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "stepwell",
@@ -2230,7 +2230,7 @@ dependencies = [
 
 [[package]]
 name = "stepwell-cloudflare"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "form_urlencoded",
  "futures-util",
@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "stepwell-core"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "hmac",
  "sha2 0.11.3",
@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "stepwell-host"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "form_urlencoded",
@@ -2269,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "stepwell-protocol"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "hmac",
@@ -2280,7 +2280,7 @@ dependencies = [
 
 [[package]]
 name = "stepwell-server"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "clap",
@@ -2309,7 +2309,7 @@ dependencies = [
 
 [[package]]
 name = "stepwell-shared"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "futures-util",
  "mysql_async",
@@ -2324,14 +2324,14 @@ dependencies = [
 
 [[package]]
 name = "stepwell-sim"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "stepwell-core",
 ]
 
 [[package]]
 name = "stepwell-sqlite"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "rusqlite",
  "stepwell-core",

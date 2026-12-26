@@ -1,18 +1,21 @@
 # Working in `stepwell`
 
-`stepwell` is a durable task-graph engine that runs as a separate service. The project is still at the design stage: `docs/` holds the specification, and every crate is currently empty.
+`stepwell` is a durable task-graph engine that runs as a separate service. `docs/` holds the specification, which the code has to follow.
 
 ## Directory map
 
 | Path | Ownership |
 |---|---|
-| `crates/stepwell-core` | Pure graph and pool state machines (zero dependencies) |
+| `crates/stepwell-core` | Pure graph and pool state machines (no dependencies except SHA-256 and HMAC) |
 | `crates/stepwell-protocol` | Public protocol message types (no dependency on the core) |
-| `crates/stepwell-sqlite`, `crates/stepwell-postgres`, `crates/stepwell-mysql` | Per-database schema, queries, and migrations; all SQL lives here |
+| `crates/stepwell-host` | What both hosts share: routing, tokens, checking requests, responses, internal messages, and logs |
+| `crates/stepwell-sqlite`, `crates/stepwell-shared` | Schemas, queries, and migrations for SQLite, and for PostgreSQL and MySQL; all SQL lives here |
 | `crates/stepwell-cloudflare` | Cloudflare host (Durable Objects, alarms, Queues); no scheduling logic |
 | `crates/stepwell-server` | Standalone server host; no scheduling logic |
 | `crates/stepwell-sim` | Fault-injecting simulator and invariant checks |
-| `crates/stepwell` | Application and executor SDK (depends only on the protocol) |
+| `crates/stepwell` | Application and executor SDK (depends only on the protocol, except for its `testing` feature) |
+| `crates/stepwell-bench` | Measures a running engine |
+| `examples/books`, `examples/books-worker` | Example applications for the server and for Cloudflare |
 | `docs/design.md` | Overview: service boundaries, rules, guarantees, and reasons |
 | `docs/core.md` | Spec for all transitions, internal messages, constants, hashes, and tokens |
 | `docs/protocol.md` | Spec for wire messages and version compatibility |
@@ -22,7 +25,7 @@
 | `docs/sdk.md` | Spec for the SDK |
 | `docs/operations.md` | Credentials, logs, metrics, sizing, upgrades, and backups |
 | `docs/testing.md` | Spec for the simulator, storage tests, end-to-end tests, and performance goals |
-| `ROADMAP.md` | Planned milestones and exit criteria |
+| `ROADMAP.md` | What is complete and what is left before the release |
 
 When you change behavior, update its spec doc in the same change. If a spec leaves a question open or contradicts another spec, settle it in the spec before writing code.
 
@@ -47,3 +50,7 @@ When you change behavior, update its spec doc in the same change. If a spec leav
 | Run Rust fmt, lint, test, and doc checks | `mise run check:rust` |
 | Check Markdown links and anchors | `mise run check:docs` |
 | Lint GitHub Actions workflows | `mise run check:workflows` |
+| Test the storage and the server on PostgreSQL and MySQL | `mise run check:databases`, see [CONTRIBUTING.md](CONTRIBUTING.md) |
+| Build both Workers and test them on the local runtime | `mise run check:cloudflare` |
+| Simulate 100,000 runs with faults | `mise run simulate` |
+| Check that the tests find deliberate errors | `mise run mutations` |

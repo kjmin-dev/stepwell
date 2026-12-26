@@ -4,9 +4,9 @@
 
 stepwell is a small, durable task-graph engine in Rust that runs as a separate service. It is named after the stepped wells built to hold water through the dry season.
 
-> **Status: design stage.** This repository contains only the specification and an empty workspace; nothing is implemented or published yet.
+> **Status: 1.0 is complete but not released.** Everything below works and is tested, but no version has been published and nobody has used it in production yet. [ROADMAP.md](ROADMAP.md) lists what is left before the release.
 
-stepwell targets workloads that fan out into many slow, rate-limited, or unreliable calls. The design covers:
+stepwell is made for workloads that fan out into many slow, rate-limited, or unreliable calls:
 
 - **Durable graphs:** task dependencies, retries, timeouts, and cancellation survive crashes and duplicate messages.
 - **Shared pools:** concurrency limits apply across graphs, with priority classes and fair sharing between owners.
@@ -14,6 +14,58 @@ stepwell targets workloads that fan out into many slow, rate-limited, or unrelia
 - **Ordered events:** each graph produces a numbered event stream so an application can record outcomes such as metered usage exactly once.
 
 stepwell is not a general workflow platform. It does not replay arbitrary code or define a workflow language; see [alternatives considered](docs/design.md#alternatives-considered) for a comparison with other tools.
+
+## Try it
+
+The server needs no database for a first try. To build it, you need [rustup](https://rustup.rs), a C and C++ compiler, and CMake:
+
+```sh
+git clone https://github.com/kjmin-dev/stepwell
+cd stepwell
+cargo install --locked --path crates/stepwell-server
+stepwell-server init    # writes stepwell.toml with the settings and stepwell.env with tokens
+stepwell-server serve
+```
+
+In another terminal, run the [example](examples/books/src/main.rs) in the same directory. It renders the pages of a book at the same time, binds them, changes one page, and runs only what that change affects:
+
+```sh
+. ./stepwell.env
+cargo run -p books
+```
+
+An application needs one dependency, the crate `stepwell`. Until the release, add it with `cargo add stepwell --git https://github.com/kjmin-dev/stepwell`:
+
+```rust
+use stepwell::{Attempt, Client, Executor, Graph, Pool, Success, Task};
+
+// Pools limit how many tasks run at the same time. Configure them once.
+let admin = Client::new(address, admin_token)?;
+admin.configure_pool("render", &Pool::new("workers", 4)).await?;
+admin.configure_pool("cpu", &Pool::new("workers", 1)).await?;
+
+// Submit work.
+let client = Client::new(address, client_token)?;
+let graph = Graph::new("user-42")
+    .task(Task::new("page-1", "render", "render").payload(&page_1)?)
+    .task(Task::new("page-2", "render", "render").payload(&page_2)?)
+    .task(Task::new("book", "bind", "cpu").after("page-1").after("page-2"));
+client.submit("book-9", &graph).await?;
+
+// Do the work, in this program or in another one.
+Executor::new(Client::new(address, executor_token)?, "workers")
+    .concurrency(8)
+    .handle_fn("render", async |attempt: Attempt| {
+        let page: Page = attempt.payload()?;
+        let file = attempt.until_canceled(render(page)).await??;
+        Success::json(&file)
+    })
+    .handle_fn("bind", bind)
+    .run()
+    .await?;
+```
+
+The SDK takes care of heartbeats, cancellation, retries, and reports. [docs/sdk.md](docs/sdk.md) describes it, including an engine in memory for tests. Programs in other languages use the [HTTP protocol](docs/protocol.md).
 
 ## How it fits together
 
@@ -24,7 +76,7 @@ application ── graphs ──▶ stepwell ── attempts ──▶ executors
 
 The application submits graphs and consumes events; stepwell schedules tasks and dispatches attempts to executors, which do the work and report outcomes. All three components are deployed and scaled independently.
 
-Two hosts are planned for the engine:
+The engine runs on two hosts:
 
 - **Cloudflare:** runs as a dedicated Worker using Durable Objects and Queues, with no servers to manage.
 - **Standalone server:** a single executable for VMs or containers. It can run as one instance on local SQLite files, or as any number of instances sharing PostgreSQL (18 or 19) or MySQL (9.7 or 26.10).
@@ -39,7 +91,7 @@ Two hosts are planned for the engine:
 - [SDK](docs/sdk.md): the Rust crate for applications and executors
 - [Operations](docs/operations.md): credentials, monitoring, sizing, upgrades, and backups
 - [Testing](docs/testing.md): fault simulation, database and end-to-end tests, and performance goals
-- [Roadmap](ROADMAP.md): milestones through 1.0 and their exit criteria
+- [Roadmap](ROADMAP.md): what is complete and what is left before the release
 - [Repository rules](AGENTS.md): crate boundaries, engineering invariants, and check commands
 
 ## Workspace
@@ -49,11 +101,15 @@ Two hosts are planned for the engine:
 | [`stepwell`](crates/stepwell) | SDK for applications and executors |
 | [`stepwell-core`](crates/stepwell-core) | Pure state machines for graphs and pools |
 | [`stepwell-protocol`](crates/stepwell-protocol) | Public protocol message types |
-| [`stepwell-sqlite`](crates/stepwell-sqlite) | SQLite schema, queries, and migrations |
+| [`stepwell-host`](crates/stepwell-host) | What both hosts do in the same way |
+| [`stepwell-sqlite`](crates/stepwell-sqlite) | SQLite schemas, queries, and migrations |
 | [`stepwell-shared`](crates/stepwell-shared) | PostgreSQL and MySQL schemas, queries, and migrations |
 | [`stepwell-cloudflare`](crates/stepwell-cloudflare) | Cloudflare Worker host |
 | [`stepwell-server`](crates/stepwell-server) | Standalone server host |
 | [`stepwell-sim`](crates/stepwell-sim) | Fault-injecting simulator |
+| [`stepwell-bench`](crates/stepwell-bench) | Measures a running engine |
+
+`examples/` contains an application for the [server](examples/books) and one for [Cloudflare](examples/books-worker).
 
 ## Development
 
@@ -64,6 +120,8 @@ mise trust
 mise install
 mise run check
 ```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) describes the other checks. Please report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
