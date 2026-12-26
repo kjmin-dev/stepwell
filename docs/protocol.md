@@ -487,6 +487,7 @@ Pools cannot be deleted. A pool with capacity 0 grants no slots, and its tasks w
 | 403 | `forbidden` | No | The API token has the wrong scope |
 | 404 | `not_found` | No | The graph, task, pool, or endpoint does not exist |
 | 405 | `method_not_allowed` | No | The endpoint exists for another method |
+| 408 | `request_timeout` | Yes | The body of the request did not arrive [in time](server.md#overload) |
 | 409 | `graph_exists` | No | Another graph with this ID exists |
 | 409 | `revision_conflict` | No | The graph is at a different revision |
 | 409 | `incarnation_changed` | No | The graph has a new incarnation |

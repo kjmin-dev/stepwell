@@ -19,6 +19,7 @@ use stepwell_shared::{Options, Shared};
 use crate::config::{Config, LogFormat, LogLevel, Storage as StorageConfig, Tls};
 use crate::engine::Engine;
 use crate::http;
+use crate::listener::{Connection, Listener};
 use crate::storage::sqlite::Files;
 use crate::storage::{Storage, StorageError};
 
@@ -380,10 +381,8 @@ async fn serve(path: PathBuf, config: Config) -> Result<(), Failure> {
     };
     let stopping = engine.clone();
     let server = axum::serve(
-        axum::serve::ListenerExt::tap_io(public, |connection| {
-            let _ = connection.set_nodelay(true);
-        }),
-        http::public(engine.clone()).into_make_service(),
+        Listener(public),
+        http::public(engine.clone()).into_make_service_with_connect_info::<Connection>(),
     )
     .with_graceful_shutdown(async move { stopping.stopped().await });
     let server = tokio::spawn(server.into_future());

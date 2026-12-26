@@ -58,6 +58,8 @@ error_codes! {
     NotFound = "not_found", 404, false;
     /// The endpoint exists for another method.
     MethodNotAllowed = "method_not_allowed", 405, false;
+    /// The request did not arrive in time.
+    RequestTimeout = "request_timeout", 408, true;
     /// Another graph with this ID exists.
     GraphExists = "graph_exists", 409, false;
     /// The graph has another revision.

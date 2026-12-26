@@ -184,7 +184,8 @@ fn codes_agree_with_their_text() {
         assert_eq!(ErrorCode::from(code.as_str()), *code);
         assert_eq!(
             code.is_retryable(),
-            code.status() >= 500 || *code == ErrorCode::GraphDeleting
+            code.status() >= 500
+                || matches!(code, ErrorCode::GraphDeleting | ErrorCode::RequestTimeout)
         );
     }
 }
