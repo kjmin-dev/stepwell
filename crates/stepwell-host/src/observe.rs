@@ -98,6 +98,7 @@ pub fn graph_note(observer: &impl Observer, id: &UnitId, note: &Note) {
             log("graph settled", Some(*revision), None);
         }
         Note::Canceled => log("graph canceled", None, None),
+        Note::Deleting => {}
         Note::Deleted { .. } => log("graph deleted", None, None),
         Note::Started {
             pool,

@@ -667,6 +667,7 @@ impl<'a> World<'a> {
                 Note::Amended { .. } => self.count("amended"),
                 Note::Settled { .. } => self.count("settled"),
                 Note::Canceled => self.count("canceled"),
+                Note::Deleting => self.count("deleting"),
                 Note::Deleted { .. } => self.count("deleted"),
                 Note::Started { .. } => self.count("started"),
                 Note::Finished { state, .. } => self.count(&format!("finished: {state}")),

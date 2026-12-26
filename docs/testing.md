@@ -122,7 +122,7 @@ The tests in `crates/stepwell-server/tests` start the real executable and use it
 
 The graph must settle, the application must have received every finished generation of each task as one event, and concurrent attempts must never exceed the capacity of a pool.
 
-Other tests cover restoring a backup with `recover`, changing the configuration while the server runs, an attempt that its executor loses, and the shutdown sequence.
+Unit tests of the server cover events that arrive before their unit is restored. Other tests cover restoring a backup with `recover`, changing the configuration while the server runs, an attempt that its executor loses, and the shutdown sequence.
 
 ### On Cloudflare
 
@@ -160,7 +160,7 @@ These results do not come from the reference hardware. They were measured on 202
 | From the end of a task to the start of the next one, median | 1.4 ms | 3.3 ms | 7.0 ms |
 | The same, 99th percentile | 4.3 ms | 8.4 ms | 28.4 ms |
 
-Each scenario ran 10,000 tasks. After all of them, the server used 250 MB of memory with SQLite and less than 120 MB with a shared database. With 1,000 graphs, the rate stays above half of that of a single graph.
+Each scenario ran 10,000 tasks. After all of them, the server used 430 MB of memory with SQLite, most of it for 1,000 open databases, and less than 120 MB with a shared database. With 1,000 graphs, the rate stays above half of that of a single graph.
 
 On the local Workers runtime, one graph reached 67 to 150 tasks per second. Results from a Cloudflare account do not exist yet.
 

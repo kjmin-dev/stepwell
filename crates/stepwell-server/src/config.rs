@@ -130,6 +130,8 @@ pub struct Limits {
     pub requests: usize,
     /// Requests that wait for attempts or events.
     pub waiting_requests: usize,
+    /// SQLite databases that stay open at the same time.
+    pub open_databases: usize,
     /// Time for running requests to finish after a stop signal.
     pub shutdown_seconds: u64,
 }
@@ -139,6 +141,7 @@ impl Default for Limits {
         Self {
             requests: 1_024,
             waiting_requests: 10_000,
+            open_databases: 2_048,
             shutdown_seconds: 30,
         }
     }
@@ -308,6 +311,9 @@ impl Config {
         if file.limits.requests == 0 {
             return Err("limits.requests has to be at least 1".into());
         }
+        if file.limits.open_databases == 0 {
+            return Err("limits.open_databases has to be at least 1".into());
+        }
         let access = Access {
             tokens: Tokens::new(&file.tokens)?,
             keys: keys(&file.keys)?,
@@ -409,6 +415,10 @@ mod tests {
             (base.replace(KEY, "file:/missing"), "cannot read /missing"),
             (format!("colour = 1\n{base}"), "unknown field `colour`"),
             (format!("{base}[limits]\nrequests = 0"), "limits.requests"),
+            (
+                format!("{base}[limits]\nopen_databases = 0"),
+                "limits.open_databases",
+            ),
             (
                 format!("{base}[sinks.a.b]\nurl = \"ftp://x\"\nsecrets = [\"whsec_a\"]"),
                 "sinks.a.b.url",

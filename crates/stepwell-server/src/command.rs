@@ -318,6 +318,22 @@ fn shared_options(config: &Config) -> Option<Options> {
     })
 }
 
+/// Raises the limit of the system for open files, because every open database has two and every
+/// connection has one. Returns how many databases may stay open: at most a quarter of the limit, so
+/// that half of the files are left for connections.
+fn open_databases(wanted: usize) -> usize {
+    let files = rlimit::increase_nofile_limit(65_536).unwrap_or(256);
+    let most = usize::try_from(files / 4).unwrap_or(usize::MAX).max(1);
+    if wanted > most {
+        tracing::warn!(
+            wanted,
+            used = most,
+            "limits.open_databases is too high for the number of files that the system allows"
+        );
+    }
+    wanted.min(most)
+}
+
 async fn open(config: &Config) -> Result<Storage, StorageError> {
     if let Some(options) = shared_options(config) {
         let shared = Shared::new(&options)?;
@@ -327,7 +343,8 @@ async fn open(config: &Config) -> Result<Storage, StorageError> {
     let StorageConfig::Sqlite(directory) = &config.storage else {
         return Err(StorageError::Failed("unknown storage".into()));
     };
-    Ok(Storage::Sqlite(Files::open(directory)?))
+    let databases = open_databases(config.limits.open_databases);
+    Ok(Storage::Sqlite(Files::open(directory, databases)?))
 }
 
 /// Opens the storage. A database that starts at the same time as the server may need a moment.
@@ -351,8 +368,6 @@ async fn listen(address: SocketAddr) -> Result<TcpListener, Failure> {
 
 async fn serve(path: PathBuf, config: Config) -> Result<(), Failure> {
     let log = start_log(config.log, config.log_format);
-    // Every open graph and every connection needs a file.
-    let _ = rlimit::increase_nofile_limit(65_536);
     let storage = open_patiently(&config).await?;
     let (time, storage_name) = (config.shutdown_time(), config.storage.to_string());
     let engine = Engine::new(storage, config.access, &config.limits).map_err(failed)?;
@@ -440,7 +455,10 @@ async fn wait_for_stop(reload: impl Fn()) -> Result<Duration, Failure> {
 
 async fn check(_: PathBuf, config: Config) -> Result<(), Failure> {
     let files = match &config.storage {
-        StorageConfig::Sqlite(directory) => Some(Files::open(directory)),
+        StorageConfig::Sqlite(directory) => {
+            let databases = open_databases(config.limits.open_databases);
+            Some(Files::open(directory, databases))
+        }
         _ => None,
     };
     let storage = match files {

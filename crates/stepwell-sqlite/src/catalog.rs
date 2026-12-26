@@ -210,7 +210,8 @@ pub fn set_check<C: Connection>(
     Ok(())
 }
 
-/// Every unit, in the order of their names.
+/// Every unit, in the order of their next check. Those that have something to do come early,
+/// because a unit without a timer is checked much later.
 ///
 /// # Errors
 ///
@@ -220,6 +221,7 @@ pub fn all<C: Connection>(db: &C) -> Result<Vec<UnitId>, Error<C::Error>> {
     let graphs = "SELECT namespace, graph_id, check_at FROM graph_entry";
     let mut units = read(db, pools, &[], unit(UnitKind::Pool))?;
     units.extend(read(db, graphs, &[], unit(UnitKind::Graph))?);
+    units.sort_by_key(|(_, check_at)| *check_at);
     Ok(units.into_iter().map(|(unit, _)| unit).collect())
 }
 

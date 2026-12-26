@@ -21,8 +21,9 @@ use tokio::sync::SemaphorePermit;
 
 use crate::engine::Engine;
 use crate::listener::Connection;
+use crate::storage::Storage;
 
-/// How often a waiting request looks for events of other instances.
+/// How often a waiting request looks for events of other instances that share the database.
 const POLL: Duration = Duration::from_millis(500);
 
 /// Longest time without any new part of a body.
@@ -390,6 +391,8 @@ async fn read(
     };
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + wait;
+    // With SQLite, every event is announced in this process.
+    let poll = matches!(engine.storage, Storage::Shared(_)).then_some(POLL);
     let watcher = engine.watch(id);
     let result = loop {
         let announced = watcher.notify.notified();
@@ -401,10 +404,12 @@ async fn read(
         if !is_empty(&view) || tokio::time::Instant::now() >= deadline || engine.is_stopping() {
             break response::view(&id.name, &query, &view);
         }
-        let poll = (tokio::time::Instant::now() + POLL).min(deadline);
+        let look_again = poll.map_or(deadline, |poll| {
+            (tokio::time::Instant::now() + poll).min(deadline)
+        });
         tokio::select! {
             () = announced => {}
-            () = tokio::time::sleep_until(poll) => {}
+            () = tokio::time::sleep_until(look_again) => {}
             () = engine.stopped() => {}
         }
     };

@@ -228,6 +228,55 @@ async fn waiting_requests_are_answered_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_waits_for_events_notices_every_change() {
+    let server = Server::start(&[]).await;
+    let pool = Pool::new("work", 1);
+    server.admin().configure_pool("work", &pool).await.unwrap();
+    let client = server.client();
+    let long = Duration::from_secs(25);
+    let wait = |id: &'static str, after: i64, time: Duration| {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let result = client.events(id, after, time).await;
+            (result, started.elapsed())
+        })
+    };
+    // The graph has one event after it has settled, and none before.
+    for id in ["finished", "canceled"] {
+        client.submit(id, &wide(1, "work")).await.unwrap();
+    }
+    let (nothing, time) = wait("canceled", 0, Duration::from_secs(1)).await.unwrap();
+    assert_eq!(nothing.unwrap().events.len(), 0);
+    assert!((1.0..3.0).contains(&time.as_secs_f64()), "{time:?}");
+    let readers = [wait("finished", 0, long), wait("canceled", 0, long)];
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.cancel("canceled").await.unwrap();
+    let worker = tokio::spawn(adder(&server, "work", 1).run());
+    for reader in readers {
+        let (list, time) = reader.await.unwrap();
+        assert!(list.unwrap().last_seq > 0);
+        assert!(time < Duration::from_secs(10), "{time:?}");
+    }
+    // A graph that is deleted, and another one that takes its place.
+    let known = client.events("canceled", 0, long).await.unwrap().last_seq;
+    let readers = [wait("canceled", known, long), wait("canceled", known, long)];
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.delete("canceled").await.unwrap();
+    client.submit("canceled", &wide(1, "work")).await.unwrap();
+    for reader in readers {
+        let (list, time) = reader.await.unwrap();
+        // The reader sees either no graph or the first event of the new one.
+        match list {
+            Ok(list) => assert!(list.last_seq > known),
+            Err(error) => assert!(error.is(&ErrorCode::NotFound), "{error}"),
+        }
+        assert!(time < Duration::from_secs(10), "{time:?}");
+    }
+    worker.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_sink_that_fails_gets_the_events_later() {
     let sink = Sink::start().await;
     sink.fail(3);

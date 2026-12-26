@@ -14,7 +14,7 @@ use stepwell_host::observe::{Label, Level, Observer, Record, graph_note, pool_no
 use stepwell_protocol::ErrorCode;
 use stepwell_shared::Shared;
 use stepwell_sqlite::catalog;
-use tokio::sync::{Notify, Semaphore, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use crate::config::{Access, Limits};
 use crate::metrics::Metrics;
@@ -29,8 +29,10 @@ const MAX_BATCH: usize = 256;
 const RETRY: Millis = 1_000;
 /// Units that the sweep wakes at once.
 const SWEEP: u32 = 500;
-/// Units that are read at the same time after a start.
-const WAKE_PARALLEL: usize = 50;
+/// Units that are restored at the same time after a start, while requests are processed.
+const RESTORE_PARALLEL: u32 = 16;
+/// Time after which a unit that could not be restored is tried again.
+const RESTORE_RETRY: Millis = 60_000;
 /// How often an instance looks for due timers in a shared database.
 const POLL_TIMERS: Duration = Duration::from_millis(500);
 /// How often an instance looks for offers in a shared database while executors wait.
@@ -65,6 +67,7 @@ impl<U: Handled> Drop for Handling<U> {
         if std::thread::panicking() {
             tracing::error!(unit = %self.id, "a bug has interrupted a transaction; trying again");
         }
+        self.engine.announce(&self.id);
         self.engine.set_timer(&self.id, Some(now() + RETRY));
     }
 }
@@ -113,6 +116,9 @@ pub struct Engine {
     graphs: Units<Graph>,
     pools: Units<Pool>,
     timers: Timers,
+    /// Units whose timers and offers were not read since the start. A unit is restored by the task
+    /// that handles its events, before the first one.
+    unrestored: Mutex<HashSet<UnitId>>,
     known_pools: Mutex<HashSet<UnitId>>,
     watchers: Mutex<HashMap<UnitId, Arc<Notify>>>,
     active: AtomicUsize,
@@ -151,6 +157,9 @@ pub trait Handled: Machine {
     const LABEL: &'static str;
     /// The event of a timer.
     fn timer() -> Self::Event;
+    /// The event after a start if events of this incarnation were being pushed. Nobody else can be
+    /// sending them.
+    fn interrupted(incarnation: Millis) -> Option<Self::Event>;
     /// Waiting events of this kind.
     fn units(engine: &Engine) -> &Units<Self>;
     /// Handles what happened, and carries out the commands.
@@ -216,6 +225,7 @@ impl Engine {
             graphs: Units::default(),
             pools: Units::default(),
             timers: Timers::default(),
+            unrestored: Mutex::default(),
             known_pools: Mutex::default(),
             watchers: Mutex::default(),
             active: AtomicUsize::new(0),
@@ -309,7 +319,65 @@ impl Engine {
         }
         units.insert(id.clone(), vec![item]);
         drop(units);
-        tokio::spawn(run_unit::<U>(self.clone(), id.clone(), self.working()));
+        let working = self.working();
+        tokio::spawn(run_unit::<U>(self.clone(), id.clone(), working, None));
+    }
+
+    /// Restores a unit after a start. The permit is given back when this is done.
+    fn restore_soon<U: Handled>(self: &Arc<Self>, id: &UnitId, permit: OwnedSemaphorePermit) {
+        let mut units = lock(&U::units(self).0);
+        if units.contains_key(id) {
+            // An event has arrived already, and its task restores the unit.
+            return;
+        }
+        units.insert(id.clone(), Vec::new());
+        drop(units);
+        let working = self.working();
+        tokio::spawn(run_unit::<U>(
+            self.clone(),
+            id.clone(),
+            working,
+            Some(permit),
+        ));
+    }
+
+    /// Reads what exists only in memory: the timer and the offers of a unit, and whether events
+    /// were being pushed. Only the task of the unit calls this, before it handles any event, so
+    /// nothing that is read here can be out of date.
+    async fn restore<U: Handled>(&self, id: &UnitId) {
+        let Storage::Sqlite(files) = &self.storage else {
+            return;
+        };
+        if !lock(&self.unrestored).contains(id) {
+            return;
+        }
+        match files.wake(id.clone()).await {
+            Ok(woken) => {
+                // The sweep removes the entry of a unit without rows.
+                let woken = woken.unwrap_or_default();
+                self.set_timer(id, woken.wake_at);
+                for dispatch in woken.offers {
+                    self.offers.add(dispatch);
+                }
+                if let Some(event) = woken.push.and_then(U::interrupted) {
+                    // This happened before all events that wait.
+                    let mut units = lock(&U::units(self).0);
+                    let inbox = units.entry(id.clone()).or_default();
+                    inbox.insert(
+                        0,
+                        Item {
+                            event,
+                            answer: None,
+                        },
+                    );
+                }
+                lock(&self.unrestored).remove(id);
+            }
+            Err(error) => {
+                tracing::error!(unit = %id, %error, "a unit cannot be restored");
+                self.set_timer(id, Some(now() + RESTORE_RETRY));
+            }
+        }
     }
 
     /// Gives an event to its unit and waits for the reply.
@@ -332,7 +400,8 @@ impl Engine {
         })
     }
 
-    /// Announces events that are appended to a graph.
+    /// Announces events that are appended to a graph, and its deletion. The announcement follows
+    /// the commit, so a watcher that reads the graph after this call misses nothing.
     pub fn watch(self: &Arc<Self>, id: &UnitId) -> Watcher {
         let notify = lock(&self.watchers).entry(id.clone()).or_default().clone();
         Watcher {
@@ -438,9 +507,14 @@ impl Engine {
     pub async fn start(self: &Arc<Self>) -> Result<(), StorageError> {
         match &self.storage {
             Storage::Sqlite(files) => {
-                self.restore_timers(files).await?;
+                let units = self.list_units(files).await?;
                 tokio::spawn(run_timers(self.clone()));
-                tokio::spawn(run_sweep(self.clone(), files.clone()));
+                let (engine, files_of_sweep) = (self.clone(), files.clone());
+                tokio::spawn(async move {
+                    restore_all(&engine, units).await;
+                    // It would find units that were not restored yet.
+                    run_sweep(engine, files_of_sweep).await;
+                });
                 tokio::spawn(repeat_offers(self.clone(), files.clone()));
             }
             Storage::Shared(shared) => {
@@ -452,40 +526,36 @@ impl Engine {
         Ok(())
     }
 
-    /// Reads the timers and the offers of all units, which exist only in memory.
-    async fn restore_timers(self: &Arc<Self>, files: &Arc<Files>) -> Result<(), StorageError> {
+    /// Remembers which units have to be restored. Has to be called before any event.
+    async fn list_units(&self, files: &Arc<Files>) -> Result<Vec<UnitId>, StorageError> {
         let units = files.all().await?;
-        let count = units.len();
-        let mut running = tokio::task::JoinSet::new();
-        for unit in units {
-            if running.len() == WAKE_PARALLEL {
-                running.join_next().await;
-            }
-            let (engine, files) = (self.clone(), files.clone());
-            running.spawn(async move {
-                match files.wake(unit.clone()).await {
-                    Ok(Some(woken)) => {
-                        engine.set_timer(&unit, woken.wake_at);
-                        for dispatch in woken.offers {
-                            engine.offers.add(dispatch);
-                        }
-                        if let Some(incarnation) = woken.push {
-                            // Nobody else can be sending these events.
-                            let event = graph::Event::FeedFailed { incarnation };
-                            engine.post::<Graph>(&unit, event, None);
-                        }
-                    }
-                    // The sweep removes the entry.
-                    Ok(None) => {}
-                    Err(error) => tracing::error!(%unit, %error, "a unit cannot be opened"),
-                }
-            });
+        lock(&self.unrestored).extend(units.iter().cloned());
+        Ok(units)
+    }
+}
+
+/// Restores all units while the server works already.
+async fn restore_all(engine: &Arc<Engine>, units: Vec<UnitId>) {
+    let count = units.len();
+    let permits = Arc::new(Semaphore::new(RESTORE_PARALLEL as usize));
+    for unit in units {
+        let Ok(permit) = permits.clone().acquire_owned().await else {
+            return;
+        };
+        if engine.is_stopping() {
+            return;
         }
-        while running.join_next().await.is_some() {}
-        if count > 0 {
-            tracing::info!(units = count, "restored timers and offers");
+        if !lock(&engine.unrestored).contains(&unit) {
+            continue;
         }
-        Ok(())
+        match unit.kind {
+            UnitKind::Graph => engine.restore_soon::<Graph>(&unit, permit),
+            UnitKind::Pool => engine.restore_soon::<Pool>(&unit, permit),
+        }
+    }
+    let _all = permits.acquire_many(RESTORE_PARALLEL).await;
+    if count > 0 {
+        tracing::info!(units = count, "restored timers and offers");
     }
 }
 
@@ -511,14 +581,21 @@ fn kind_of(event: &impl std::fmt::Debug) -> String {
     name.0
 }
 
-/// Handles the events of a unit until none are left.
-async fn run_unit<U: Handled>(engine: Arc<Engine>, id: UnitId, _working: Working) {
+/// Restores a unit if necessary, and then handles its events until none are left.
+async fn run_unit<U: Handled>(
+    engine: Arc<Engine>,
+    id: UnitId,
+    _working: Working,
+    restoring: Option<OwnedSemaphorePermit>,
+) {
     let mut handling = Handling::<U> {
         engine: engine.clone(),
         id: id.clone(),
         answers: Vec::new(),
         is_done: false,
     };
+    engine.restore::<U>(&id).await;
+    drop(restoring);
     loop {
         let items = {
             let mut units = lock(&U::units(&engine).0);
@@ -574,6 +651,8 @@ async fn run_unit<U: Handled>(engine: Arc<Engine>, id: UnitId, _working: Working
                 }
             }
             Err(error) => {
+                // It may have been stored nevertheless.
+                engine.announce(&id);
                 let error = ApiError::from(error);
                 for answer in handling.answers.drain(..).flatten() {
                     let _ = answer.send(Err(error.clone()));
@@ -742,6 +821,10 @@ impl Handled for Graph {
         graph::Event::Timer
     }
 
+    fn interrupted(incarnation: Millis) -> Option<graph::Event> {
+        Some(graph::Event::FeedFailed { incarnation })
+    }
+
     fn units(engine: &Engine) -> &Units<Self> {
         &engine.graphs
     }
@@ -760,6 +843,7 @@ impl Handled for Graph {
                 graph::Note::Settled { .. }
                     | graph::Note::Canceled
                     | graph::Note::Finished { .. }
+                    | graph::Note::Deleting
                     | graph::Note::Deleted { .. }
             );
             if let graph::Note::Deleted { incarnation } = note {
@@ -862,6 +946,10 @@ impl Handled for Pool {
         pool::Event::Timer
     }
 
+    fn interrupted(_: Millis) -> Option<pool::Event> {
+        None
+    }
+
     fn units(engine: &Engine) -> &Units<Self> {
         &engine.pools
     }
@@ -896,7 +984,7 @@ mod tests {
             let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
             let config = format!("storage = \"sqlite:x\"\n[keys]\ncurrent = 1\n1 = \"{key}\"");
             let config = crate::config::Config::parse(&config).unwrap();
-            let storage = Storage::Sqlite(Files::open(&directory).unwrap());
+            let storage = Storage::Sqlite(Files::open(&directory, 8).unwrap());
             let engine = Engine::new(storage, config.access, &config.limits).unwrap();
             Self(engine, directory)
         }
@@ -913,7 +1001,6 @@ mod tests {
     async fn a_unit_stays_usable_after_a_panic() {
         let bench = Bench::new("stepwell-panic");
         let engine = &bench.0;
-        let name = |text: &str| Name::new(text).unwrap();
         let id = UnitId::pool(name("n"), name("p"));
         engine.panics.store(true, Ordering::Relaxed);
         // The second one arrives while the first one is handled.
@@ -928,6 +1015,135 @@ mod tests {
         engine.ask::<Pool>(&id, pool::Event::Resume).await.unwrap();
         engine.shut_down(Duration::from_secs(1)).await;
         assert_eq!(engine.active.load(Ordering::Relaxed), 0);
+    }
+
+    fn name(text: &str) -> Name {
+        Name::new(text).unwrap()
+    }
+
+    /// Two independent tasks in the pool `p`.
+    fn submission(sink: Option<&str>) -> graph::Event {
+        let task = |key: &str| graph::TaskSpec {
+            key: name(key),
+            kind: name("k"),
+            pool: name("p"),
+            class: 0,
+            max_tries: 1,
+            max_attempts: 50,
+            after: Vec::new(),
+            payload: (*b"1").into(),
+        };
+        graph::Event::Submit(graph::Submission {
+            owner: name("o"),
+            sink: sink.map(name),
+            retain_ms: 1_000_000,
+            tasks: vec![task("a"), task("b")],
+        })
+    }
+
+    impl Bench {
+        /// Submits the graph `g` and waits until both of its tasks are offered.
+        async fn with_offers(name_of_test: &str, sink: Option<&str>) -> (Self, UnitId) {
+            let bench = Self::new(name_of_test);
+            let pool = UnitId::pool(name("n"), name("p"));
+            let settings = pool::Settings {
+                route: name("r"),
+                capacity: 2,
+                max_attempt_ms: 60_000,
+                reserved: Vec::new(),
+                max_per_owner: None,
+            };
+            let engine = &bench.0;
+            let event = pool::Event::Configure(settings);
+            engine.storage.enter_pool(&pool).await.unwrap();
+            engine.ask::<Pool>(&pool, event).await.unwrap();
+            let id = UnitId::graph(name("n"), name("g"));
+            engine
+                .storage
+                .announce_graph(&id, &name("o"))
+                .await
+                .unwrap();
+            engine.ask::<Graph>(&id, submission(sink)).await.unwrap();
+            for _ in 0..1_000 {
+                let Storage::Sqlite(files) = &engine.storage else {
+                    unreachable!()
+                };
+                let woken = files.wake(id.clone()).await.unwrap().unwrap();
+                if woken.offers.len() == 2 {
+                    return (bench, id);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("the tasks were not offered");
+        }
+
+        /// Another engine on the same files, as after a restart. It knows the units but has
+        /// restored none of them.
+        async fn restarted(&self) -> (Arc<Engine>, Vec<UnitId>) {
+            let Storage::Sqlite(files) = &self.0.storage else {
+                unreachable!()
+            };
+            let access = Access {
+                tokens: stepwell_host::Tokens::new(&[]).unwrap(),
+                keys: self.0.access().keys.clone(),
+                sinks: std::collections::BTreeMap::new(),
+            };
+            let limits = Limits::default();
+            let engine = Engine::new(self.0.storage.clone(), access, &limits).unwrap();
+            let units = engine.list_units(files).await.unwrap();
+            (engine, units)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_before_the_restoration_changes_nothing_about_it() {
+        let (bench, id) = Bench::with_offers("stepwell-restore", None).await;
+        let (engine, units) = bench.restarted().await;
+        let offers = |limit| engine.offers.claim(&name("n"), &name("r"), limit, now());
+        assert_eq!(offers(9), []);
+        // An executor that has received an attempt before the restart starts it now.
+        let view = engine.storage.view(&id, stepwell_core::view::Query::Graph);
+        let stepwell_core::view::View::Graph(row, ..) = view.await.unwrap() else {
+            panic!("the graph exists");
+        };
+        let caller = graph::Caller {
+            incarnation: row.incarnation,
+            task: name("a"),
+            attempt: 1,
+            executor: name("e"),
+        };
+        let reply = engine.ask::<Graph>(&id, graph::Event::Start(caller)).await;
+        assert!(matches!(reply, Ok(graph::Reply::Started(_))), "{reply:?}");
+        // The event has restored its graph, and the rest follows. Nothing is offered twice.
+        restore_all(&engine, units).await;
+        let left: Vec<u32> = offers(9).iter().map(|dispatch| dispatch.attempt).collect();
+        assert_eq!(left, [2]);
+        assert_eq!(offers(9), []);
+        assert!(lock(&engine.unrestored).is_empty());
+        assert!(lock(&engine.timers.times).1.contains_key(&id));
+        engine.stop.send_replace(Some(tokio::time::Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_push_is_repeated_soon_even_if_an_event_comes_first() {
+        let (bench, id) = Bench::with_offers("stepwell-push", Some("missing")).await;
+        // A transaction whose commands are lost, as if the server had been killed.
+        let events = vec![graph::Event::Cancel];
+        let lost = bench.0.storage.transact::<Graph>(&id, events, 1).await;
+        assert!(
+            lost.unwrap()
+                .commands
+                .iter()
+                .any(|command| matches!(command, graph::Command::PushEvents { .. }))
+        );
+        let (engine, _) = bench.restarted().await;
+        engine
+            .ask::<Graph>(&id, graph::Event::Cancel)
+            .await
+            .unwrap();
+        let wake_at = lock(&engine.timers.times).1[&id];
+        assert!(wake_at < now() + 5_000, "in {} ms", wake_at - now());
+        engine.stop.send_replace(Some(tokio::time::Instant::now()));
     }
 
     #[test]
