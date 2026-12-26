@@ -13,7 +13,7 @@ use stepwell_host::response::Response as Answer;
 use stepwell_host::{ApiError, Call, Endpoint};
 use stepwell_protocol::{ErrorCode, RUN_TOKEN_HEADER};
 use stepwell_sqlite::schema::{self, Kind};
-use stepwell_sqlite::{Stored, identity, incarnation, transact, transact_absent};
+use stepwell_sqlite::{Stored, deleting, identity, incarnation, transact, transact_absent};
 use worker::durable::ScheduledTime;
 use worker::{Env, Request, Response, State};
 
@@ -32,8 +32,11 @@ const OVERDUE: Millis = 150_000;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Woken {
     pub exists: bool,
-    /// Nothing for a pool.
+    /// Nothing for a pool, or for a graph that is being deleted.
     pub incarnation: Option<Millis>,
+    /// The incarnation of a graph that is being deleted.
+    #[serde(default)]
+    pub deleting: Option<Millis>,
     pub wake_at: Option<Millis>,
 }
 
@@ -291,13 +294,17 @@ impl<U: Hosted> Host<U> {
         let mut woken = Woken {
             exists: id.is_some(),
             incarnation: None,
+            deleting: None,
             wake_at: None,
         };
         if let Some(id) = id {
             let wake_at = || self.read(|db| U::wake_at(db)).map(Option::flatten);
             woken.wake_at = wake_at()?;
             if U::KIND == UnitKind::Graph {
-                woken.incarnation = self.read(incarnation)?.flatten();
+                woken.deleting = self.read(deleting)?.flatten();
+                if woken.deleting.is_none() {
+                    woken.incarnation = self.read(incarnation)?.flatten();
+                }
             }
             if woken
                 .wake_at

@@ -16,7 +16,8 @@ pub const IDLE: Millis = 86_400_000;
 pub struct Entry {
     /// ID of the graph.
     pub graph: Name,
-    /// Incarnation of the graph, or 0 if its submission has not been stored yet.
+    /// Incarnation of the graph, or 0 if its submission has not been stored yet or if it is being
+    /// deleted.
     pub incarnation: Millis,
     /// Account for fair sharing.
     pub owner: Name,
@@ -127,6 +128,21 @@ pub fn remove_graph<C: Connection>(
             (now - GRACE).into(),
         ],
     )?;
+    hide_graph(db, namespace, graph, up_to)
+}
+
+/// Leaves a graph up to an incarnation out of the list, because its deletion has begun. The sweep
+/// still checks it until its rows are deleted.
+///
+/// # Errors
+///
+/// Fails if the statement fails.
+pub fn hide_graph<C: Connection>(
+    db: &C,
+    namespace: &str,
+    graph: &str,
+    up_to: Millis,
+) -> Result<(), Error<C::Error>> {
     db.execute(
         "UPDATE graph_entry SET incarnation = 0 \
          WHERE namespace = ?1 AND graph_id = ?2 AND incarnation <= ?3",
@@ -225,8 +241,21 @@ pub fn all<C: Connection>(db: &C) -> Result<Vec<UnitId>, Error<C::Error>> {
     Ok(units.into_iter().map(|(unit, _)| unit).collect())
 }
 
+/// Every graph, from the oldest to the newest. Submissions that were only announced come first.
+///
+/// # Errors
+///
+/// Fails if a statement fails or a stored value is invalid.
+pub fn by_age<C: Connection>(db: &C) -> Result<Vec<UnitId>, Error<C::Error>> {
+    let sql = "SELECT namespace, graph_id, check_at FROM graph_entry \
+               ORDER BY incarnation, namespace, graph_id";
+    let units = read(db, sql, &[], unit(UnitKind::Graph))?;
+    Ok(units.into_iter().map(|(unit, _)| unit).collect())
+}
+
 /// Graphs of a namespace after the given ID, in the order of their IDs. Submissions that are only
-/// announced are not among them, because they may be refused.
+/// announced are not among them, because they may be refused, nor are graphs whose deletion has
+/// begun.
 ///
 /// # Errors
 ///

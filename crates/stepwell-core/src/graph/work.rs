@@ -8,7 +8,7 @@ use crate::Name;
 use crate::hash::Hash;
 use crate::model::{
     AttemptRow, Bytes, Checkpoint, Condition, EdgeRow, EventRow, GraphRow, GraphSlotRow, LinkRow,
-    Millis, TaskRow,
+    Millis, TaskRow, TaskState,
 };
 
 /// How much of a row has to be written.
@@ -341,8 +341,9 @@ impl Work {
         };
     }
 
-    /// Takes the changes since the last call, grouped by kind. The state of the `unsettled` tasks
-    /// changes again in this transaction, so it is not taken yet.
+    /// Takes the changes since the last call, grouped by kind. The `unsettled` tasks that are still
+    /// blocked change again in this transaction, so their state is not taken yet. A task that is
+    /// not blocked any more is always taken, because its dependents read its state from storage.
     pub fn flush(&mut self, unsettled: &BTreeSet<u32>) -> Vec<Change> {
         let mut out = Vec::new();
         let mut graph_update = None;
@@ -356,7 +357,8 @@ impl Work {
         out.append(&mut self.first);
         let mut updates = [const { Vec::new() }; 3];
         for (no, cell) in &mut self.tasks {
-            if cell.dirty == Dirty::State && unsettled.contains(no) {
+            let is_blocked = cell.row.state == TaskState::Blocked;
+            if cell.dirty == Dirty::State && is_blocked && unsettled.contains(no) {
                 continue;
             }
             let row = &cell.row;

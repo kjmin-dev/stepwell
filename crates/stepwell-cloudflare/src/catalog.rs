@@ -132,6 +132,13 @@ impl CatalogUnit {
                     .map_err(failed)?;
                 Ok(Answer::empty(204))
             }
+            "/internal/hide" => {
+                let body: Body = serde_json::from_slice(&bytes).map_err(failed)?;
+                let (namespace, name) = (&body.namespace, &body.name);
+                catalog::hide_graph(&database, namespace, name, body.incarnation)
+                    .map_err(failed)?;
+                Ok(Answer::empty(204))
+            }
             "/internal/check" => {
                 let body: Body = serde_json::from_slice(&bytes).map_err(failed)?;
                 let name = |text: &str| Name::new(text).map_err(failed);
@@ -183,6 +190,10 @@ impl CatalogUnit {
             // If a unit does not answer, the next sweep tries it again.
             let Some((unit, woken)) = check else { continue };
             if woken.exists || unit.kind == UnitKind::Pool {
+                if let Some(incarnation) = woken.deleting {
+                    catalog::hide_graph(database, &unit.namespace, &unit.name, incarnation)
+                        .map_err(failed)?;
+                }
                 let next = catalog::next_check(now(), woken.wake_at);
                 catalog::set_check(database, &unit, woken.incarnation, next).map_err(failed)?;
             } else {

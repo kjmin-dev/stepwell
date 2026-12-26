@@ -27,7 +27,6 @@ CREATE TABLE demand (
   class    INTEGER NOT NULL,
   owner    TEXT    NOT NULL,
   waiting  INTEGER NOT NULL,
-  since    INTEGER NOT NULL,
   PRIMARY KEY (graph_id, class)
 ) STRICT, WITHOUT ROWID;
 

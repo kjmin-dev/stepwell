@@ -175,7 +175,6 @@ CREATE TABLE demand (
   class    INTEGER NOT NULL,
   owner    TEXT    NOT NULL,
   waiting  INTEGER NOT NULL,
-  since    INTEGER NOT NULL,
   PRIMARY KEY (graph_id, class)
 ) STRICT, WITHOUT ROWID;
 
@@ -238,9 +237,10 @@ CREATE INDEX pool_entry_check ON pool_entry (check_at);
 ```
 
 - A graph is announced with `announced_at = now` and `check_at = now + 5 min` before its submission is stored. Afterwards, the entry gets the `incarnation`, and `announced_at` becomes 0 unless another submission was announced in the meantime. An amendment also moves `check_at` to five minutes from now or earlier, because it can make a settled graph active again.
-- A sweep runs once per minute and wakes every unit whose `check_at` has passed. Each woken unit handles whatever is due and replies with its next `wake_at` and, for a graph, with its `incarnation`, which is stored in case the host stopped before it did so; `check_at` is then set to five minutes after that time, and at least five minutes from now. A unit without a next `wake_at` is checked again after one day.
+- A sweep runs once per minute and wakes every unit whose `check_at` has passed. Each woken unit handles whatever is due and replies with its next `wake_at` and, for a graph that is not `deleting`, with its `incarnation`, which is stored in case the host stopped before it did so; `check_at` is then set to five minutes after that time, and at least five minutes from now. A unit without a next `wake_at` is checked again after one day.
+- When the deletion of a graph begins, the `incarnation` of its entry becomes 0. The entry itself stays, because the sweep and a restart still need it. If the host stopped before this change, the next wake-up of the graph makes it.
 - A graph removes its entry after its rows are deleted, but only up to its own `incarnation`. If the sweep finds a graph without rows, it removes the entry. If the entry was announced in the last five minutes, both only set its `incarnation` to 0, because a new graph with the same ID may be on its way.
-- An entry with the `incarnation` 0 belongs to a submission that may still be refused, so `GET /v1/graphs` does not list it.
+- An entry with the `incarnation` 0 belongs to a submission that may still be refused, or to a graph that is being deleted, so `GET /v1/graphs` does not list it.
 
 In normal operation, the sweep wakes only units that have nothing to do. It matters when a timer is lost.
 

@@ -18,8 +18,8 @@ use stepwell_protocol::GraphEntry;
 use stepwell_sqlite::catalog::{self, Entry};
 use stepwell_sqlite::schema::{self, Kind};
 use stepwell_sqlite::{
-    Stored, granted, identity, incarnation, interrupted_push, read_pool, transact, transact_absent,
-    view,
+    Stored, deleting, granted, identity, incarnation, interrupted_push, read_pool, transact,
+    transact_absent, view,
 };
 use tokio::sync::{Semaphore, oneshot};
 
@@ -61,7 +61,7 @@ struct Change {
 /// What a unit has to do after a restart.
 #[derive(Default)]
 pub struct Woken {
-    /// The incarnation of a graph.
+    /// The incarnation of a graph, unless it is being deleted.
     pub incarnation: Option<Millis>,
     /// Attempts that nobody has started.
     pub offers: Vec<Dispatch>,
@@ -389,7 +389,14 @@ impl Files {
                 }
                 Ok(Some(match id.kind {
                     UnitKind::Graph => Woken {
-                        incarnation: incarnation(database)?,
+                        incarnation: match deleting(database)? {
+                            Some(incarnation) => {
+                                // The server may have stopped before it did so.
+                                files.hide_graph(&id, incarnation)?;
+                                None
+                            }
+                            None => incarnation(database)?,
+                        },
                         offers: granted(database)?,
                         wake_at: Graph::wake_at(database)?,
                         push: interrupted_push(database)?,
@@ -455,28 +462,54 @@ impl Files {
         }
     }
 
-    async fn change(
+    /// Changes the catalog soon, after all earlier changes.
+    fn change_later(
         &self,
-        wait: bool,
+        done: Option<oneshot::Sender<bool>>,
         apply: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        let (done, finished) = oneshot::channel();
         let change = Change {
             apply: Box::new(apply),
-            done: wait.then_some(done),
+            done,
         };
         let closed = || StorageError::Failed("the catalog is closed".into());
         lock(&self.changes)
             .as_ref()
             .ok_or_else(closed)?
             .send(change)
-            .map_err(|_| closed())?;
-        match (wait, finished.await) {
-            (false, _) | (true, Ok(true)) => Ok(()),
-            (true, _) => Err(StorageError::Failed(
+            .map_err(|_| closed())
+    }
+
+    async fn change(
+        &self,
+        wait: bool,
+        apply: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        if !wait {
+            return self.change_later(None, apply);
+        }
+        let (done, finished) = oneshot::channel();
+        self.change_later(Some(done), apply)?;
+        match finished.await {
+            Ok(true) => Ok(()),
+            _ => Err(StorageError::Failed(
                 "the catalog could not be written".into(),
             )),
         }
+    }
+
+    /// Leaves a graph out of the list, because its deletion has begun. Lists that are read after
+    /// this call do not contain it.
+    pub fn hide_graph(&self, id: &UnitId, incarnation: Millis) -> Result<()> {
+        let id = id.clone();
+        self.change_later(None, move |db| {
+            Ok(catalog::hide_graph(
+                db,
+                &id.namespace,
+                &id.name,
+                incarnation,
+            )?)
+        })
     }
 
     /// Announces a graph in the catalog before its submission is stored.
@@ -601,10 +634,9 @@ impl Files {
 
     /// Prepares all units after a backup was restored. Returns the number of graphs and pools.
     pub async fn recover(self: &Arc<Self>) -> Result<(usize, usize)> {
-        let units = self.all().await?;
-        let (pools, graphs): (Vec<_>, Vec<_>) = units
-            .into_iter()
-            .partition(|unit| unit.kind == UnitKind::Pool);
+        let pools = self.all_pools().await?;
+        // Pools serve the graphs of an owner in the order of their incarnations.
+        let graphs = self.catalog(|db| Ok(catalog::by_age(db)?)).await?;
         for id in &pools {
             // Token keys only matter for new attempts, which a recovery does not create.
             self.transact::<Pool>(id.clone(), vec![pool::Event::Recover], 0)

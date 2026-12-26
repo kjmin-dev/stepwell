@@ -194,6 +194,11 @@ pub(crate) fn pool(memory: &Memory, unit: &UnitId) -> Result<(), String> {
             return Err(format!("slot {no} belongs to an unknown graph"));
         }
     }
+    for (graph, class) in data.demand.keys() {
+        if !data.graphs.contains_key(graph) {
+            return Err(format!("the unknown graph {graph} waits in class {class}"));
+        }
+    }
     if pool.working > pool.capacity {
         return Err(format!(
             "the limit is {} of {}",
@@ -236,6 +241,25 @@ pub(crate) fn grants(
             return Err(format!("{} got one of {slots} slots", slot.owner));
         }
     }
+    let waiting = data.demand.iter().filter(|((graph, class), row)| {
+        let offers = data
+            .slots
+            .values()
+            .filter(|slot| slot.offered && slot.graph_id == *graph && slot.class == *class);
+        row.waiting as usize > offers.count()
+    });
+    let age = |graph: &Name| (data.graphs[graph].incarnation, graph.clone());
+    for (no, slot) in data.slots.range(before.next_slot..) {
+        for ((graph, class), row) in waiting.clone() {
+            if row.owner != slot.owner || *class != slot.class || *graph == slot.graph_id {
+                continue;
+            }
+            if age(graph) < age(&slot.graph_id) {
+                return Err(format!("the older graph {graph} waits for slot {no}"));
+            }
+            seen.push("older graph first");
+        }
+    }
     // Only success resets the failures, so this pool has opened because its trials went on.
     let opened =
         before.state == PoolState::Probing && pool.state == PoolState::Open && pool.failures >= 10;
@@ -258,13 +282,6 @@ pub(crate) fn grants(
             seen.push("more trials");
         }
     }
-    let waiting = data.demand.iter().filter(|((graph, class), row)| {
-        let offers = data
-            .slots
-            .values()
-            .filter(|slot| slot.offered && slot.graph_id == *graph && slot.class == *class);
-        row.waiting as usize > offers.count()
-    });
     let (at_limit, below): (Vec<_>, Vec<_>) =
         waiting.partition(|(_, row)| slots_of(&row.owner) >= limit);
     // The offers of a closed graph disappear only after the slots were handed out.
