@@ -70,6 +70,20 @@ jobs:
       - run: docker compose -f scripts/databases.yaml up -d --wait
       - run: STEPWELL_TEST_DATABASES="$(cat scripts/databases.txt)" mise run check:databases
 
+  cloudflare:
+    name: Cloudflare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: node
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install worker-build --version 0.10.0 --locked
+      - run: mise run check:cloudflare
+
   container:
     name: Container image
     runs-on: ubuntu-latest

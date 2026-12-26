@@ -1,0 +1,23 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "books",
+  "main": "build/index.js",
+  "compatibility_date": "2026-12-01",
+  "build": { "command": "worker-build --release", "watch_dir": "src" },
+  "services": [{ "binding": "STEPWELL", "service": "stepwell" }],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "books", "database_id": "00000000-0000-0000-0000-000000000000" }
+  ],
+  "queues": {
+    "consumers": [
+      {
+        "queue": "book-workers",
+        "max_batch_size": 1,
+        "max_batch_timeout": 0,
+        "max_retries": 3,
+        "retry_delay": 10
+      }
+    ]
+  }
+  // Secrets: STEPWELL_CLIENT_TOKEN and STEPWELL_EXECUTOR_TOKEN
+}

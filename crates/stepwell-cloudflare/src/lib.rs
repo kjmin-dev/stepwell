@@ -1,6 +1,14 @@
 //! Cloudflare Workers host for the stepwell engine.
 //!
-//! Will run as its own Worker, with each graph and each pool in a Durable Object, the alarm as
-//! the timer, and Queues between the engine and the executors.
-//!
-//! **Status:** design stage. This crate contains no code yet.
+//! Every graph and every pool is a Durable Object. `docs/cloudflare.md` in the repository is the
+//! specification.
+
+mod call;
+mod catalog;
+mod config;
+mod database;
+mod entry;
+mod graph;
+mod observe;
+mod pool;
+mod unit;

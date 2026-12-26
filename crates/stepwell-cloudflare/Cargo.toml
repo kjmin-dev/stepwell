@@ -6,7 +6,23 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+form_urlencoded.workspace = true
+futures-util = { workspace = true, features = ["async-await", "std"] }
+js-sys = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stepwell-core.workspace = true
+stepwell-host.workspace = true
+stepwell-protocol = { workspace = true, features = ["webhook"] }
+stepwell-sqlite.workspace = true
+worker = { workspace = true, features = ["queue"] }
 
 [lints]
 workspace = true

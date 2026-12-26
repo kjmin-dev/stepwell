@@ -25,6 +25,7 @@ run = [
   "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
   "cargo test --workspace --all-features --locked",
   "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked",
+  "cargo clippy -p stepwell-cloudflare -p books-worker --target wasm32-unknown-unknown --locked -- -D warnings",
   "cargo check -p stepwell --target wasm32-unknown-unknown --no-default-features --locked",
 ]
 
@@ -32,6 +33,13 @@ run = [
 description = "Test the storage and the server on the databases in STEPWELL_TEST_DATABASES"
 run = "node scripts/databases.mjs"
 
+[tasks."check:cloudflare"]
+description = "Build the Workers and test them on the local runtime"
+run = [
+  "cd crates/stepwell-cloudflare && worker-build --release",
+  "cd examples/books-worker && worker-build --release",
+  "node scripts/cloudflare.mjs",
+]
 
 [tasks.simulate]
 description = "Simulate 100,000 runs with faults"
