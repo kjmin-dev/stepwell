@@ -89,6 +89,8 @@ pub const RATE_PARTS: Millis = 20;
 pub const MAX_RETAIN: Millis = 36_525 * 86_400_000;
 /// Default of `retain_ms`.
 pub const DEFAULT_RETAIN: Millis = 7 * 86_400_000;
+/// Longest delay of a task, one year.
+pub const MAX_DELAY: Millis = 365 * 86_400_000;
 /// Default of `max_tries`.
 pub const DEFAULT_TRIES: u32 = 5;
 /// Highest value of `max_tries`.

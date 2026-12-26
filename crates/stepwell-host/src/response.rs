@@ -220,6 +220,7 @@ fn task(item: &TaskItem) -> wire::TaskView {
         class: task.class,
         max_tries: task.max_tries,
         max_attempts: task.max_attempts,
+        delay_ms: task.delay_ms,
         state: task_state(task.state),
         generation: task.generation,
         tries: task.tries,
@@ -263,6 +264,7 @@ fn detail(detail: &TaskDetail) -> wire::TaskDetail {
         class: view.class,
         max_tries: view.max_tries,
         max_attempts: view.max_attempts,
+        delay_ms: view.delay_ms,
         state: view.state,
         generation: view.generation,
         tries: view.tries,
@@ -487,7 +489,7 @@ pub fn info(host: &str) -> Response {
             engine: env!("CARGO_PKG_VERSION").to_owned(),
             host: host.to_owned(),
             protocols: vec!["v1".to_owned()],
-            features: vec!["pool_rate".into()],
+            features: vec!["pool_rate".into(), "task_delay".into()],
         },
     )
 }

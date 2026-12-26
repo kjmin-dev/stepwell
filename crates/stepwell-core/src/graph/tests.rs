@@ -35,6 +35,7 @@ fn spec(key: &str, after: &[(&str, Condition)]) -> TaskSpec {
         class: 2,
         max_tries: 2,
         max_attempts: 1_000,
+        delay_ms: None,
         after: after
             .iter()
             .map(|(key, on)| Dependency {
@@ -222,6 +223,92 @@ fn an_empty_graph_settles_at_once() {
     );
 }
 
+/// A task with a delay in milliseconds.
+fn delayed(key: &str, after: &[(&str, Condition)], delay: Millis) -> TaskSpec {
+    TaskSpec {
+        delay_ms: Some(delay),
+        ..spec(key, after)
+    }
+}
+
+#[test]
+fn a_task_waits_for_its_delay_after_its_dependencies() {
+    let after = [("a", Condition::Succeeded)];
+    let mut bench = Bench::new(vec![spec("a", &[]), delayed("b", &after, 5_000)]);
+    let attempt = bench.begin("a");
+    bench.now += 1_000;
+    let done = Event::Complete(caller("a", attempt), success("1"));
+    let committed = bench.run(done);
+    assert_eq!(bench.state("b"), TaskState::RetryWait);
+    assert_eq!(committed.wake_at, Some(NOW + 6_000));
+    // The pool does not hear of the task yet.
+    let waiting = committed.commands.iter().find_map(|command| match command {
+        Command::SendReport(report) => Some(report.waiting.clone()),
+        _ => None,
+    });
+    assert_eq!(waiting, Some(Vec::new()));
+    bench.now = NOW + 5_999;
+    bench.run(Event::Timer);
+    assert_eq!(bench.state("b"), TaskState::RetryWait);
+    bench.now = NOW + 6_000;
+    bench.run(Event::Timer);
+    assert_eq!(bench.state("b"), TaskState::Ready);
+    // The wait for a slot begins now, and a retry does not wait for the delay again.
+    assert_eq!(bench.data.task("b").unwrap().ready_at, Some(NOW + 6_000));
+    let attempt = bench.begin("b");
+    bench.accepted("b", attempt, failure(Outcome::Operator));
+    assert_eq!(bench.state("b"), TaskState::Ready);
+    // Another generation waits again.
+    bench.amend(Vec::new(), &[], &["b"]);
+    assert_eq!(bench.state("b"), TaskState::RetryWait);
+}
+
+#[test]
+fn a_new_delay_counts_from_the_same_moment() {
+    let mut bench = Bench::new(vec![delayed("a", &[], 5_000), delayed("b", &[], 5_000)]);
+    bench.now += 2_000;
+    bench.amend(vec![delayed("a", &[], 9_000), spec("b", &[])], &[], &[]);
+    let wake_at = |bench: &Bench, key| bench.data.task(key).unwrap().wake_at;
+    assert_eq!(wake_at(&bench, "a"), Some(NOW + 9_000));
+    assert_eq!(
+        wake_at(&bench, "b"),
+        Some(NOW),
+        "without a delay, it is due"
+    );
+    assert_eq!(bench.data.task("a").unwrap().generation, 1);
+    bench.run(Event::Timer);
+    assert_eq!(bench.state("a"), TaskState::RetryWait);
+    assert_eq!(bench.state("b"), TaskState::Ready);
+    // A task that has started already is not affected.
+    bench.begin("b");
+    bench.amend(vec![delayed("b", &[], 9_000)], &[], &[]);
+    assert_eq!(bench.state("b"), TaskState::Running);
+}
+
+#[test]
+fn a_reused_result_does_not_wait() {
+    let mut bench = Bench::new(vec![delayed("a", &[], 5_000)]);
+    bench.now += 5_000;
+    bench.run(Event::Timer);
+    let attempt = bench.begin("a");
+    bench.accepted("a", attempt, success("1"));
+    let mut other = delayed("a", &[], 5_000);
+    other.payload = (*b"2").into();
+    bench.amend(vec![other], &[], &[]);
+    assert_eq!(bench.state("a"), TaskState::RetryWait);
+    bench.amend(vec![delayed("a", &[], 5_000)], &[], &[]);
+    bench.run(Event::Timer);
+    assert_eq!(bench.state("a"), TaskState::Succeeded);
+}
+
+#[test]
+fn a_canceled_graph_does_not_wait_for_delays() {
+    let mut bench = Bench::new(vec![delayed("a", &[], 5_000)]);
+    bench.run(Event::Cancel);
+    assert_eq!(bench.graph(), GraphState::Canceled);
+    assert_eq!(bench.state("a"), TaskState::Canceled);
+}
+
 #[test]
 fn a_repeated_submission_is_recognized_even_after_an_amendment() {
     let mut bench = Bench::new(vec![spec("a", &[])]);
@@ -278,6 +365,11 @@ fn limits_of_a_task_are_checked() {
         (|task| task.max_tries = 101, Code::InvalidRequest),
         (|task| task.max_attempts = 0, Code::InvalidRequest),
         (|task| task.max_attempts = 1_001, Code::InvalidRequest),
+        (|task| task.delay_ms = Some(0), Code::InvalidRequest),
+        (
+            |task| task.delay_ms = Some(31_536_000_001),
+            Code::InvalidRequest,
+        ),
         (
             |task| task.payload = vec![b'1'; 65_537].into(),
             Code::TooLarge,

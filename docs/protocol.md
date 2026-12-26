@@ -128,6 +128,7 @@ Requests that exceed a limit return `too_large` if a body, payload, result, or c
 | `tasks[].class` | Required. Priority from 0 (most urgent) to 9 |
 | `tasks[].max_tries` | Optional. Failed attempts of the classes that [count as a try](design.md#errors-and-retries) before the task fails |
 | `tasks[].max_attempts` | Optional. Started attempts of any class before the task fails |
+| `tasks[].delay_ms` | Optional. How long the task waits after its last dependency has finished, or after the submission if it has none, up to 365 days. See [below](#delays) |
 | `tasks[].after` | Optional. Dependencies, each with a `key` and a condition `on` (`succeeded` by default, or `settled`) |
 | `tasks[].payload` | Optional JSON value, `null` by default. The engine keeps its exact bytes |
 | `tasks[].known` | Optional. A [result from before](#results-from-before) |
@@ -142,6 +143,17 @@ The response status is 201, or 200 if the same graph was already submitted:
 
 The engine recognizes a repeated submission even after the graph has been amended, returning the current `revision`. A submission that differs from the first one fails with `graph_exists`. Two submissions are equal if all fields match and the payloads have identical bytes. Field order and whitespace outside payloads do not matter.
 
+### Delays
+
+A task with a `delay_ms` waits before it asks for a slot: a reminder a day after an invoice, or a check an hour after a deployment. The wait uses neither a slot nor an executor, and it survives restarts of the engine.
+
+- Its state is `retry_wait` during the delay, with 0 `attempts`. The time does not count as `wait_ms` in the event.
+- Each generation waits once. A retry does not wait for the delay again, and a result that is [reused](#results-from-before) does not wait at all.
+- An amendment can change the delay without running the task again. If the task is waiting, the new delay counts from the same moment as the old one, so removing the delay starts the task at once.
+- The delay is the shortest time. The pool may let the task wait longer.
+
+Engines that know this field list `task_delay` in their [features](#engine-information).
+
 ### Amend
 
 ```json
@@ -155,7 +167,7 @@ The engine recognizes a repeated submission even after the graph has been amende
 }
 ```
 
-- `put` adds a task or replaces the full definition of an existing task. If only the pool, class, `max_tries`, or `max_attempts` changes, the task does not run again.
+- `put` adds a task or replaces the full definition of an existing task. If only the pool, class, `max_tries`, `max_attempts`, or `delay_ms` changes, the task does not run again.
 - `remove` deletes a task. Any task that depends on it must be changed or removed in the same amendment.
 - `rerun` makes a task run again even though its definition did not change.
 
@@ -254,6 +266,8 @@ Points in time are milliseconds since the Unix epoch.
 ```
 
 `result`, `digest`, and `inputs_hash` are `null` unless the state is `succeeded`, and `error` is `null` unless it is `failed`. The result of a task that succeeded can also be `null`, if its executor reported that.
+
+A task with a delay also has the field `delay_ms`.
 
 `GET …/tasks/{task}` returns the same object with three more fields: `payload`, `after`, and `history`, which lists the last 100 attempts, newest first:
 
@@ -546,7 +560,7 @@ Pools cannot be deleted. A pool with capacity 0 grants no slots, and its tasks w
 `GET /v1/info` works with any scope:
 
 ```json
-{ "engine": "0.1.0", "host": "server", "protocols": ["v1"], "features": ["pool_rate"] }
+{ "engine": "0.1.0", "host": "server", "protocols": ["v1"], "features": ["pool_rate", "task_delay"] }
 ```
 
 `features` lists protocol additions that are not present in every release that serves `/v1`:
@@ -554,6 +568,7 @@ Pools cannot be deleted. A pool with capacity 0 grants no slots, and its tasks w
 | Feature | Addition |
 |---|---|
 | `pool_rate` | `rate` in the [settings of a pool](#pool-api) |
+| `task_delay` | `delay_ms` of a [task](#delays) |
 
 ## Errors
 

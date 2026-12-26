@@ -7,8 +7,8 @@ use super::types::{
     Amendment, Code, Dependency, Detail, Note, Reject, Reply, Rows, Submission, TaskSpec,
 };
 use crate::constants::{
-    CLASSES, MAX_AMENDMENTS, MAX_ATTEMPTS, MAX_DEPENDENCIES, MAX_PAYLOAD, MAX_POOLS, MAX_RETAIN,
-    MAX_TASKS, MAX_TRIES,
+    CLASSES, MAX_AMENDMENTS, MAX_ATTEMPTS, MAX_DELAY, MAX_DEPENDENCIES, MAX_PAYLOAD, MAX_POOLS,
+    MAX_RETAIN, MAX_TASKS, MAX_TRIES,
 };
 use crate::hash::{self, Hash, Hasher};
 use crate::model::{Condition, EdgeRow, GraphState, TaskRow, TaskState};
@@ -353,6 +353,7 @@ impl Graph {
                     class: spec.class,
                     max_tries: spec.max_tries,
                     max_attempts: spec.max_attempts,
+                    delay_ms: spec.delay_ms,
                     spec_hash: hash,
                     generation: 0,
                     state: TaskState::Blocked,
@@ -378,9 +379,17 @@ impl Graph {
         let changed = task.spec_hash != hash;
         let moved = task.pool_id != spec.pool || task.class != spec.class;
         let limits = (spec.max_tries, spec.max_attempts);
-        if !changed && !moved && (task.max_tries, task.max_attempts) == limits {
+        let same_limits = (task.max_tries, task.max_attempts) == limits;
+        if !changed && !moved && same_limits && task.delay_ms == spec.delay_ms {
             return false;
         }
+        if task.is_delayed() {
+            // The new delay counts from the same moment as the old one.
+            let difference = spec.delay_ms.unwrap_or(0) - task.delay_ms.unwrap_or(0);
+            let wake_at = task.wake_at.map(|at| at + difference);
+            self.work.task_mut(no).wake_at = wake_at;
+        }
+        let task = self.work.task(no).expect("the task was loaded");
         if moved && task.state == TaskState::Ready {
             let old = task.pool_id.clone();
             self.touch_now(&old);
@@ -391,6 +400,7 @@ impl Graph {
         task.pool_id = spec.pool;
         task.class = spec.class;
         (task.max_tries, task.max_attempts) = limits;
+        task.delay_ms = spec.delay_ms;
         task.spec_hash = hash;
         if changed {
             if let Some(known) = spec.known {
@@ -447,7 +457,7 @@ impl Graph {
         match ready {
             Some(inputs) => {
                 task.inputs_hash = Some(inputs);
-                self.become_ready(no);
+                self.begin(no);
             }
             None if left == 0 => self.resolve_later(no),
             None => {}
@@ -487,6 +497,14 @@ fn check_specs(specs: &mut [TaskSpec]) -> Result<(), Reject> {
             Some((
                 Code::InvalidRequest,
                 format!("max_attempts has to be between 1 and {MAX_ATTEMPTS}"),
+            ))
+        } else if spec
+            .delay_ms
+            .is_some_and(|delay| !(1..=MAX_DELAY).contains(&delay))
+        {
+            Some((
+                Code::InvalidRequest,
+                format!("delay_ms has to be between 1 and {MAX_DELAY}"),
             ))
         } else if spec.payload.len() > MAX_PAYLOAD {
             Some((
@@ -557,8 +575,12 @@ fn add_task(hasher: &mut Hasher, spec: &TaskSpec, hash: &Hash) {
         .int(i64::from(spec.max_tries))
         .int(i64::from(spec.max_attempts))
         .bytes(hash.as_bytes());
+    // Both lists were added later and have a name. No other list has a hash in the same place, so
+    // they cannot be confused with the next task.
+    if let Some(delay) = spec.delay_ms {
+        hasher.fields().text("delay").int(delay);
+    }
     if let Some(known) = &spec.known {
-        // The next field after this list is never a hash, so the lists cannot be confused.
         hasher
             .fields()
             .text("known")
@@ -679,6 +701,7 @@ mod tests {
             class,
             max_tries: 5,
             max_attempts: 50,
+            delay_ms: None,
             after: Vec::new(),
             payload: (*br#"{"page":1}"#).into(),
             known: None,
@@ -698,6 +721,7 @@ mod tests {
             class: 2,
             max_tries: 5,
             max_attempts: 50,
+            delay_ms: None,
             after: vec![Dependency {
                 key: name(A),
                 on: Condition::Settled,
@@ -715,6 +739,12 @@ mod tests {
         assert_eq!(
             hex(submission_hash(&submission, &hashes)),
             "01f9dc1ac7320ba89eb56dfb756f2103a2d80e95407b9f576ba14a9b995d82342f"
+        );
+        let mut later = submission.clone();
+        later.tasks[0].delay_ms = Some(60_000);
+        assert_eq!(
+            hex(submission_hash(&later, &hashes)),
+            "0170b911753ef485c97a17809fe240f2bebbd7e03c30ef59466bbd55db852a5529"
         );
         let amendment = Amendment {
             base_revision: 1,

@@ -37,6 +37,7 @@ fn submission() -> Event {
         class: 0,
         max_tries: 5,
         max_attempts: 50,
+        delay_ms: None,
         after,
         payload: (*b"1").into(),
         known: None,

@@ -105,6 +105,8 @@ pub(crate) struct World<'a> {
     pub failure: Option<String>,
     /// Highest capacity that each pool ever had.
     pub limits: BTreeMap<Name, u32>,
+    /// When the tasks of each graph began to wait.
+    delays: BTreeMap<UnitId, check::Delays>,
     /// When each pool granted its slots.
     grants: BTreeMap<UnitId, check::Grants>,
     /// When the external services are down.
@@ -203,6 +205,7 @@ impl<'a> World<'a> {
             stats: Stats::new(),
             failure: None,
             limits: BTreeMap::new(),
+            delays: BTreeMap::new(),
             grants: BTreeMap::new(),
             outage: 0..0,
             stuck: 0..0,
@@ -433,6 +436,10 @@ impl<'a> World<'a> {
         };
         self.count("restored");
         *self.store.memory() = memory;
+        let graphs = self.store.memory().graphs.iter();
+        self.delays = graphs
+            .map(|(unit, data)| (unit.clone(), check::Delays::restored(data)))
+            .collect();
         // The pools have forgotten what they granted after the backup.
         self.grants.values_mut().for_each(check::Grants::forget);
         self.app = app;
@@ -579,9 +586,17 @@ impl<'a> World<'a> {
                 });
                 let committed = self.store.graph(unit, events.collect(), context, rollback);
                 self.note_graph(&committed.notes, &committed.replies);
-                if let Err(message) = check::graph(self.store.memory(), unit) {
-                    self.fail(format!("{unit}: {message}"));
-                    return;
+                let now = self.now;
+                let memory = self.store.memory();
+                let delays = self.delays.entry(unit.clone()).or_default();
+                let checked =
+                    check::graph(memory, unit).and_then(|()| delays.check(memory, unit, now));
+                match checked {
+                    Ok(seen) => seen.into_iter().for_each(|what| self.count(what)),
+                    Err(message) => {
+                        self.fail(format!("{unit}: {message}"));
+                        return;
+                    }
                 }
                 self.note_postponed(unit);
                 if !self.crashes() {

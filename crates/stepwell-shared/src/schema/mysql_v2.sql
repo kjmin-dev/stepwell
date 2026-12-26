@@ -1,5 +1,7 @@
 -- Each statement is one step of the migration. docs/storage-shared.md describes the tables.
 
+ALTER TABLE task ADD COLUMN delay_ms bigint;
+
 ALTER TABLE pool
   ADD COLUMN rate_slots int,
   ADD COLUMN rate_ms    bigint,

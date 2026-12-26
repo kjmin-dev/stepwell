@@ -200,6 +200,7 @@ CREATE TABLE task (
   inputs_hash   bytea,
   result_hash   bytea,
   result_digest bytea,
+  delay_ms      bigint,
   PRIMARY KEY (graph_no, task_no),
   CONSTRAINT task_name UNIQUE (graph_no, task_key)
 ) WITH (fillfactor = 80);
@@ -450,6 +451,7 @@ CREATE TABLE task (
   inputs_hash   varbinary(33),
   result_hash   varbinary(33),
   result_digest varbinary(33),
+  delay_ms      bigint,
   PRIMARY KEY (graph_no, task_no),
   UNIQUE KEY task_name (graph_no, task_key),
   KEY task_ready (graph_no, state, pool_id, class, task_no),

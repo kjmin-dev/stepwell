@@ -80,6 +80,7 @@ impl Task {
             class: 5,
             max_tries: None,
             max_attempts: None,
+            delay_ms: None,
             after: Vec::new(),
             payload: Json::null(),
             known: None,
@@ -106,6 +107,14 @@ impl Task {
     #[must_use]
     pub fn max_attempts(mut self, attempts: u32) -> Self {
         self.0.max_attempts = Some(attempts);
+        self
+    }
+
+    /// Waits after the last dependency has finished, or after the submission if there is none.
+    /// The wait survives restarts and uses no slot. Retries do not wait again.
+    #[must_use]
+    pub fn delay(mut self, time: Duration) -> Self {
+        self.0.delay_ms = Some(millis(time));
         self
     }
 

@@ -49,7 +49,10 @@ statements! { ALL;
 /// leaves it out.
 pub const fn versions(kind: Kind) -> &'static [Version] {
     match kind {
-        Kind::Graph => &[(1, COMPATIBLE_FROM, include_str!("schema/graph_v1.sql"))],
+        Kind::Graph => &[
+            (1, COMPATIBLE_FROM, include_str!("schema/graph_v1.sql")),
+            (2, COMPATIBLE_FROM, include_str!("schema/graph_v2.sql")),
+        ],
         Kind::Pool => &[
             (1, COMPATIBLE_FROM, include_str!("schema/pool_v1.sql")),
             (2, COMPATIBLE_FROM, include_str!("schema/pool_v2.sql")),

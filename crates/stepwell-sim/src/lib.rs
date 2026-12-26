@@ -29,6 +29,8 @@ pub const COVERAGE: &[&str] = &[
     "claimed: already_started",
     "compared",
     "continued",
+    "delay changed",
+    "delayed",
     "deleted",
     "early timer",
     "ended: interrupted",

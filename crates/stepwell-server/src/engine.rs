@@ -1212,6 +1212,7 @@ mod tests {
             class: 0,
             max_tries: 1,
             max_attempts: 50,
+            delay_ms: None,
             after: Vec::new(),
             payload: (*b"1").into(),
             known: None,

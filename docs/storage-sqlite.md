@@ -61,7 +61,8 @@ CREATE TABLE task (
   wake_at       INTEGER,
   inputs_hash   BLOB,
   result_hash   BLOB,
-  result_digest BLOB
+  result_digest BLOB,
+  delay_ms      INTEGER
 ) STRICT;
 
 CREATE INDEX task_ready ON task (pool_id, class, task_no) WHERE state = 1;
@@ -212,7 +213,7 @@ CREATE TABLE pool_slot (
 
 A pool stores how many tasks each graph has waiting, not which ones, so its size depends on the number of active graphs and the pool's capacity. The pool's timer is the earliest of `pool_slot.wake_at`, `pool_slot.expires_at`, `pool.state_until`, `pool.recover_at`, and `pool.rate_until`.
 
-The columns that begin with `rate` and the table `pool_rate` came with schema version 2. The other databases did not change in this version, so they stay at 1.
+The columns that begin with `rate`, the table `pool_rate`, and the column `task.delay_ms` came with schema version 2. The catalog did not change in this version, so it stays at 1.
 
 ## Catalog database
 

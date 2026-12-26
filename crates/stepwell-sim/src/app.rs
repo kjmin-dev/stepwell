@@ -348,10 +348,16 @@ impl World<'_> {
             } else {
                 1 + u32::try_from(self.rng.below(12)).unwrap_or(0)
             },
+            delay_ms: self.delay(15),
             after,
             payload: self.payload(),
             known: None,
         }
+    }
+
+    fn delay(&mut self, percent: u32) -> Option<i64> {
+        let delay = *self.rng.pick(&[1, 3_000, 400_000]);
+        self.rng.chance(percent).then_some(delay)
     }
 
     /// Adds a result that the application has seen for this task, whether it still fits or not.
@@ -405,6 +411,9 @@ impl World<'_> {
             }
             if self.rng.chance(20) {
                 spec.pool = pool_name(self.rng.below(self.config.pools));
+            }
+            if self.rng.chance(20) {
+                spec.delay_ms = self.delay(50);
             }
             self.add_known(no, &mut spec);
             put.push(spec);
