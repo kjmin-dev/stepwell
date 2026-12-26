@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use super::types::{Change, Code, Command, Event, Load, Note, Reject, Reply, Rows, Submission};
+use super::types::{
+    Change, Code, Command, Event, Load, Note, Reject, Reply, Report as ReportOf, Rows, Submission,
+};
 use super::work::Work;
 use crate::constants::{
     PAGE_BYTES, PUSH_EVENTS, PUSH_TIMEOUT, REPORT_DELAY, REPORT_REPEAT, WAITING_CAP,
@@ -39,6 +41,8 @@ pub struct Graph {
     events: Vec<EventRow>,
     /// Whether the last follow-ups have run.
     closed: bool,
+    /// Whether events are sent to the sink after the commit.
+    is_pushing: bool,
 }
 
 enum Stage {
@@ -48,7 +52,7 @@ enum Stage {
     Resolve(Vec<u32>),
     Reuse(Vec<(u32, Hash)>),
     Settle,
-    Finish { reports: Vec<Name> },
+    Finish,
 }
 
 impl Unit for Graph {
@@ -77,6 +81,7 @@ impl Unit for Graph {
             reports: BTreeSet::new(),
             events: Vec::new(),
             closed: false,
+            is_pushing: false,
         }
     }
 
@@ -100,7 +105,7 @@ impl Unit for Graph {
             Stage::Resolve(tasks) => self.resolve_all(&tasks, &rows),
             Stage::Reuse(tasks) => self.reuse(&tasks, &rows),
             Stage::Settle => self.settle(&rows),
-            Stage::Finish { reports } => self.finish_transaction(&reports, &rows),
+            Stage::Finish => self.finish_transaction(&rows),
         }
         let loads = self.follow_ups();
         let mut unsettled: BTreeSet<u32> = self.resolve.iter().copied().collect();
@@ -109,17 +114,30 @@ impl Unit for Graph {
             Stage::Reuse(tasks) => unsettled.extend(tasks.iter().map(|(no, _)| *no)),
             _ => {}
         }
-        let changes = self.work.flush(&unsettled);
-        if loads.is_empty() {
-            Step::Commit {
-                changes,
-                commands: std::mem::take(&mut self.commands),
-                replies: std::mem::take(&mut self.replies),
-                notes: std::mem::take(&mut self.notes),
-            }
-        } else {
-            Step::Load { changes, loads }
+        if !loads.is_empty() {
+            let changes = self.work.flush(&unsettled, false);
+            return Step::Load { changes, loads };
         }
+        let loads = self.prepare_messages();
+        Step::Commit {
+            changes: self.work.flush(&unsettled, true),
+            loads,
+            commands: std::mem::take(&mut self.commands),
+            replies: std::mem::take(&mut self.replies),
+            notes: std::mem::take(&mut self.notes),
+        }
+    }
+
+    fn last_commands(&mut self, mut rows: Rows) -> Vec<Command> {
+        self.work.absorb(&mut rows);
+        for pool in std::mem::take(&mut self.reports) {
+            let report = self.build_report(pool, &rows);
+            self.commands.push(Command::SendReport(report));
+        }
+        if self.is_pushing {
+            self.push_events(&rows);
+        }
+        std::mem::take(&mut self.commands)
     }
 }
 
@@ -154,7 +172,8 @@ impl Graph {
                         attempt: caller.attempt,
                         body: matches!(event, Event::Start(_)),
                         checkpoint: matches!(event, Event::Heartbeat(_, Some(_))),
-                        dependents: matches!(event, Event::Complete(..)),
+                        // Other reports rarely finish the task. If they do, a follow-up reads them.
+                        dependents: is_success(event),
                     };
                     if !loads.contains(&load) {
                         loads.push(load);
@@ -248,8 +267,7 @@ impl Graph {
             self.closed = true;
             let loads = self.final_loads();
             if loads.is_empty() {
-                self.finish_transaction(&[], &Rows::default());
-                return Vec::new();
+                self.finish_transaction(&Rows::default());
             }
             return loads;
         }
@@ -297,30 +315,56 @@ impl Graph {
         graph.is_some_and(|graph| graph.state == GraphState::Active && graph.open_tasks == 0)
     }
 
+    /// The rows that decide whether the graph settles or is erased.
     fn final_loads(&mut self) -> Vec<Load> {
         let mut loads = Vec::new();
-        let reports: Vec<Name> = std::mem::take(&mut self.reports).into_iter().collect();
         if self.has_no_open_tasks() {
             loads.push(Load::Counts);
         }
-        if let Some(graph) = self.work.graph() {
-            if graph.state == GraphState::Deleting
-                && self.work.links().all(|link| link.acked_seq == link.seq)
-            {
-                loads.push(Load::LiveSlots);
-            }
+        if self.is_confirmed() {
+            loads.push(Load::LiveSlots);
+        }
+        self.stage = Stage::Finish;
+        loads
+    }
+
+    /// Whether the graph is being deleted and all pools have confirmed the last report.
+    fn is_confirmed(&self) -> bool {
+        let graph = self.work.graph();
+        graph.is_some_and(|graph| graph.state == GraphState::Deleting)
+            && self.work.links().all(|link| link.acked_seq == link.seq)
+    }
+
+    /// Sets the timers that repeat the reports and the push of this transaction. Returns the rows
+    /// that their contents need.
+    fn prepare_messages(&mut self) -> Vec<Load> {
+        let mut loads = Vec::new();
+        let Some(graph) = self.work.graph() else {
+            self.reports.clear();
+            return loads;
+        };
+        let now = self.now();
+        if self.feed_is_due(graph) {
+            let waiting = graph.last_seq() - graph.acked_seq;
             let known = i64::try_from(self.events.len()).unwrap_or(i64::MAX);
-            if self.feed_is_due(graph) && graph.last_seq() - graph.acked_seq > known {
+            self.is_pushing = waiting > 0;
+            if waiting > known {
                 loads.push(Load::Events { limit: PUSH_EVENTS });
             }
+            // Nothing is left to push if everything was acknowledged in the meantime.
+            let wake_at = self.is_pushing.then_some(now + PUSH_TIMEOUT);
+            self.work.graph_mut().feed_wake_at = wake_at;
         }
-        if !reports.is_empty() {
+        if !self.reports.is_empty() {
+            let pools: Vec<Name> = self.reports.iter().cloned().collect();
+            for pool in &pools {
+                self.work.link_mut(pool).wake_at = Some(now + REPORT_REPEAT);
+            }
             loads.push(Load::Reports {
-                pools: reports.clone(),
+                pools,
                 cap: WAITING_CAP,
             });
         }
-        self.stage = Stage::Finish { reports };
         loads
     }
 
@@ -343,76 +387,55 @@ impl Graph {
         self.notes.push(Note::Settled { revision });
     }
 
-    /// Settles or erases the graph, builds the reports and pushes events.
-    fn finish_transaction(&mut self, reports: &[Name], rows: &Rows) {
+    /// Settles or erases the graph.
+    fn finish_transaction(&mut self, rows: &Rows) {
         if self.has_no_open_tasks() {
             self.settle(rows);
         }
-        let Some(graph) = self.work.graph() else {
-            return;
-        };
-        if graph.state == GraphState::Deleting
-            && self.work.links().all(|link| link.acked_seq == link.seq)
+        if self.is_confirmed()
             && rows.live_slots == 0
+            && let Some(graph) = self.work.graph()
         {
             let incarnation = graph.incarnation;
             self.work.erase();
             self.notes.push(Note::Deleted { incarnation });
-            return;
         }
-        for pool in reports {
-            self.build_report(pool, rows);
-        }
-        self.push_events(rows);
     }
 
-    fn build_report(&mut self, pool: &Name, rows: &Rows) {
+    fn build_report(&self, pool: Name, rows: &Rows) -> Report {
         let graph = self.work.graph().expect("a report has a graph");
         let (reference, owner, state) = (self.reference(graph), graph.owner.clone(), graph.state);
         let mut waiting: Vec<(u8, u32)> = rows
             .ready_counts
             .iter()
-            .filter(|(id, _, count)| id == pool && *count > 0)
+            .filter(|(id, _, count)| *id == pool && *count > 0)
             .map(|(_, class, count)| (*class, *count))
             .collect();
         waiting.sort_unstable();
         let (mut held, mut released) = (Vec::new(), Vec::new());
-        for slot in self.work.slots().filter(|slot| slot.pool_id == *pool) {
+        for slot in self.work.slots().filter(|slot| slot.pool_id == pool) {
             match (slot.released_seq, slot.outcome) {
                 (Some(_), Some(outcome)) => released.push((slot.slot_no, outcome)),
                 _ => held.push(slot.slot_no),
             }
         }
-        let wake_at = Some(self.now() + REPORT_REPEAT);
-        let link = self.work.link_mut(pool);
-        link.wake_at = wake_at;
-        let report = Report {
+        Report {
             graph: reference,
-            pool: pool.clone(),
             owner,
-            seq: link.seq,
+            seq: self.work.link(&pool).map_or(0, |link| link.seq),
+            pool,
             waiting,
             closed: state == GraphState::Deleting && held.is_empty(),
             held,
             released,
-        };
-        self.commands.push(Command::SendReport(report));
+        }
     }
 
     fn push_events(&mut self, rows: &Rows) {
-        let Some(graph) = self.work.graph() else {
-            return;
-        };
-        if !self.feed_is_due(graph) {
-            return;
-        }
+        let graph = self.work.graph().expect("a push has a graph");
         let limit = PUSH_EVENTS as usize;
-        let mut events: Vec<EventRow> = rows
-            .events
-            .iter()
-            .filter(|e| e.seq > graph.acked_seq)
-            .cloned()
-            .collect();
+        let stored = rows.events.iter().filter(|e| e.seq > graph.acked_seq);
+        let mut events: Vec<EventRow> = stored.cloned().collect();
         let mut next = events.last().map_or(graph.acked_seq, |event| event.seq) + 1;
         for event in &self.events {
             if event.seq == next && events.len() < limit {
@@ -420,22 +443,12 @@ impl Graph {
                 next += 1;
             }
         }
-        if events.is_empty() {
-            // Everything was acknowledged in the meantime.
-            let now = self.now();
-            let row = self.work.graph_mut();
-            row.feed_wake_at = (row.acked_seq < row.last_seq()).then_some(now);
-            return;
-        }
         events.truncate(event::batch_len(&events, PAGE_BYTES).min(limit));
-        let command = Command::PushEvents {
+        self.commands.push(Command::PushEvents {
             graph: self.reference(graph),
             sink: graph.sink.clone().expect("a due feed has a sink"),
             events,
-        };
-        let wake_at = self.now() + PUSH_TIMEOUT;
-        self.work.graph_mut().feed_wake_at = Some(wake_at);
-        self.commands.push(command);
+        });
     }
 
     pub(super) fn reference(&self, graph: &GraphRow) -> GraphRef {
@@ -892,10 +905,12 @@ impl Graph {
         self.resolve.push_back(task);
     }
 
-    /// Dependents that were loaded together with an attempt need no further load.
-    pub(super) fn unblock_finished(&mut self) {
-        let finished = std::mem::take(&mut self.finished);
-        self.unblock(&finished);
+    /// Tells the dependents of a task that has just finished. They were loaded already.
+    pub(super) fn unblock_loaded(&mut self, task: u32) {
+        if let Some(at) = self.finished.iter().position(|no| *no == task) {
+            self.finished.remove(at);
+            self.unblock(&[task]);
+        }
     }
 
     fn resolve_all(&mut self, tasks: &[u32], rows: &Rows) {
@@ -961,6 +976,11 @@ impl Graph {
     pub(super) fn gone(&mut self, graph: GraphRef, pool: Name) {
         self.commands.push(Command::SendGone(Gone { graph, pool }));
     }
+}
+
+/// Whether this event reports a result, which usually finishes the task.
+fn is_success(event: &Event) -> bool {
+    matches!(event, Event::Complete(_, ReportOf::Succeeded { .. }))
 }
 
 /// Events that load a few rows by key. Several of them can share one load, because none of them

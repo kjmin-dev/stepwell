@@ -196,18 +196,21 @@ async fn a_lost_connection_leaves_a_whole_transaction_or_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines, reason = "one transaction after the other")]
 async fn common_transactions_need_few_round_trips() {
     for server in servers() {
         let (options, proxy) = create_behind_proxy(&server).await;
         let shared = with_connections(&options, 1);
         let mut counts = Vec::new();
         let expected = [
-            ("submit", 4),
+            ("submit", 3),
             ("grant", 2),
             ("start", 2),
             ("heartbeat", 2),
-            ("complete", 4),
+            ("complete", 3),
             ("configure", 3),
+            ("complete the last", 3),
+            ("complete another", 2),
             ("report", 2),
         ];
         // The first round also prepares the statements of the connection.
@@ -252,9 +255,38 @@ async fn common_transactions_need_few_round_trips() {
                 max_per_owner: None,
             };
             let configure = [pool::Event::Configure(settings)];
-            let run = shared.transact_with::<Pool>(&pool, &configure, context, false);
-            run.await.unwrap();
+            let configured = shared.transact_with::<Pool>(&pool, &configure, context, false);
+            configured.await.unwrap();
             count("configure");
+            // The other task has no dependents. It is the last one of its graph, or not.
+            for (what, more) in [("complete the last", false), ("complete another", true)] {
+                let id = graph(&format!("{round}-{more}"));
+                let Event::Submit(mut submission) = submission() else {
+                    unreachable!("the function returns a submission");
+                };
+                submission.tasks[1].after.clear();
+                submission.tasks.rotate_left(1);
+                submission.tasks.truncate(1 + usize::from(more));
+                submission.tasks[0].key = name("a");
+                if let Some(task) = submission.tasks.get_mut(1) {
+                    task.key = name("b");
+                }
+                run(&shared, &id, Event::Submit(submission), NOW)
+                    .await
+                    .unwrap();
+                run(&shared, &id, grant(&id, NOW), NOW).await.unwrap();
+                run(&shared, &id, Event::Start(caller()), NOW)
+                    .await
+                    .unwrap();
+                proxy.take();
+                let report = Report::Succeeded {
+                    result: (*b"1").into(),
+                    digest: None,
+                };
+                let done = Event::Complete(caller(), report);
+                run(&shared, &id, done, LATER).await.unwrap();
+                count(what);
+            }
             let report = [pool::Event::Report(message::Report {
                 graph: GraphRef {
                     namespace: name("n"),

@@ -9,8 +9,8 @@ use stepwell_core::model::{
 };
 
 use crate::batch::{Query, Statement, Write, Writes, events_until, until};
-use crate::database::{Machine, Parent, graphs};
-use crate::statement::{Int, Ints, Select, Text, Texts, statements};
+use crate::database::{Machine, Parent, Wake, graphs};
+use crate::statement::{Int, Ints, Text, Texts, statements};
 use crate::tables::{
     ATTEMPTS, BODIES, DELETE_ATTEMPT, DELETE_ATTEMPTS_OF, DELETE_BODY, DELETE_DISPATCH,
     DELETE_EDGES_OF, DELETE_SLOT, DELETE_TASK, DISPATCHES, EDGES, EVENTS, GRAPHS, INSERT_ATTEMPT,
@@ -77,17 +77,13 @@ events_until!(
 
 statements! { ALL;
     GRAPH: Int => GraphRow = "SELECT {columns} FROM graph WHERE graph_no = $1";
-    /// Stores the time of the next timer. MySQL cannot read the updated table in a subquery, so
-    /// `WAKE_SELF` adds the columns of the row itself.
+    /// Stores the time of the next timer.
     WAKE: Int => () =
-        "UPDATE graph SET wake_at = (SELECT min(at) FROM ( \
+        "UPDATE graph SET wake_at = nullif(least(coalesce((SELECT min(at) FROM ( \
          SELECT min(wake_at) AS at FROM task WHERE graph_no = $1 AND wake_at IS NOT NULL \
          UNION ALL SELECT min(wake_at) FROM graph_slot WHERE graph_no = $1 \
-         UNION ALL SELECT min(wake_at) FROM pool_link WHERE graph_no = $1) w) \
-         WHERE graph_no = $1";
-    WAKE_SELF: Int => () =
-        "UPDATE graph SET wake_at = nullif(least( \
-         coalesce(wake_at, 9223372036854775807), coalesce(feed_wake_at, 9223372036854775807), \
+         UNION ALL SELECT min(wake_at) FROM pool_link WHERE graph_no = $1) w), \
+         9223372036854775807), coalesce(feed_wake_at, 9223372036854775807), \
          CASE WHEN state IN (1, 2) AND acked_seq = next_seq - 1 THEN settled_at + retain_ms \
          ELSE 9223372036854775807 END), 9223372036854775807) WHERE graph_no = $1";
     DELETE_GRAPH: Int => () = "DELETE FROM graph WHERE graph_no = $1";
@@ -321,7 +317,10 @@ fn due(no: i64, now: i64, limit: u32, queries: &mut Queries<'_>) {
 
 impl Machine for Graph {
     const PARENT: &'static Parent = &graphs::PARENT;
-    const WAKE: [&'static Select<Int, ()>; 2] = [&WAKE, &WAKE_SELF];
+
+    fn wake(&self, no: i64) -> Wake {
+        Wake::Computed(WAKE.with(no))
+    }
 
     #[allow(clippy::too_many_lines, reason = "one arm for each kind of load")]
     fn queries(no: i64, loads: &[Load]) -> Queries<'_> {

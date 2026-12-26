@@ -142,15 +142,22 @@ statements! { ALL;
          WHERE namespace = $1 AND pool_id > $2 ORDER BY pool_id LIMIT $3";
 }
 
+/// The time of the next timer.
+pub(crate) enum Wake {
+    /// The time, and the statement that stores it.
+    Known(Option<Millis>, Statement<'static>),
+    /// The statement computes the time from the rows.
+    Computed(Statement<'static>),
+}
+
 /// How the rows of a state machine are read and written.
 pub(crate) trait Machine: Unit {
     /// The table with one row for each graph or pool.
     const PARENT: &'static Parent;
-    /// Stores the time of the next timer, first from other tables, and then from the row itself.
-    const WAKE: [&'static Select<Int, ()>; 2];
-
     /// The queries for rows of the graph or pool with this number.
     fn queries(no: i64, loads: &[Self::Load]) -> Vec<Query<'_, Self::Rows>>;
+    /// Stores the time of the next timer after the last step.
+    fn wake(&self, no: i64) -> Wake;
     /// The new row, if the change creates a graph or pool.
     fn inserted(change: &Self::Change) -> Option<Write<'_>>;
     /// Whether the change deletes the graph.
@@ -495,12 +502,15 @@ impl Shared {
                 }
                 Step::Commit {
                     changes,
-                    commands,
+                    loads,
+                    mut commands,
                     replies,
                     notes,
                 } => {
                     let mut statements = self.write::<U>(open, &changes).await?;
+                    let mut wake_at = None;
                     let mut timer = None;
+                    let mut each = Vec::new();
                     let now = open.now;
                     if let Some(no) = open.no {
                         let mut writes = Writes::default();
@@ -508,19 +518,32 @@ impl Shared {
                             U::write_command(command, &now, &mut writes);
                         }
                         statements.extend(writes.into_statements(no));
-                        statements.extend(U::WAKE.map(|wake| wake.with(no)));
-                        timer = Some(statements.len());
-                        statements.push(U::PARENT.wake_at.with(no));
+                        match unit.wake(no) {
+                            Wake::Known(at, store) => {
+                                wake_at = at;
+                                statements.push(store);
+                            }
+                            Wake::Computed(store) => {
+                                timer = Some(statements.len() + 1);
+                                statements.extend([store, U::PARENT.wake_at.with(no)]);
+                            }
+                        }
+                        let (queries, loaded) = split(U::queries(no, &loads));
+                        each = loaded;
+                        statements.extend(queries);
                     }
+                    let end = statements.len();
                     if commit {
                         statements.push(COMMIT.with(()));
                     }
                     let answers = open.connection.run(&statements).await?;
                     drop(statements);
-                    let wake_at = match timer {
-                        Some(at) => U::PARENT.wake_at.first(&answers[at])?.flatten(),
-                        None => None,
-                    };
+                    if let Some(at) = timer {
+                        wake_at = U::PARENT.wake_at.first(&answers[at])?.flatten();
+                    }
+                    let rows = collect(&each, &answers[end - each.len()..end])?;
+                    // These commands change nothing in the database.
+                    commands.extend(unit.last_commands(rows));
                     return Ok(Committed {
                         commands,
                         replies,

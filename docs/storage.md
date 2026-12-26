@@ -30,7 +30,7 @@ The core also decides the order of reads and writes, so every host runs a transa
 
 1. Open a transaction and acquire exclusive write access to the graph or pool.
 2. On `Load`, store the changes, then read the requested rows and pass them in. This repeats while the core needs more rows.
-3. On `Commit`, store the last changes, commit the transaction, and send the replies to the callers.
+3. On `Commit`, store the last changes, read the rows that the last messages need, commit the transaction, and send the replies to the callers.
 4. Carry out the commands: send messages and set the timer to the earliest `wake_at`.
 
 If the host crashes after committing, the commands are lost, but the state is not. Every pending message has a row with a future `wake_at`, and the timer re-creates the message.
@@ -47,7 +47,7 @@ Every load includes the graph or pool row itself. For a graph, it also includes 
 | `Cancel` | All unfinished tasks, their current attempts, and all slots in use |
 | `Delete` | All pool links |
 | `Start`, `Heartbeat` | The task, the attempt, the current attempt if different, and their slots. For `Start`, also the payload and the number of dependencies |
-| `Complete` | The same, and the direct dependents with their `deps_left` |
+| `Complete` | The same as for `Heartbeat`. For a success, also the direct dependents with their `deps_left`. Other reports rarely finish the task, so the dependents are read only if they do |
 | Resolve | The task, and the key, condition, state, and result digest of each dependency. Then the stored results of the tasks that can reuse them, up to [4 MiB](core.md#resolve) in one transaction |
 | `Grant` | The pool link, the released slots of this pool, and the first ready tasks in each offered class, one per offer |
 | Report | The pool link, the slots of this pool, and the number of ready tasks in each class |

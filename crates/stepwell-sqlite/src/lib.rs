@@ -123,11 +123,13 @@ pub fn transact<U: Stored, C: Connection>(
             }
             Step::Commit {
                 changes,
-                commands,
+                loads,
+                mut commands,
                 replies,
                 notes,
             } => {
                 U::write(db, &changes)?;
+                commands.extend(unit.last_commands(U::load(db, &loads)?));
                 return Ok(Committed {
                     commands,
                     replies,
@@ -158,12 +160,13 @@ pub fn transact_absent<U: Stored>(
     let mut unit = U::new(id, events, context);
     loop {
         if let Step::Commit {
-            commands,
+            mut commands,
             replies,
             notes,
             ..
         } = unit.step(U::Rows::default())
         {
+            commands.extend(unit.last_commands(U::Rows::default()));
             return Committed {
                 commands,
                 replies,

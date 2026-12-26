@@ -359,14 +359,24 @@ impl Unit for Pool {
         }
         Step::Commit {
             changes: changes(&self.before, &self.rows),
+            loads: Vec::new(),
             commands,
             replies,
             notes: std::mem::take(&mut self.notes),
         }
     }
+
+    fn last_commands(&mut self, _: Rows) -> Vec<Command> {
+        Vec::new()
+    }
 }
 
 impl Pool {
+    /// When the timer has to run next, after the last step.
+    pub fn next_timer(&self) -> Option<Millis> {
+        self.rows.wake_at()
+    }
+
     fn row(&mut self) -> &mut PoolRow {
         self.rows
             .pool
