@@ -173,6 +173,15 @@ impl Storage {
         }
     }
 
+    /// Leaves a graph out of the list of graphs, because its deletion has begun. In a shared
+    /// database, the graph itself says so.
+    pub fn hide_graph(&self, id: &UnitId, incarnation: Millis) -> Result<()> {
+        match self {
+            Self::Sqlite(files) => files.hide_graph(id, incarnation),
+            Self::Shared(_) => Ok(()),
+        }
+    }
+
     /// Removes what is left of a deleted graph.
     pub async fn erase(&self, id: UnitId, incarnation: Millis) -> Result<()> {
         match self {

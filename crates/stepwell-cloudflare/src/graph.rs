@@ -130,10 +130,12 @@ impl Hosted for Graph {
         pushes: u32,
     ) {
         let observer = Workers::new(&host.env);
-        let mut deleted = None;
+        let mut gone = None;
         for note in notes {
-            if let Note::Deleted { incarnation } = note {
-                deleted = Some(incarnation);
+            match note {
+                Note::Deleting { incarnation } => gone = Some(("hide", incarnation)),
+                Note::Deleted { incarnation } => gone = Some(("remove", incarnation)),
+                _ => {}
             }
             graph_note(&observer, &id, &note);
         }
@@ -183,13 +185,13 @@ impl Hosted for Graph {
         });
         let offered = dispatch(&host, dispatches);
         let (_, ()) = futures_util::join!(join_all(calls), offered);
-        if let Some(incarnation) = deleted {
+        if let Some((path, incarnation)) = gone {
             let entered = Entered {
                 incarnation,
                 announced_at: 0,
                 owner: None,
             };
-            let message = Message::internal("remove", &id.namespace, encode(&id, &entered));
+            let message = Message::internal(path, &id.namespace, encode(&id, &entered));
             let _ = call_catalog(&host.env, &config, catalog_of(&id), &message).await;
         }
     }

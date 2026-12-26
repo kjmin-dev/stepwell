@@ -638,12 +638,14 @@ async fn run_unit<U: Handled>(
                 notes,
                 wake_at,
             }) => {
+                // This comes first, so that a client that has deleted a graph does not find it in
+                // the list any more.
+                U::finish(&engine, &id, notes, commands);
                 for (answer, reply) in handling.answers.drain(..).zip(replies) {
                     if let Some(answer) = answer {
                         let _ = answer.send(Ok(reply));
                     }
                 }
-                U::finish(&engine, &id, notes, commands);
                 if wake_at.is_some_and(|at| at <= engine.storage.now()) {
                     engine.post::<U>(&id, U::timer(), None);
                 } else {
@@ -843,9 +845,14 @@ impl Handled for Graph {
                 graph::Note::Settled { .. }
                     | graph::Note::Canceled
                     | graph::Note::Finished { .. }
-                    | graph::Note::Deleting
+                    | graph::Note::Deleting { .. }
                     | graph::Note::Deleted { .. }
             );
+            if let graph::Note::Deleting { incarnation } = note
+                && let Err(error) = engine.storage.hide_graph(id, incarnation)
+            {
+                tracing::error!(%error, "a deleted graph stays in the list for now");
+            }
             if let graph::Note::Deleted { incarnation } = note {
                 let (engine, id, working) = (engine.clone(), id.clone(), engine.working());
                 tokio::spawn(async move {
@@ -1021,6 +1028,13 @@ mod tests {
         Name::new(text).unwrap()
     }
 
+    fn files_of(storage: &Storage) -> &Arc<Files> {
+        let Storage::Sqlite(files) = storage else {
+            unreachable!()
+        };
+        files
+    }
+
     /// Two independent tasks in the pool `p`.
     fn submission(sink: Option<&str>) -> graph::Event {
         let task = |key: &str| graph::TaskSpec {
@@ -1143,6 +1157,45 @@ mod tests {
             .unwrap();
         let wake_at = lock(&engine.timers.times).1[&id];
         assert!(wake_at < now() + 5_000, "in {} ms", wake_at - now());
+        engine.stop.send_replace(Some(tokio::time::Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn a_restart_hides_a_graph_whose_deletion_was_interrupted() {
+        let (bench, id) = Bench::with_offers("stepwell-hide", None).await;
+        let storage = &bench.0.storage;
+        let view = storage.view(&id, stepwell_core::view::Query::Graph);
+        let stepwell_core::view::View::Graph(row, ..) = view.await.unwrap() else {
+            panic!("the graph exists");
+        };
+        let caller = graph::Caller {
+            incarnation: row.incarnation,
+            task: name("a"),
+            attempt: 1,
+            executor: name("e"),
+        };
+        // The running attempt keeps its slot, so the rows stay. The server stops after the commit.
+        let events = vec![
+            graph::Event::Start(caller),
+            graph::Event::Cancel,
+            graph::Event::Delete,
+        ];
+        let entered = storage.enter_graph(&id, row.incarnation, name("o"), 0);
+        entered.await.unwrap();
+        storage.transact::<Graph>(&id, events, 1).await.unwrap();
+        let listed = async || storage.graphs(name("n"), String::new(), 9).await.unwrap();
+        assert_eq!(listed().await.len(), 1);
+        let (engine, units) = bench.restarted().await;
+        engine.restore::<Graph>(&id).await;
+        assert_eq!(listed().await.len(), 0);
+        assert!(units.contains(&id));
+        assert!(
+            engine
+                .list_units(files_of(storage))
+                .await
+                .unwrap()
+                .contains(&id)
+        );
         engine.stop.send_replace(Some(tokio::time::Instant::now()));
     }
 
