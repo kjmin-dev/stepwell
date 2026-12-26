@@ -168,7 +168,7 @@ Each release includes:
 
 - A container image for `linux/amd64` and `linux/arm64` that runs as an unprivileged user. The working directory is `/data`, where the server looks for `stepwell.toml`.
 - Archives containing the executable for Linux with glibc 2.35 or newer, and for macOS on Apple silicon.
-- `cargo install stepwell-server`.
+- `cargo install stepwell-server`. With the environment variable `LIBSQLITE3_FLAGS=SQLITE_DEFAULT_MEMSTATUS=0`, it builds SQLite like the other packages: without counting its memory, which makes threads wait for each other when many graphs are active.
 
 ### Containers
 
