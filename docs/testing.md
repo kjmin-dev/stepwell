@@ -106,7 +106,9 @@ Before the transitions in core.md were written down, they were tested with a sma
 - The same seeds run in memory and against every database at the same time. Every transaction must have the same outcome, and all rows are compared for every tenth transaction and at the end of a run. Some transactions are rolled back first and then repeated. A page of every list is compared as well.
 - A graph with several megabytes of results is read page by page. Every page must be the same as in memory, and the tests count the bytes that the database returns for it.
 - On the shared databases, two instances change the same pool at the same time, and a migration is interrupted at different moments and started twice at once.
-- On SQLite, the plan of every query is checked for the expected indexes. PostgreSQL may not use sequential scans in the server's connections, so a query without a fitting index would show up in the performance test.
+- Every [statement](storage.md#statements) is prepared on every database, also those that the simulator rarely reaches. The database tells which table and column each part of the result comes from, and the test compares that and the types with what the code reads. Statements in the wrong place, swapped columns, and columns that do not exist have to be found.
+- The columns that the core knows are compared with every schema: names, types, keys, and whether they can be `NULL`.
+- On SQLite and PostgreSQL, the plan of every statement is checked. A statement with parameters has to find its rows through an index, except in tables that have only a few rows. MySQL plans depend on the number of rows, so only the performance test covers them.
 - Every released schema is migrated and tested, as described in [storage.md](storage.md#tests-that-enforce-this).
 
 | Database | In CI |

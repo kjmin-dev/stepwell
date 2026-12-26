@@ -18,7 +18,7 @@ stepwell-core.workspace = true
 rusqlite = { workspace = true, optional = true }
 
 [dev-dependencies]
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["column_metadata"] }
 stepwell-sim.workspace = true
 
 [[test]]

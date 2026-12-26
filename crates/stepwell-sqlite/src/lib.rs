@@ -12,11 +12,12 @@ mod dump;
 mod graph;
 #[path = "pool.rs"]
 mod pool_rows;
-mod rows;
 pub mod schema;
+pub mod statement;
+mod until;
 mod view;
 
-pub use connection::{Connection, Error, Row, Value};
+pub use connection::{Connection, Error, Mismatch, Row, Value};
 pub use dump::{dump_graph, dump_pool};
 pub use graph::{deleting, granted, incarnation, interrupted_push};
 pub use view::view;
@@ -179,16 +180,13 @@ pub fn transact_absent<U: Stored>(
 ///
 /// Fails if the statement fails or a stored value is invalid.
 pub fn identity<C: Connection>(db: &C, kind: UnitKind) -> Result<Option<UnitId>, Error<C::Error>> {
-    let sql = match kind {
-        UnitKind::Graph => "SELECT namespace, graph_id FROM graph",
-        UnitKind::Pool => "SELECT namespace, pool_id FROM pool",
-    };
-    let found = rows::read(db, sql, &[], |row| {
-        Ok(UnitId {
-            kind,
-            namespace: graph::trusted(row, 0)?,
-            name: graph::trusted(row, 1)?,
-        })
-    })?;
-    Ok(found.into_iter().next())
+    let found = match kind {
+        UnitKind::Graph => graph::IDENTITY.first(db, ()),
+        UnitKind::Pool => pool_rows::IDENTITY.first(db, ()),
+    }?;
+    Ok(found.map(|(namespace, name)| UnitId {
+        kind,
+        namespace,
+        name,
+    }))
 }

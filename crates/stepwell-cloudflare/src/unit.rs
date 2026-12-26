@@ -145,13 +145,7 @@ impl<U: Hosted> Host<U> {
             return Ok(true);
         }
         let database = self.database();
-        let sql = "SELECT count(*) AS n FROM sqlite_master WHERE name = 'meta'";
-        let mut exists = false;
-        stepwell_sqlite::Connection::query(&database, sql, &[], &mut |row| {
-            exists = row.int(0).unwrap_or(0) > 0;
-        })
-        .map_err(internal)?;
-        if !exists && !create {
+        if !create && !schema::exists(&database).map_err(internal)? {
             return Ok(false);
         }
         let kind = match U::KIND {

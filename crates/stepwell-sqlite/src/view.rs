@@ -1,26 +1,60 @@
 //! Reading a graph for clients and executors.
 
-use std::sync::Arc;
-
+use stepwell_core::columns::tables::{attempt, edge, event, task, task_body};
+use stepwell_core::columns::{Computed, ITEM_SIZE, Text};
 use stepwell_core::constants::PAGE_BYTES;
 use stepwell_core::event::batch_len;
-use stepwell_core::graph::admit_inputs;
-use stepwell_core::model::{GraphState, TaskRow, TaskState};
+use stepwell_core::graph::{DepRow, admit_inputs};
+use stepwell_core::model::{AttemptRow, EventRow, GraphState};
 use stepwell_core::view::{HISTORY, Input, Page, Query, TaskDetail, TaskItem, View};
 
-use crate::graph::counts;
-use crate::rows::{
-    ATTEMPT, DEP, DEP_COLUMNS, GRAPH, Read, TASK, TASK_COLUMNS, attempt, bytes, dep, event,
-    events_until, graph, item_size, read, task, until,
-};
-use crate::{Connection, Error, Row};
+use crate::graph::{ATTEMPT, GRAPH, STATE_COUNTS, TASK_NO};
+use crate::statement::statements;
+use crate::until::{events_until, until};
+use crate::{Connection, Error};
 
-fn item(row: &dyn Row) -> Read<TaskItem> {
-    Ok(TaskItem {
-        task: task(row)?,
-        result: row.blob(TASK_COLUMNS),
-        error: row.text(TASK_COLUMNS + 1).map(Arc::from),
-    })
+/// A list of tasks that `$keys` selects.
+macro_rules! tasks_until {
+    ($keys:literal) => {
+        until!(
+            $keys,
+            ("task_body", "task_no", ITEM_SIZE),
+            stepwell_core::decimal!(PAGE_BYTES),
+            "SELECT {columns} FROM chosen c CROSS JOIN task t ON t.task_no = c.no \
+             CROSS JOIN task_body b ON b.task_no = c.no"
+        )
+    };
+}
+
+statements! { ALL;
+    TASK_ITEMS: (task::task_no, Computed<u32>) => TaskItem = tasks_until!(
+        "SELECT t.task_no AS no, t.task_no AS place FROM task t \
+         WHERE t.task_no > ?1 ORDER BY t.task_no LIMIT ?2"
+    );
+    TASK_ITEMS_IN: (task::task_no, Computed<u32>, task::state) => TaskItem = tasks_until!(
+        "SELECT t.task_no AS no, t.task_no AS place FROM task t \
+         WHERE t.task_no > ?1 AND t.state = ?3 ORDER BY t.task_no LIMIT ?2"
+    );
+    TASK_DETAIL: task::task_key => (TaskItem, task_body::payload) =
+        "SELECT {columns} FROM task t JOIN task_body b ON b.task_no = t.task_no \
+         WHERE t.task_key = ?1";
+    TASK_DEPENDENCIES: edge::child => DepRow =
+        "SELECT {columns} FROM edge e JOIN task t ON t.task_no = e.parent \
+         WHERE e.child = ?1 ORDER BY t.task_key";
+    TASK_HISTORY: (attempt::task_no, Computed<u32>) => AttemptRow =
+        "SELECT {columns} FROM attempt a WHERE a.task_no = ?1 ORDER BY a.attempt DESC LIMIT ?2";
+    /// The outcomes of the dependencies of a task whose keys come later than `?2`.
+    INPUTS: (edge::child, Text, Computed<u32>) => Input = until!(
+        "SELECT e.parent AS no, t.task_key AS place FROM edge e JOIN task t ON t.task_no = e.parent \
+         WHERE e.child = ?1 AND t.task_key > ?2 ORDER BY t.task_key LIMIT ?3",
+        ("task_body", "task_no", ITEM_SIZE),
+        stepwell_core::decimal!(PAGE_BYTES),
+        "SELECT {columns} FROM chosen c CROSS JOIN edge e ON e.child = ?1 AND e.parent = c.no \
+         CROSS JOIN task t ON t.task_no = c.no CROSS JOIN task_body b ON b.task_no = c.no"
+    );
+    EVENTS_AFTER: (event::seq, Computed<u32>) => EventRow = events_until!(
+        "SELECT seq AS no, seq AS place FROM event WHERE seq > ?1 ORDER BY seq LIMIT ?2"
+    );
 }
 
 /// Answers a query. The caller has opened a transaction, so that all statements see the same
@@ -29,11 +63,10 @@ fn item(row: &dyn Row) -> Read<TaskItem> {
 /// # Errors
 ///
 /// Fails if a statement fails or a stored value is invalid.
-#[allow(clippy::too_many_lines, reason = "one arm for each query")]
 pub fn view<C: Connection>(db: &C, query: &Query) -> Result<View, Error<C::Error>> {
-    let found = read(db, &format!("SELECT {GRAPH} FROM graph"), &[], graph)?.pop();
-    let found = found.filter(|graph| graph.state != GraphState::Deleting);
-    let by_key = format!("SELECT {TASK} FROM task t WHERE t.task_key = ?1");
+    let found = GRAPH
+        .first(db, ())?
+        .filter(|graph| graph.state != GraphState::Deleting);
     if let Query::Inputs {
         caller,
         after,
@@ -41,125 +74,61 @@ pub fn view<C: Connection>(db: &C, query: &Query) -> Result<View, Error<C::Error
         now,
     } = query
     {
-        let of = read(db, &by_key, &[caller.task.as_str().into()], task)?.pop();
-        let no = of.as_ref().map(|task: &TaskRow| task.task_no);
-        let sql =
-            format!("SELECT {ATTEMPT} FROM attempt a WHERE a.task_no = ?1 AND a.attempt = ?2");
-        let running = read(db, &sql, &[no.into(), caller.attempt.into()], attempt)?.pop();
+        let no = TASK_NO.first(db, &caller.task)?;
+        let running = match &no {
+            Some(no) => ATTEMPT.first(db, (no, &caller.attempt))?,
+            None => None,
+        };
         if let Err(reject) = admit_inputs(found.as_ref(), running.as_ref(), caller, *now) {
             return Ok(View::Refused(reject));
         }
-        let sql = until(
-            "SELECT e.parent AS no, p.task_key AS place FROM edge e \
-             JOIN task p ON p.task_no = e.parent \
-             WHERE e.child = ?1 AND p.task_key > ?2 ORDER BY p.task_key LIMIT ?3",
-            ("task_body", "task_no", &item_size()),
-            PAGE_BYTES,
-            &format!(
-                "SELECT {DEP}, b.result, b.error FROM chosen c \
-                 CROSS JOIN edge e ON e.child = ?1 AND e.parent = c.no \
-                 CROSS JOIN task p ON p.task_no = c.no \
-                 CROSS JOIN task_body b ON b.task_no = c.no"
-            ),
-        );
         let after = after.as_deref().unwrap_or("");
-        let inputs = read(
-            db,
-            &sql,
-            &[no.into(), after.into(), (limit + 1).into()],
-            |row| {
-                Ok(Input {
-                    dep: dep(row)?,
-                    result: row.blob(DEP_COLUMNS),
-                    error: row.text(DEP_COLUMNS + 1).map(Arc::from),
-                })
-            },
-        )?;
+        let inputs = match &no {
+            Some(no) => INPUTS.read(db, (no, after, &(limit + 1)))?,
+            None => Vec::new(),
+        };
         return Ok(View::Inputs(Page::cut(inputs, *limit, Input::size)));
     }
     let Some(found) = found else {
         return Ok(View::Missing);
     };
-    match query {
+    Ok(match query {
         Query::Graph => {
             let mut numbers = [0; 9];
-            for (state, count) in counts(db)? {
+            for (state, count) in STATE_COUNTS.read(db, ())? {
                 numbers[state as usize] = count;
             }
-            Ok(View::Graph(found, numbers))
+            View::Graph(found, numbers)
         }
         Query::Tasks {
             state,
             after,
             limit,
         } => {
-            let filter = if state.is_some() {
-                "AND t.state = ?3"
-            } else {
-                "AND ?3 IS NULL"
+            let more = limit + 1;
+            let items = match state {
+                Some(state) => TASK_ITEMS_IN.read(db, (after, &more, state)),
+                None => TASK_ITEMS.read(db, (after, &more)),
             };
-            let sql = until(
-                &format!(
-                    "SELECT t.task_no AS no, t.task_no AS place FROM task t \
-                     WHERE t.task_no > ?1 {filter} ORDER BY t.task_no LIMIT ?2"
-                ),
-                ("task_body", "task_no", &item_size()),
-                PAGE_BYTES,
-                &format!(
-                    "SELECT {TASK}, b.result, b.error FROM chosen c \
-                     CROSS JOIN task t ON t.task_no = c.no \
-                     CROSS JOIN task_body b ON b.task_no = c.no"
-                ),
-            );
-            let state = state.map(TaskState::code);
-            let items = read(
-                db,
-                &sql,
-                &[(*after).into(), (limit + 1).into(), state.into()],
-                item,
-            )?;
-            Ok(View::Tasks(Page::cut(items, *limit, TaskItem::size)))
+            View::Tasks(Page::cut(items?, *limit, TaskItem::size))
         }
         Query::Task(key) => {
-            let sql = format!(
-                "SELECT {TASK}, b.result, b.error, b.payload FROM task t \
-                 JOIN task_body b ON b.task_no = t.task_no WHERE t.task_key = ?1"
-            );
-            let row = read(db, &sql, &[key.as_str().into()], |row| {
-                Ok((
-                    item(row)?,
-                    bytes(row, TASK_COLUMNS + 2, "task_body.payload")?,
-                ))
-            })?;
-            let Some((item, payload)) = row.into_iter().next() else {
+            let Some((item, payload)) = TASK_DETAIL.first(db, key)? else {
                 return Ok(View::Missing);
             };
             let no = item.task.task_no;
-            let sql = format!(
-                "SELECT {DEP} FROM edge e JOIN task p ON p.task_no = e.parent \
-                 WHERE e.child = ?1 ORDER BY p.task_key"
-            );
-            let deps = read(db, &sql, &[no.into()], dep)?;
-            let sql = format!(
-                "SELECT {ATTEMPT} FROM attempt a WHERE a.task_no = ?1 \
-                 ORDER BY a.attempt DESC LIMIT ?2"
-            );
-            let history = read(db, &sql, &[no.into(), HISTORY.into()], attempt)?;
-            Ok(View::Task(Box::new(TaskDetail {
+            View::Task(Box::new(TaskDetail {
                 item,
                 payload,
-                deps,
-                history,
-            })))
+                deps: TASK_DEPENDENCIES.read(db, &no)?,
+                history: TASK_HISTORY.read(db, (&no, &HISTORY))?,
+            }))
         }
         Query::Events { after, limit } => {
-            let sql = events_until(
-                "SELECT seq AS no, seq AS place FROM event WHERE seq > ?1 ORDER BY seq LIMIT ?2",
-            );
-            let mut events = read(db, &sql, &[(*after).into(), (*limit).into()], event)?;
+            let mut events = EVENTS_AFTER.read(db, (after, limit))?;
             events.truncate(batch_len(&events, PAGE_BYTES));
-            Ok(View::Events(found, events))
+            View::Events(found, events)
         }
-        Query::Inputs { .. } => Ok(View::Missing),
-    }
+        Query::Inputs { .. } => View::Missing,
+    })
 }

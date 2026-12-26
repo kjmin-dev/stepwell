@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-pub use stepwell_core::columns::{Row, Value};
+pub use stepwell_core::columns::{Mismatch, Row, Value};
+
+use crate::statement::Sql;
 
 /// A database with an open transaction.
 pub trait Connection {
@@ -14,7 +16,7 @@ pub trait Connection {
     /// # Errors
     ///
     /// Fails if the statement fails.
-    fn execute(&self, sql: &str, params: &[Value<'_>]) -> Result<(), Self::Error>;
+    fn execute(&self, sql: Sql, params: &[Value<'_>]) -> Result<(), Self::Error>;
 
     /// Runs a query and calls the function for each row.
     ///
@@ -23,7 +25,7 @@ pub trait Connection {
     /// Fails if the statement fails.
     fn query(
         &self,
-        sql: &str,
+        sql: Sql,
         params: &[Value<'_>],
         each: &mut dyn FnMut(&dyn Row),
     ) -> Result<(), Self::Error>;
@@ -71,7 +73,7 @@ mod driver {
     use rusqlite::types::{Assign, ToSql, ValueRef};
     use stepwell_core::Bytes;
 
-    use super::{Connection, Row, Value};
+    use super::{Connection, Mismatch, Row, Sql, Value};
 
     struct Param<'a>(&'a Value<'a>);
 
@@ -88,41 +90,51 @@ mod driver {
 
     struct Found<'a>(&'a rusqlite::Row<'a>);
 
+    impl Found<'_> {
+        /// The value of a column, or `None` for `NULL`.
+        fn get<T>(
+            &self,
+            column: usize,
+            convert: impl FnOnce(ValueRef<'_>) -> Option<T>,
+        ) -> Result<Option<T>, Mismatch> {
+            match self.0.get_ref(column) {
+                Ok(ValueRef::Null) => Ok(None),
+                Ok(value) => convert(value).ok_or(Mismatch).map(Some),
+                Err(_) => Err(Mismatch),
+            }
+        }
+    }
+
     impl Row for Found<'_> {
-        fn int(&self, column: usize) -> Option<i64> {
-            self.0.get_ref(column).ok()?.as_i64().ok()
+        fn int(&self, column: usize) -> Result<Option<i64>, Mismatch> {
+            self.get(column, |value| value.as_i64().ok())
         }
 
-        fn text(&self, column: usize) -> Option<String> {
-            self.0
-                .get_ref(column)
-                .ok()?
-                .as_str()
-                .ok()
-                .map(ToOwned::to_owned)
+        fn text(&self, column: usize) -> Result<Option<String>, Mismatch> {
+            self.get(column, |value| value.as_str().ok().map(ToOwned::to_owned))
         }
 
-        fn blob(&self, column: usize) -> Option<Bytes> {
-            self.0.get_ref(column).ok()?.as_blob().ok().map(Bytes::from)
+        fn blob(&self, column: usize) -> Result<Option<Bytes>, Mismatch> {
+            self.get(column, |value| value.as_blob().ok().map(Bytes::from))
         }
     }
 
     impl Connection for rusqlite::Connection {
         type Error = rusqlite::Error;
 
-        fn execute(&self, sql: &str, params: &[Value<'_>]) -> rusqlite::Result<()> {
-            self.prepare_cached(sql)?
+        fn execute(&self, sql: Sql, params: &[Value<'_>]) -> rusqlite::Result<()> {
+            self.prepare_cached(sql.as_str())?
                 .execute(rusqlite::params_from_iter(params.iter().map(Param)))?;
             Ok(())
         }
 
         fn query(
             &self,
-            sql: &str,
+            sql: Sql,
             params: &[Value<'_>],
             each: &mut dyn FnMut(&dyn Row),
         ) -> rusqlite::Result<()> {
-            let mut statement = self.prepare_cached(sql)?;
+            let mut statement = self.prepare_cached(sql.as_str())?;
             let mut rows = statement.query(rusqlite::params_from_iter(params.iter().map(Param)))?;
             while let Some(row) = rows.next()? {
                 each(&Found(row));

@@ -28,12 +28,18 @@ fn steps(schema: &str) -> impl Iterator<Item = String> {
     steps.into_iter()
 }
 
+/// An integer of the first row, or nothing if it is missing.
+fn int(rows: &[Row], column: usize) -> Option<i64> {
+    rows.first()?.int(column).ok().flatten()
+}
+
 fn first_int(rows: &[Row]) -> Option<i64> {
-    rows.first()?.int(0)
+    int(rows, 0)
 }
 
 fn first_text(rows: &[Row]) -> String {
-    rows.first().and_then(|row| row.text(0)).unwrap_or_default()
+    let text = rows.first().and_then(|row| row.text(0).ok().flatten());
+    text.unwrap_or_default()
 }
 
 /// Creates or upgrades the schema while other servers may be running. Returns the number of steps
@@ -70,7 +76,7 @@ pub async fn migrate(options: &Options) -> Result<u32> {
                 .raw(&sql)
                 .await?
                 .iter()
-                .filter_map(|row| row.int(0))
+                .filter_map(|row| row.int(0).ok().flatten())
                 .collect()
         } else {
             Vec::new()
@@ -159,8 +165,8 @@ pub(crate) async fn check(connection: &mut Connection) -> Result<()> {
     let rows = connection
         .raw("SELECT schema_version, compatible_from FROM meta")
         .await?;
-    let row = rows.first().ok_or_else(missing)?;
-    let (version, compatible_from) = (row.int(0).unwrap_or(0), row.int(1).unwrap_or(0));
+    let version = int(&rows, 0).ok_or_else(missing)?;
+    let compatible_from = int(&rows, 1).unwrap_or(0);
     if version < VERSION {
         return Err(missing());
     }
@@ -214,7 +220,7 @@ async fn check_settings(connection: &mut Connection) -> Result<()> {
     .into_iter()
     .enumerate()
     {
-        if rows.first().and_then(|row| row.int(column)) != Some(1) {
+        if int(&rows, column) != Some(1) {
             return unsuitable(format!("MySQL: {message}"));
         }
     }

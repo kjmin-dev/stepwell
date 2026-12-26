@@ -5,16 +5,17 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use stepwell_core::columns::{Row as _, Value, name};
+use stepwell_core::columns::Computed;
+use stepwell_core::columns::tables::{graph, pool as pool_table};
 use stepwell_core::graph::Graph;
 use stepwell_core::memory::{Committed, GraphData, PoolData};
 use stepwell_core::pool::{self, Pool};
 use stepwell_core::{Context, Millis, Name, Step, Unit, UnitId, UnitKind};
 
-use crate::batch::{Query, Statement, Write, Writes};
+use crate::batch::{BEGIN, CLOCK, COMMIT, Each, Query, Statement, Write, Writes};
 use crate::driver::{Connections, Lease, Options, Row};
 use crate::error::Result;
-use crate::tables::{Kind, Table};
+use crate::statement::{Int, Ints, Select, Text, statements};
 use crate::{Error, migrate};
 
 /// How often a transaction is tried if others are in the way.
@@ -47,25 +48,121 @@ macro_rules! repeat {
 }
 pub(crate) use repeat;
 
+/// The namespace and the ID of a graph or pool.
+type Names = (Computed<Name>, Computed<Name>);
+/// Its number, its names, and the time of its next timer.
+type Timer = (Computed<i64>, Names, Computed<Millis>);
+
+/// The statements for the table with one row for each graph, or that for each pool.
+pub(crate) struct Parent {
+    /// The number of the graph or pool with a namespace and an ID.
+    find: &'static Select<(Text, Text), Computed<i64>>,
+    /// Waits until no other transaction uses the row.
+    lock: &'static Select<Int, Computed<i64>>,
+    /// The time of the next timer.
+    wake_at: &'static Select<Int, Computed<Option<Millis>>>,
+    /// Whether any timer is due.
+    any_due: &'static Select<Int, Computed<i64>>,
+    /// Timers that are due and that no other instance is looking at.
+    due: &'static Select<(Int, Int), Timer>,
+    /// Moves timers to a later time.
+    delay: &'static Select<(Int, Ints), ()>,
+    /// The names of all of them, from the oldest to the newest.
+    all: &'static Select<(), Names>,
+}
+
+macro_rules! parent {
+    ($(#[$doc:meta])* $module:ident, $table:literal) => {
+        $(#[$doc])*
+        pub(crate) mod $module {
+            use super::*;
+
+            statements! { ALL;
+                FIND: (Text, Text) => Computed<i64> = concat!(
+                    "SELECT ", $table, "_no FROM ", $table,
+                    " WHERE namespace = $1 AND ", $table, "_id = $2"
+                );
+                LOCK: Int => Computed<i64> = concat!(
+                    "SELECT ", $table, "_no FROM ", $table, " WHERE ", $table, "_no = $1 FOR UPDATE"
+                );
+                WAKE_AT: Int => Computed<Option<Millis>> =
+                    concat!("SELECT wake_at FROM ", $table, " WHERE ", $table, "_no = $1");
+                ANY_DUE: Int => Computed<i64> = concat!(
+                    "SELECT ", $table, "_no FROM ", $table, " WHERE wake_at <= $1 LIMIT 1"
+                );
+                DUE: (Int, Int) => Timer = concat!(
+                    "SELECT ", $table, "_no, namespace, ", $table, "_id, wake_at FROM ", $table,
+                    " WHERE wake_at <= $1 ORDER BY wake_at LIMIT $2 FOR UPDATE SKIP LOCKED"
+                );
+                DELAY: (Int, Ints) => () = concat!(
+                    "UPDATE ", $table, " SET wake_at = $1 WHERE ", $table, "_no = ANY($2)"
+                );
+                NAMES: () => Names = concat!(
+                    "SELECT namespace, ", $table, "_id FROM ", $table, " ORDER BY ", $table, "_no"
+                );
+            }
+
+            pub(crate) static PARENT: Parent = Parent {
+                find: &FIND,
+                lock: &LOCK,
+                wake_at: &WAKE_AT,
+                any_due: &ANY_DUE,
+                due: &DUE,
+                delay: &DELAY,
+                all: &NAMES,
+            };
+        }
+    };
+}
+
+parent! {
+    /// The table `graph`.
+    graphs, "graph"
+}
+parent! {
+    /// The table `pool`.
+    pools, "pool"
+}
+
+fn parent(kind: UnitKind) -> &'static Parent {
+    match kind {
+        UnitKind::Graph => &graphs::PARENT,
+        UnitKind::Pool => &pools::PARENT,
+    }
+}
+
+statements! { ALL;
+    /// Graphs of a namespace after an ID, without those that are being deleted.
+    LIST_GRAPHS: (Text, Text, Int) => (graph::graph_id, graph::incarnation, graph::owner) =
+        "SELECT {columns} FROM graph \
+         WHERE namespace = $1 AND graph_id > $2 AND state <> 3 ORDER BY graph_id LIMIT $3";
+    /// Pools of a namespace after a name.
+    LIST_POOLS: (Text, Text, Int) => pool_table::pool_id =
+        "SELECT {columns} FROM pool \
+         WHERE namespace = $1 AND pool_id > $2 ORDER BY pool_id LIMIT $3";
+}
+
 /// How the rows of a state machine are read and written.
 pub(crate) trait Machine: Unit {
     /// The table with one row for each graph or pool.
-    const PARENT: &'static Table;
-    /// Stores the time of the next timer from other tables.
-    const WAKE: &'static str;
-    /// Includes the timers in the row itself.
-    const WAKE_SELF: &'static str;
+    const PARENT: &'static Parent;
+    /// Stores the time of the next timer, first from other tables, and then from the row itself.
+    const WAKE: [&'static Select<Int, ()>; 2];
 
     /// The queries for rows of the graph or pool with this number.
     fn queries(no: i64, loads: &[Self::Load]) -> Vec<Query<'_, Self::Rows>>;
-    /// The columns of a new graph or pool, if the change creates one.
-    fn inserted(change: &Self::Change) -> Option<Vec<Value<'_>>>;
+    /// The new row, if the change creates a graph or pool.
+    fn inserted(change: &Self::Change) -> Option<Write<'_>>;
     /// Whether the change deletes the graph.
     fn is_erase(change: &Self::Change) -> bool;
     /// Adds a change to the statements.
     fn write<'a>(change: &'a Self::Change, writes: &mut Writes<'a>);
     /// Adds what a command changes in the database.
-    fn write_command<'a>(command: &'a Self::Command, now: Millis, writes: &mut Writes<'a>);
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "a row borrows its values"
+    )]
+    fn write_command<'a>(command: &'a Self::Command, now: &'a Millis, writes: &mut Writes<'a>);
 }
 
 /// A state machine whose rows can be stored in a shared database.
@@ -110,25 +207,20 @@ fn local_now() -> Millis {
     i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
 }
 
-fn first_int(rows: &[Row]) -> Option<i64> {
-    rows.first()?.int(0)
+/// Separates the statements from what happens to their rows.
+fn split<R>(queries: Vec<Query<'_, R>>) -> (Vec<Statement<'_>>, Vec<Each<R>>) {
+    let parts = queries.into_iter();
+    parts.map(|query| (query.statement, query.each)).unzip()
 }
 
-fn convert<R: Default>(queries: &[Query<'_, R>], answers: Vec<Vec<Row>>) -> Result<R> {
+fn collect<R: Default>(each: &[Each<R>], answers: &[Vec<Row>]) -> Result<R> {
     let mut rows = R::default();
-    for (query, answer) in queries.iter().zip(answers) {
-        for row in &answer {
-            (query.each)(row, &mut rows).map_err(Error::Corrupt)?;
+    for (add, answer) in each.iter().zip(answers) {
+        for row in answer {
+            add(row, &mut rows).map_err(Error::Corrupt)?;
         }
     }
     Ok(rows)
-}
-
-fn to_statements<'a, R>(queries: &[Query<'a, R>]) -> Vec<Statement<'a>> {
-    queries
-        .iter()
-        .map(|query| Statement::Sql(query.sql.clone(), query.params.clone()))
-        .collect()
 }
 
 impl Shared {
@@ -155,7 +247,7 @@ impl Shared {
         let mut connection = self.connection().await?;
         migrate::check(&mut connection).await?;
         connection.release();
-        self.read(&[]).await.map(drop)
+        self.read(Vec::new()).await.map(drop)
     }
 
     /// Checks that the database answers.
@@ -165,8 +257,8 @@ impl Shared {
     /// Fails if it does not.
     pub async fn ping(&self) -> Result<()> {
         let mut connection = self.connection().await?;
-        let answers = connection.run(&[Statement::Clock]).await?;
-        self.learn_clock(&answers[0]);
+        let answers = connection.run(&[CLOCK.with(())]).await?;
+        self.learn_clock(&answers[0])?;
         connection.release();
         Ok(())
     }
@@ -182,12 +274,12 @@ impl Shared {
         local_now() + self.ahead.load(Ordering::Relaxed)
     }
 
-    fn learn_clock(&self, rows: &[Row]) -> Millis {
-        let Some(now) = first_int(rows) else {
-            return self.now();
+    fn learn_clock(&self, rows: &[Row]) -> Result<Millis> {
+        let Some(now) = CLOCK.first(rows)? else {
+            return Ok(self.now());
         };
         self.ahead.store(now - local_now(), Ordering::Relaxed);
-        now
+        Ok(now)
     }
 
     pub(crate) async fn connection(&self) -> Result<Lease<'_>> {
@@ -208,14 +300,11 @@ impl Shared {
     }
 
     /// Runs statements that only read and see the same state.
-    pub(crate) async fn read(&self, statements: &[Statement<'_>]) -> Result<Vec<Vec<Row>>> {
+    pub(crate) async fn read(&self, statements: Vec<Statement<'_>>) -> Result<Vec<Vec<Row>>> {
         let mut connection = self.connection().await?;
         let mut all = vec![Statement::BeginRead];
-        all.extend(statements.iter().map(|statement| match statement {
-            Statement::Sql(sql, params) => Statement::Sql(sql.clone(), params.clone()),
-            _ => Statement::Clock,
-        }));
-        all.push(Statement::Commit);
+        all.extend(statements);
+        all.push(COMMIT.with(()));
         match connection.run(&all).await {
             Ok(mut answers) => {
                 connection.release();
@@ -225,6 +314,12 @@ impl Shared {
             }
             Err(error) => Err(self.failed(connection, error).await),
         }
+    }
+
+    /// Runs queries that see the same state, and collects their rows.
+    async fn collect<R: Default>(&self, queries: Vec<Query<'_, R>>) -> Result<R> {
+        let (statements, each) = split(queries);
+        collect(&each, &self.read(statements).await?)
     }
 
     pub(crate) fn number(&self, id: &UnitId) -> Option<i64> {
@@ -251,15 +346,8 @@ impl Shared {
     }
 
     /// Statement that finds the number of a graph or pool by its name.
-    pub(crate) fn find(id: &UnitId) -> Statement<'_> {
-        let sql = match id.kind {
-            UnitKind::Graph => "SELECT graph_no FROM graph WHERE namespace = $1 AND graph_id = $2",
-            UnitKind::Pool => "SELECT pool_no FROM pool WHERE namespace = $1 AND pool_id = $2",
-        };
-        Statement::sql(
-            sql,
-            vec![id.namespace.as_str().into(), id.name.as_str().into()],
-        )
+    fn find(id: &UnitId) -> Statement<'_> {
+        parent(id.kind).find.with((&id.namespace, &id.name))
     }
 
     /// Handles events in one transaction.
@@ -332,36 +420,31 @@ impl Shared {
         id: &UnitId,
         loads: &[U::Load],
     ) -> Result<U::Rows> {
-        let mut begin = vec![Statement::Begin];
+        let mut begin = vec![BEGIN.with(())];
         for _ in 0..3 {
             if open.no.is_none() {
                 begin.push(Self::find(id));
                 // Without a row there is nothing to lock, and this is the time of the transaction.
-                begin.push(Statement::Clock);
+                begin.push(CLOCK.with(()));
                 let answers = open.connection.run(&begin).await?;
                 let clock = begin.len() - 1;
                 begin.clear();
-                open.now = self.learn_clock(&answers[clock]);
-                open.no = first_int(&answers[clock - 1]);
+                open.now = self.learn_clock(&answers[clock])?;
+                open.no = U::PARENT.find.first(&answers[clock - 1])?;
             }
             let Some(no) = open.no else {
                 return Ok(U::Rows::default());
             };
-            let Table { name, parent, .. } = U::PARENT;
-            let queries = U::queries(no, loads);
-            begin.push(Statement::sql(
-                format!("SELECT {parent} FROM {name} WHERE {parent} = $1 FOR UPDATE"),
-                vec![no.into()],
-            ));
-            begin.push(Statement::Clock);
+            begin.push(U::PARENT.lock.with(no));
+            begin.push(CLOCK.with(()));
             let skip = begin.len();
-            begin.extend(to_statements(&queries));
-            let mut answers = open.connection.run(&begin).await?;
+            let (queries, each) = split(U::queries(no, loads));
+            begin.extend(queries);
+            let answers = open.connection.run(&begin).await?;
             begin.clear();
-            let rows = answers.split_off(skip);
-            open.now = self.learn_clock(&answers[skip - 1]);
+            open.now = self.learn_clock(&answers[skip - 1])?;
             if !answers[skip - 2].is_empty() {
-                return convert(&queries, rows);
+                return collect(&each, &answers[skip..]);
             }
             // The row was deleted. Another one with the same name may exist.
             open.no = None;
@@ -405,9 +488,10 @@ impl Shared {
                     let mut statements = self.write::<U>(open, &changes).await?;
                     let skip = statements.len();
                     let queries = open.no.map_or_else(Vec::new, |no| U::queries(no, &loads));
-                    statements.extend(to_statements(&queries));
-                    let mut answers = open.connection.run(&statements).await?;
-                    rows = convert(&queries, answers.split_off(skip))?;
+                    let (queries, each) = split(queries);
+                    statements.extend(queries);
+                    let answers = open.connection.run(&statements).await?;
+                    rows = collect(&each, &answers[skip..])?;
                 }
                 Step::Commit {
                     changes,
@@ -417,26 +501,26 @@ impl Shared {
                 } => {
                     let mut statements = self.write::<U>(open, &changes).await?;
                     let mut timer = None;
+                    let now = open.now;
                     if let Some(no) = open.no {
                         let mut writes = Writes::default();
                         for command in &commands {
-                            U::write_command(command, open.now, &mut writes);
+                            U::write_command(command, &now, &mut writes);
                         }
                         statements.extend(writes.into_statements(no));
-                        let Table { name, parent, .. } = U::PARENT;
-                        statements.push(Statement::sql(U::WAKE, vec![no.into()]));
-                        statements.push(Statement::sql(U::WAKE_SELF, vec![no.into()]));
+                        statements.extend(U::WAKE.map(|wake| wake.with(no)));
                         timer = Some(statements.len());
-                        statements.push(Statement::sql(
-                            format!("SELECT wake_at FROM {name} WHERE {parent} = $1"),
-                            vec![no.into()],
-                        ));
+                        statements.push(U::PARENT.wake_at.with(no));
                     }
                     if commit {
-                        statements.push(Statement::Commit);
+                        statements.push(COMMIT.with(()));
                     }
                     let answers = open.connection.run(&statements).await?;
-                    let wake_at = timer.and_then(|at| first_int(&answers[at]));
+                    drop(statements);
+                    let wake_at = match timer {
+                        Some(at) => U::PARENT.wake_at.first(&answers[at])?.flatten(),
+                        None => None,
+                    };
                     return Ok(Committed {
                         commands,
                         replies,
@@ -463,17 +547,12 @@ impl Shared {
                 if let Some(no) = open.no {
                     statements.extend(std::mem::take(&mut writes).into_statements(no));
                 }
-                let columns = U::PARENT.all.into();
-                let table = U::PARENT;
-                statements.push(Statement::InsertParent(Write {
-                    table,
-                    kind: Kind::Insert,
-                    columns,
-                    rows: vec![row],
-                }));
+                statements.push(Statement::InsertParent(row));
                 let answers = open.connection.run(&statements).await?;
                 statements.clear();
-                open.no = answers.last().and_then(|rows| first_int(rows));
+                // Both databases return it like the statement that finds it.
+                let inserted = answers.last().map(|rows| U::PARENT.find.first(rows));
+                open.no = inserted.transpose()?.flatten();
             } else {
                 U::write(change, &mut writes);
                 if U::is_erase(change)
@@ -496,24 +575,18 @@ impl Shared {
     /// Fails if the database fails.
     pub async fn due(&self) -> Result<Vec<(UnitId, Millis)>> {
         let mut units = Vec::new();
-        for (kind, table, id) in [
-            (UnitKind::Graph, "graph", "graph_id"),
-            (UnitKind::Pool, "pool", "pool_id"),
-        ] {
-            units.extend(repeat!(self, self.due_in(kind, table, id))?);
+        for kind in [UnitKind::Graph, UnitKind::Pool] {
+            units.extend(repeat!(self, self.due_in(kind))?);
         }
         Ok(units)
     }
 
-    async fn due_in(&self, kind: UnitKind, table: &str, id: &str) -> Result<Vec<(UnitId, Millis)>> {
+    async fn due_in(&self, kind: UnitKind) -> Result<Vec<(UnitId, Millis)>> {
         let now = self.now();
+        let parent = parent(kind);
         // Usually nothing is due, and then no transaction is necessary.
-        let some = Statement::sql(
-            format!("SELECT {table}_no FROM {table} WHERE wake_at <= $1 LIMIT 1"),
-            vec![now.into()],
-        );
         let mut connection = self.connection().await?;
-        let answers = connection.run(&[some]).await;
+        let answers = connection.run(&[parent.any_due.with(now)]).await;
         match answers {
             Ok(answers) if answers[0].is_empty() => {
                 connection.release();
@@ -522,34 +595,25 @@ impl Shared {
             Ok(_) => {}
             Err(error) => return Err(self.failed(connection, error).await),
         }
-        let select = Statement::sql(
-            format!(
-                "SELECT {table}_no, namespace, {id}, wake_at FROM {table} WHERE wake_at <= $1 \
- ORDER BY wake_at LIMIT $2 FOR UPDATE SKIP LOCKED"
-            ),
-            vec![now.into(), DUE.into()],
-        );
-        let rows = match connection.run(&[Statement::Begin, select]).await {
+        let select = parent.due.with((now, i64::from(DUE)));
+        let rows = match connection.run(&[BEGIN.with(()), select]).await {
             Ok(mut answers) => answers.pop().unwrap_or_default(),
             Err(error) => return Err(self.failed(connection, error).await),
         };
         let mut units = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let part = |column| name(row, column, "name").map_err(Error::Corrupt);
+        let mut numbers = Vec::with_capacity(rows.len());
+        for (no, (namespace, name), wake_at) in parent.due.rows(&rows)? {
             let unit = UnitId {
                 kind,
-                namespace: part(1)?,
-                name: part(2)?,
+                namespace,
+                name,
             };
-            self.set_number(&unit, row.int(0));
-            units.push((unit, row.int(3).unwrap_or(now)));
+            self.set_number(&unit, Some(no));
+            units.push((unit, wake_at));
+            numbers.push(no);
         }
-        let numbers = rows.iter().filter_map(|row| row.int(0)).collect();
-        let update = Statement::sql(
-            format!("UPDATE {table} SET wake_at = $1 WHERE {table}_no = ANY($2)"),
-            vec![(now + DUE_DELAY).into(), crate::batch::Param::Ints(numbers)],
-        );
-        match connection.run(&[update, Statement::Commit]).await {
+        let update = parent.delay.with((now + DUE_DELAY, numbers));
+        match connection.run(&[update, COMMIT.with(())]).await {
             Ok(_) => {
                 connection.release();
                 Ok(units)
@@ -567,16 +631,15 @@ impl Shared {
         let Some(no) = self.lookup(id).await? else {
             return Ok(pool::Rows::default());
         };
-        let queries = crate::pool::queries(no, Some(&[]));
-        convert(&queries, self.read(&to_statements(&queries)).await?)
+        self.collect(crate::pool::queries(no, Some(&[]))).await
     }
 
     pub(crate) async fn lookup(&self, id: &UnitId) -> Result<Option<i64>> {
         if let Some(no) = self.number(id) {
             return Ok(Some(no));
         }
-        let answers = self.read(&[Self::find(id)]).await?;
-        let no = first_int(&answers[0]);
+        let answers = self.read(vec![Self::find(id)]).await?;
+        let no = parent(id.kind).find.first(&answers[0])?;
         if no.is_some() {
             self.set_number(id, no);
         }
@@ -589,21 +652,16 @@ impl Shared {
     ///
     /// Fails if the database fails.
     pub async fn graphs(&self, of: &Name, after: &str, limit: u32) -> Result<Vec<GraphEntry>> {
-        let sql = "SELECT graph_id, incarnation, owner FROM graph \
-                   WHERE namespace = $1 AND graph_id > $2 AND state <> 3 ORDER BY graph_id LIMIT $3";
-        let params = vec![of.as_str().into(), after.into(), limit.into()];
-        let rows = self.read(&[Statement::sql(sql, params)]).await?.remove(0);
-        let entry = |row: &Row| {
-            Ok(GraphEntry {
-                graph: name(row, 0, "graph.graph_id")?,
-                incarnation: row.int(1).ok_or("graph.incarnation")?,
-                owner: name(row, 2, "graph.owner")?,
+        let list = LIST_GRAPHS.with((of, after, i64::from(limit)));
+        let answers = self.read(vec![list]).await?;
+        let rows = LIST_GRAPHS.rows(&answers[0])?.into_iter();
+        Ok(rows
+            .map(|(graph, incarnation, owner)| GraphEntry {
+                graph,
+                incarnation,
+                owner,
             })
-        };
-        rows.iter()
-            .map(entry)
-            .collect::<std::result::Result<_, _>>()
-            .map_err(Error::Corrupt)
+            .collect())
     }
 
     /// Pools of a namespace after the given name.
@@ -612,15 +670,9 @@ impl Shared {
     ///
     /// Fails if the database fails.
     pub async fn pools(&self, of: &Name, after: &str, limit: u32) -> Result<Vec<Name>> {
-        let sql = "SELECT pool_id FROM pool \
-                   WHERE namespace = $1 AND pool_id > $2 ORDER BY pool_id LIMIT $3";
-        let params = vec![of.as_str().into(), after.into(), limit.into()];
-        let rows = self.read(&[Statement::sql(sql, params)]).await?.remove(0);
-        let names: std::result::Result<_, _> = rows
-            .iter()
-            .map(|row| name(row, 0, "pool.pool_id"))
-            .collect();
-        names.map_err(Error::Corrupt)
+        let list = LIST_POOLS.with((of, after, i64::from(limit)));
+        let answers = self.read(vec![list]).await?;
+        LIST_POOLS.rows(&answers[0])
     }
 
     /// All graphs or all pools of all namespaces, from the oldest to the newest.
@@ -629,22 +681,16 @@ impl Shared {
     ///
     /// Fails if the database fails.
     pub async fn all(&self, kind: UnitKind) -> Result<Vec<UnitId>> {
-        let sql = match kind {
-            UnitKind::Graph => "SELECT namespace, graph_id FROM graph ORDER BY graph_no",
-            UnitKind::Pool => "SELECT namespace, pool_id FROM pool ORDER BY pool_no",
-        };
-        let rows = self.read(&[Statement::sql(sql, vec![])]).await?.remove(0);
-        let unit = |row: &Row| {
-            Ok(UnitId {
+        let all = parent(kind).all;
+        let answers = self.read(vec![all.with(())]).await?;
+        let rows = all.rows(&answers[0])?.into_iter();
+        Ok(rows
+            .map(|(namespace, name)| UnitId {
                 kind,
-                namespace: name(row, 0, "namespace")?,
-                name: name(row, 1, "name")?,
+                namespace,
+                name,
             })
-        };
-        rows.iter()
-            .map(unit)
-            .collect::<std::result::Result<_, _>>()
-            .map_err(Error::Corrupt)
+            .collect())
     }
 
     /// All rows of a graph, for tests.
@@ -657,8 +703,7 @@ impl Shared {
         let Some(no) = self.lookup(id).await? else {
             return Ok(GraphData::default());
         };
-        let queries = crate::view::dump(no);
-        convert(&queries, self.read(&to_statements(&queries)).await?)
+        self.collect(crate::view::dump(no)).await
     }
 
     /// All rows of a pool, for tests.
@@ -670,7 +715,6 @@ impl Shared {
         let Some(no) = self.lookup(id).await? else {
             return Ok(PoolData::default());
         };
-        let queries = crate::pool::queries(no, None);
-        convert(&queries, self.read(&to_statements(&queries)).await?)
+        self.collect(crate::pool::queries(no, None)).await
     }
 }

@@ -9,6 +9,7 @@ use stepwell_core::model::{Condition, TaskState};
 use stepwell_core::view::{Page, Query, View};
 use stepwell_core::{Context, Name, UnitId};
 use stepwell_sqlite::schema::{self, Kind};
+use stepwell_sqlite::statement::Sql;
 use stepwell_sqlite::{Connection, Row, Stored, Value, transact, view};
 
 const DEPENDENCIES: usize = 2_000;
@@ -24,18 +25,21 @@ struct Counting {
 impl Connection for Counting {
     type Error = rusqlite::Error;
 
-    fn execute(&self, sql: &str, params: &[Value<'_>]) -> rusqlite::Result<()> {
+    fn execute(&self, sql: Sql, params: &[Value<'_>]) -> rusqlite::Result<()> {
         Connection::execute(&self.db, sql, params)
     }
 
     fn query(
         &self,
-        sql: &str,
+        sql: Sql,
         params: &[Value<'_>],
         each: &mut dyn FnMut(&dyn Row),
     ) -> rusqlite::Result<()> {
         Connection::query(&self.db, sql, params, &mut |row| {
-            let len = |column| row.blob(column).map_or(0, |value| value.len());
+            let len = |column| match row.blob(column) {
+                Ok(Some(value)) => value.len(),
+                _ => 0,
+            };
             self.rows.set(self.rows.get() + 1);
             self.bytes
                 .set(self.bytes.get() + (0..20).map(len).sum::<usize>());

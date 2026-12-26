@@ -16,7 +16,8 @@ mod migrate;
 mod mysql;
 mod pool;
 mod postgres;
-mod tables;
+pub mod statement;
+pub mod tables;
 mod view;
 
 pub use database::{Database, GraphEntry, Shared};

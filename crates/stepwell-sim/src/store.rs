@@ -96,7 +96,7 @@ pub trait Database {
 pub struct Shadow<D> {
     memory: Memory,
     database: D,
-    transactions: u64,
+    transactions: usize,
 }
 
 impl<D: Database> Shadow<D> {
@@ -131,13 +131,23 @@ impl<D: Database> Shadow<D> {
         };
         let (limit, after) = (3, 0);
         let mut queries = vec![
+            Query::Graph,
             Query::Tasks {
                 state: Some(TaskState::Succeeded),
                 after,
                 limit,
             },
+            Query::Tasks {
+                state: None,
+                after: 1,
+                limit,
+            },
             Query::Events { after: 0, limit },
         ];
+        // Another task each time.
+        let index = self.transactions / 10 % data.tasks.len().max(1);
+        let task = data.tasks.values().nth(index);
+        queries.extend(task.map(|task| Query::Task(task.task_key.clone())));
         let mut running = data.attempts.values().filter_map(|attempt| {
             Some(Query::Inputs {
                 caller: Caller {
