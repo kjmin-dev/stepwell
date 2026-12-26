@@ -208,8 +208,6 @@ try {
     const body = ReadableStream.from(parts.map((part) => Buffer.from(part)));
     return (await fetch(`${base}/v1/graphs/${graph}`, { method: 'PUT', headers, body, duplex: 'half' })).status;
   };
-  const text = JSON.stringify(book(1, 0));
-  assert.equal(await stream('in-parts', [text.slice(0, 20), text.slice(20)]), 201);
   assert.equal(await stream('too-large', Array(9).fill(' '.repeat(1 << 20))), 413);
 
   // A graph runs to its end, including a retry, and the application receives its events.
@@ -217,6 +215,8 @@ try {
   const submitted = await call('client', 'PUT', '/v1/graphs/book-1', submission);
   assert.equal(submitted.status, 201, JSON.stringify(submitted.body));
   assert.equal((await call('client', 'PUT', '/v1/graphs/book-1', submission)).body.replayed, true);
+  const text = JSON.stringify(submission);
+  assert.equal(await stream('book-1', [text.slice(0, 20), text.slice(20)]), 200);
   const first = await settled('book-1', 1, 40);
   assert.equal(first.tasks.succeeded, 6);
   const { body: result } = await call('client', 'GET', '/v1/graphs/book-1/tasks/book');
