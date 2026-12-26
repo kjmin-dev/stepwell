@@ -41,6 +41,8 @@
 //! `docs/sdk.md` and `docs/protocol.md` in the repository describe the details.
 
 mod attempt;
+#[cfg(any(test, all(feature = "worker", target_arch = "wasm32")))]
+mod batch;
 mod client;
 mod error;
 mod events;

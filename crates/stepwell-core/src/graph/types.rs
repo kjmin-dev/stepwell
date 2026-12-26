@@ -528,6 +528,8 @@ pub struct Started {
     pub checkpoint: Option<Save>,
     /// The lease.
     pub lease: Lease,
+    /// Interval for heartbeats.
+    pub heartbeat_ms: Millis,
 }
 
 /// How long an executor may continue.

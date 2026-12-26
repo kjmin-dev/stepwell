@@ -1,14 +1,23 @@
 //! Applications and executors on Cloudflare Workers.
 
+use std::cell::Cell;
 use std::time::Duration;
 
-use futures_util::future::{Either, join_all, select};
+use futures_util::future::{Either, select};
 use stepwell_protocol::webhook::{ID_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER};
 use stepwell_protocol::{AttemptMessage, EventBatch};
 use worker::js_sys::Uint8Array;
-use worker::{Date, Delay, Fetch, Fetcher, Headers, MessageBatch, MessageExt, Method, RequestInit};
+use worker::{
+    Date, Delay, Fetch, Fetcher, Headers, MessageBatch, MessageExt, Method,
+    QueueRetryOptionsBuilder, RequestInit,
+};
 
 use crate::{Executor, Request, Response, Secret, SinkRequest, Transport, TransportError};
+
+/// Calls through a service binding that the SDK uses in one invocation. Cloudflare allows 32
+/// invocations of Workers in one request. The rest is for the consumer itself and for calls of
+/// the handlers.
+const SERVICE_CALLS: u32 = 28;
 
 /// How to reach the engine.
 #[derive(Debug)]
@@ -87,6 +96,10 @@ impl Transport for Binding {
     fn elapsed(&self) -> Duration {
         Duration::from_millis(Date::now().as_millis())
     }
+
+    fn call_limit(&self) -> Option<u32> {
+        matches!(self.0, Target::Service(_)).then_some(SERVICE_CALLS)
+    }
 }
 
 /// Reads the events that the engine sends to a Worker.
@@ -121,23 +134,40 @@ pub async fn read_events(
 }
 
 impl<T: Transport> Executor<T> {
-    /// Works on the attempts of a queue batch at the same time. Each message is acknowledged
-    /// when its attempt is finished. If the engine could not be reached, the queue delivers it
-    /// again.
+    /// Works on the attempts of a queue batch. Each message is acknowledged when its attempt is
+    /// finished. If the engine could not be reached, the queue delivers it again.
+    ///
+    /// A [service binding](Binding::service) allows only a few calls in one invocation, and an
+    /// attempt begins only if enough of them are left for its heartbeats and its report. The
+    /// other messages go back to the queue when the batch ends. Consume queues with long tasks
+    /// with a `max_batch_size` of 1.
     ///
     /// # Errors
     ///
     /// Fails if a message is not an attempt. The queue then delivers the batch again.
     pub async fn handle_batch(&self, batch: &MessageBatch<AttemptMessage>) -> worker::Result<()> {
         let messages = batch.messages()?;
-        join_all(messages.iter().map(async |message| {
-            if self.process(message.body().clone()).await.is_done() {
-                message.ack();
+        let is_finished: Vec<Cell<bool>> = messages.iter().map(|_| Cell::new(false)).collect();
+        let bodies = messages.iter().map(|message| message.body().clone());
+        self.process_batch(bodies.collect(), |no, processed| {
+            is_finished[no].set(true);
+            if processed.is_done() {
+                messages[no].ack();
             } else {
-                message.retry();
+                messages[no].retry();
             }
-        }))
+        })
         .await;
+        let again = QueueRetryOptionsBuilder::new()
+            .with_delay_seconds(0)
+            .build();
+        for (message, _) in messages
+            .iter()
+            .zip(&is_finished)
+            .filter(|(_, is)| !is.get())
+        {
+            message.retry_with_options(&again);
+        }
         Ok(())
     }
 }

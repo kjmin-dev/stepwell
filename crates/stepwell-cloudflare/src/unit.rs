@@ -1,7 +1,8 @@
 //! What the objects of graphs and pools have in common.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
+use std::pin::Pin;
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -41,12 +42,14 @@ pub trait Hosted: Stored {
     /// The event of a timer.
     fn timer() -> Self::Event;
 
-    /// Handles what happened and carries out the commands, after the reply was sent.
+    /// Handles what happened and carries out the commands, after the reply was sent. `pushes` is
+    /// the number of pushes of events that this request has made before.
     fn finish(
         host: Rc<Host<Self>>,
         id: UnitId,
         notes: Vec<Self::Note>,
         commands: Vec<Self::Command>,
+        pushes: u32,
     ) -> impl Future<Output = ()>;
 
     /// Answers a request that belongs to this graph or pool. If it is a submission, the Worker has
@@ -76,6 +79,8 @@ pub struct Host<U> {
     is_open: Cell<bool>,
     /// The time of the alarm, if this instance has set it.
     alarm: Cell<Option<Millis>>,
+    /// Work that the next alarm begins. If this instance ends before, the timer repeats it.
+    later: RefCell<Option<Pin<Box<dyn Future<Output = ()>>>>>,
     unit: PhantomData<U>,
 }
 
@@ -96,6 +101,7 @@ impl<U: Hosted> Host<U> {
             config,
             is_open: Cell::new(false),
             alarm: Cell::new(None),
+            later: RefCell::new(None),
             unit: PhantomData,
         })
     }
@@ -103,6 +109,15 @@ impl<U: Hosted> Host<U> {
     /// Runs a future after the reply.
     pub fn spawn(&self, future: impl Future<Output = ()> + 'static) {
         self.state.wait_until(future);
+    }
+
+    /// Runs a future in an alarm, which is a request of its own.
+    pub async fn run_in_alarm(
+        &self,
+        future: impl Future<Output = ()> + 'static,
+    ) -> Result<(), ApiError> {
+        self.later.replace(Some(Box::pin(future)));
+        self.set_alarm(now()).await
     }
 
     pub fn config(&self) -> Result<&Rc<Config>, ApiError> {
@@ -209,6 +224,16 @@ impl<U: Hosted> Host<U> {
         id: &UnitId,
         event: U::Event,
     ) -> Result<U::Reply, ApiError> {
+        self.handle_after(id, event, 0).await
+    }
+
+    /// Handles an event of a request that has already made some pushes of events.
+    pub async fn handle_after(
+        self: &Rc<Self>,
+        id: &UnitId,
+        event: U::Event,
+        pushes: u32,
+    ) -> Result<U::Reply, ApiError> {
         let Committed {
             commands,
             mut replies,
@@ -216,8 +241,8 @@ impl<U: Hosted> Host<U> {
             ..
         } = self.run(id, event).await?;
         if !commands.is_empty() || !notes.is_empty() {
-            self.state
-                .wait_until(U::finish(self.clone(), id.clone(), notes, commands));
+            let finish = U::finish(self.clone(), id.clone(), notes, commands, pushes);
+            self.state.wait_until(finish);
         }
         replies
             .pop()
@@ -227,6 +252,9 @@ impl<U: Hosted> Host<U> {
     /// Runs the alarm.
     pub async fn on_alarm(self: &Rc<Self>) -> worker::Result<Response> {
         self.alarm.set(None);
+        if let Some(future) = self.later.take() {
+            self.state.wait_until(future);
+        }
         let result = async {
             if let Some(id) = self.read(|db| identity(db, U::KIND))?.flatten() {
                 self.handle(&id, U::timer()).await?;

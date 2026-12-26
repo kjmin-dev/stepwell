@@ -173,7 +173,7 @@ Tasks cannot create other tasks. If a task's result determines further work, the
 { "graph": "book-9", "state": "canceled", "revision": 8 }
 ```
 
-`DELETE` returns 202 once deletion starts and 204 if the graph does not exist. An active graph fails with `graph_active` and must be canceled first. Unacknowledged events are deleted as well. The ID cannot be reused until all attempts of the graph have ended and its pools have confirmed this, which usually takes about a minute at most.
+`DELETE` returns 202 once deletion starts and 204 if the graph does not exist. An active graph fails with `graph_active` and must be canceled first. Unacknowledged events are deleted as well. The ID cannot be reused until all attempts of the graph have ended and its pools have confirmed this, which takes about a minute at most, or three if a pool allows attempts of more than five minutes.
 
 ### Read a graph
 
@@ -364,13 +364,13 @@ The three `POST` requests identify the attempt in the body:
   "attempts": 2,
   "max_attempts": 50,
   "checkpoint": { "number": 3, "value": { "job": "r-81" } },
-  "lease_ms": 60000,
-  "heartbeat_ms": 20000,
+  "lease_ms": 180000,
+  "heartbeat_ms": 60000,
   "remaining_ms": 600000
 }
 ```
 
-`inputs` is the number of dependencies, `tries` is the number of tries used before this attempt, and `attempts` is the number of started attempts in this generation, including this one. `checkpoint` is what an earlier attempt of this generation has saved, or `null`.
+`inputs` is the number of dependencies, `tries` is the number of tries used before this attempt, and `attempts` is the number of started attempts in this generation, including this one. `checkpoint` is what an earlier attempt of this generation has saved, or `null`. `lease_ms` and `heartbeat_ms` depend on the `max_attempt_ms` of the pool: 60 and 20 seconds up to five minutes, and 180 and 60 seconds above. Executors use the values from the response.
 
 **Inputs** takes `task`, `attempt`, `executor`, `limit`, and `cursor` as query parameters and reads the run token from the `Stepwell-Run-Token` header so the token stays out of access logs. It returns dependencies ordered by key:
 
@@ -383,7 +383,7 @@ The three `POST` requests identify the attempt in the body:
 }
 ```
 
-**Heartbeat** returns `{ "lease_ms": 60000, "remaining_ms": 580000 }`. The body can also contain a checkpoint:
+**Heartbeat** returns `{ "lease_ms": 180000, "remaining_ms": 540000 }`. The body can also contain a checkpoint:
 
 ```json
 { "checkpoint": { "number": 4, "value": { "job": "r-81", "done": 12 } } }
@@ -456,7 +456,7 @@ All requests require the `admin` scope.
 
 - `route` names the queue or claim channel that receives attempts. On Cloudflare, the route must be [configured](cloudflare.md#routes); otherwise the request fails with `unknown_route`.
 - `capacity` is the maximum number of concurrent attempts.
-- `max_attempt_ms` is the maximum duration an attempt may run.
+- `max_attempt_ms` is the maximum duration an attempt may run. Above five minutes, the engine also needs three minutes instead of one to notice that an executor has disappeared, so do not choose a much higher value than the tasks need.
 - `reserved` keeps slots free for a class. Less urgent classes cannot use them, while more urgent classes can. Reserved slots must add up to less than `capacity`, so that at least one slot is open to every class. When capacity is 0, `reserved` must be empty.
 - `max_per_owner` is the maximum number of slots that one owner may have at the same time, from 1 to 1,000, in all classes and graphs together. Slots stay free while only owners that have reached it are waiting. A value above `capacity` has no effect. Without this field, or with `null`, owners have no limit.
 

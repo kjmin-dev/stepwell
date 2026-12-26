@@ -73,6 +73,7 @@ In half of the runs, executors compute their results from the payload and inputs
 | Reuse a result without comparing hashes | Simulation |
 | Keep `result_hash` after a `rerun` | Simulation |
 | Accept a result of an older generation | Simulation |
+| Extend a lease beyond the deadline of its attempt | Simulation |
 | Count generations from 1 for each task | Simulation |
 | Ignore the limit of an owner | Simulation |
 | Let an owner at its limit block the others | Simulation |
@@ -126,7 +127,7 @@ Unit tests of the server cover events that arrive before their unit is restored.
 
 ### On Cloudflare
 
-`scripts/cloudflare.mjs` runs the engine and the example application on the local Workers runtime. It submits, amends, and deletes a graph, lets a task fail once, runs the sweep, and checks that the application has stored every outcome once.
+`scripts/cloudflare.mjs` runs the engine and the example application on the local Workers runtime. It first starts the engine without its sink, as in the [first deployment](cloudflare.md#first-deployment). Then it submits, amends, and deletes a graph, lets a task fail once, runs the sweep, and checks that the application has stored every outcome once. A graph with a long backlog of events shows that no request makes too many pushes, which the traces of the runtime tell. With `--batch 16 --tasks 300`, the script also checks the calls of a batch.
 
 This does not replace a test in a Cloudflare account, which also covers deployments during a run, real queues, and limits. That test is part of the [work before the release](../ROADMAP.md#before-the-release).
 

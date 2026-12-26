@@ -17,7 +17,7 @@ application ──▶ ┌──────────────────�
                  one queue per route ──▶ executors (Worker or HTTP pull consumer)
 ```
 
-The engine is a separate Worker. Deploying a Worker [resets its active Durable Objects](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/), so the application must not contain the engine.
+The engine is a separate Worker. Every deployment of a Worker [resets its active Durable Objects](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/) within five minutes, so the application must not contain the engine.
 
 | Class | Object name | Contents |
 |---|---|---|
@@ -78,7 +78,9 @@ A route needs a queue, and a Worker can only send to queues that are bound in it
 
 1. Create the queue.
 2. Add a producer binding and an entry in `STEPWELL_ROUTES`.
-3. Deploy the engine, then the pool that uses the route.
+3. Deploy the engine.
+4. Wait five minutes, or deploy with the [`immediate`](#when-a-deployment-takes-effect) mode. Graphs that are active at the moment do not know the new binding before that.
+5. Create or change the pool that uses the route.
 
 ### Sinks
 
@@ -88,6 +90,10 @@ A route needs a queue, and a Worker can only send to queues that are bound in it
 | `url` | An HTTPS request to this address |
 
 Both accept `secret_name`, the name of a secret with one or two signing keys in the format `whsec_…`, separated by a space. `url` requires it. Queues are not supported as sinks because they do not preserve message order.
+
+The binding of a sink is a [circular dependency](#first-deployment) if the application also has a binding to the engine, which matters only for the first deployment.
+
+One request can cause [32 invocations](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/#limits) of Workers, and each push through a service binding is one. If a graph has a long backlog of events, its object therefore makes 25 pushes in a row and continues in an alarm, which counts anew.
 
 ## Requests
 
@@ -140,10 +146,38 @@ A Worker executor consumes the queue of its route:
 
 - The consumer acknowledges a message when `complete` receives a reply, or when `start` returns `already_started` or `attempt_over`. If it cannot reach the engine, it lets the queue retry.
 - A dead letter queue is not needed. The engine notices an attempt that nobody starts and dispatches it again.
-- A consumer invocation can run for [15 minutes](https://developers.cloudflare.com/queues/platform/limits/). For longer work, the consumer passes the message to another service, which calls `start` itself and takes over all obligations.
-- The pool limits the number of concurrent attempts. The queue's `max_concurrency` should not be lower than the capacity of the pools that use the route.
+- The pool limits the number of concurrent attempts. Do not set `max_concurrency`, because the queue then [cannot scale further](https://developers.cloudflare.com/queues/configuration/consumer-concurrency/). If it has to be set, it should not be lower than the capacity of all pools that use the route, divided by `max_batch_size`.
+- A queue runs at most [250 consumer invocations](https://developers.cloudflare.com/queues/platform/limits/) at the same time. With a `max_batch_size` of 1, a capacity above 250 for all pools of a route is never used. Attempts that wait in the queue for more than five minutes are taken back and granted again, which shows as the outcome `unused`. Use several routes, or executors that pull.
 
-An executor outside Cloudflare can use an [HTTP pull consumer](https://developers.cloudflare.com/queues/configuration/pull-consumers/) on the same queue. It acknowledges each message to the queue in the same cases as above.
+### Calls of a consumer
+
+One invocation of a consumer can make [32 calls](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/#limits) through service bindings, and every further one fails. An attempt needs one call to start, one for each page of inputs, one for each heartbeat, and one to report its outcome. The [interval of heartbeats](core.md#constants) is chosen so that a single attempt of 15 minutes needs at most 14 of them.
+
+`handle_batch` uses at most 28 calls and leaves the rest to the handlers:
+
+- An attempt begins only if enough calls are left for all of its heartbeats and three tries to report it. Before the first attempt of a kind has started, the SDK assumes that it runs for 15 minutes.
+- The other messages return to the queue when the batch ends. This also happens to messages that could not begin within 30 seconds.
+- If the engine cannot be reached, the pauses between the calls of an attempt grow up to 16 seconds, so an outage does not use up the calls for the report.
+
+All messages of a batch are acknowledged when the last attempt has ended. Therefore, **set `max_batch_size` to 1 unless all tasks of the route finish within a few seconds.** About 12 attempts of a pool with a `max_attempt_ms` of one minute fit into a batch, but only two of a pool with ten minutes, unless they end early. If handlers call other Workers through service bindings, keep their number below four in each batch.
+
+These limits do not apply to `Binding::address`, which sends requests to the public address of the engine. Such requests count as [subrequests](https://developers.cloudflare.com/workers/platform/limits/#subrequests).
+
+### Long tasks
+
+A push consumer fits tasks of up to about a minute. For longer ones, two properties of Cloudflare Queues matter:
+
+- A queue decides whether to start more consumers [only after a batch was processed](https://developers.cloudflare.com/queues/configuration/consumer-concurrency/). If each task takes ten minutes, it takes a multiple of that until many of them run at the same time, whatever the capacity of the pool is.
+- An invocation ends after [15 minutes](https://developers.cloudflare.com/queues/platform/limits/). Set `max_attempt_ms` to less than that, or the attempt is lost and runs again.
+
+| Tasks take | Executor |
+|---|---|
+| Up to about a minute | A Worker as a push consumer |
+| Up to 15 minutes, only a few at the same time | The same, with a `max_batch_size` of 1 |
+| Longer, or many at the same time | A service that uses an [HTTP pull consumer](https://developers.cloudflare.com/queues/configuration/pull-consumers/) on the queue, for example in a container. It decides itself how many attempts it runs |
+| Longer, but started by a Worker | The consumer passes the message to another service, which calls `start` itself and takes over all obligations |
+
+A pull consumer acknowledges a message in the same cases as a push consumer. Its visibility timeout is 30 seconds by default and has to be longer than the longest attempt, up to 12 hours. It can also acknowledge the message as soon as `start` has answered, because the engine notices by itself if the executor disappears afterwards. A queue has either a push consumer or a pull consumer.
 
 Messages are sent with the content type `json`. An attempt message is far below the limit of 128 KB.
 
@@ -167,12 +201,48 @@ A Rust prototype was run in this local environment on 2026-12-26 with `worker` 0
 
 ## Deployment and upgrades
 
+### First deployment
+
+An application that uses service bindings for its requests and for its events needs the engine, and the engine needs the application. Wrangler refuses to deploy a Worker with a binding to a Worker that does not exist, so the engine is deployed twice:
+
+1. Create the queues, for example with `wrangler queues create book-workers`.
+2. Deploy the engine without its sinks. In the [configuration](../crates/stepwell-cloudflare/wrangler.jsonc) of the release, all lines about sinks contain `SINK`:
+
+   ```sh
+   grep -v SINK wrangler.jsonc > first.jsonc
+   wrangler secret put STEPWELL_TOKENS
+   wrangler secret put STEPWELL_KEYS
+   wrangler deploy -c first.jsonc
+   ```
+
+3. Deploy the application with its binding to the engine.
+4. Deploy the engine again with its complete configuration: `wrangler deploy`.
+5. Create the pools.
+
+Until step 4, the engine refuses graphs that name a sink with `unknown_sink`. A sink with a `url` needs none of this. The end-to-end test follows the same order.
+
+Later deployments need only `wrangler deploy`, in any order.
+
+### When a deployment takes effect
+
+The Worker that checks requests is replaced within seconds. An active object, however, [keeps its code](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/), its variables, its secrets, and its bindings until it is idle, or for up to five minutes. This is the default mode, `deferred`. Both versions work together during this time, because the rules for [internal messages](core.md#internal-messages) and [migrations](storage.md#rules-for-migrations) require it. Running attempts continue, and executors only see failed requests that they repeat.
+
+| Change | In the first five minutes |
+|---|---|
+| New route | Active graphs cannot send attempts to it. They try again 30, 90, and 210 seconds after the grant |
+| New sink | Graphs that were submitted before the deployment do not use it anyway |
+| Changed or removed sink | Active graphs still send events to the old destination |
+| New signing key | Active graphs sign with the old key. Do not remove a key before the time in [operations.md](operations.md#secrets) has passed |
+| Removed signing key | The Worker refuses its tokens at once, but active graphs still sign new attempts with it. Nobody can start these, and they are granted again after five minutes |
+| Rollback | Active objects still run the release that is being rolled back |
+
+If this is too late, for example after a key was exposed or when a release is broken, reset all objects at once:
+
 ```sh
-wrangler secret put STEPWELL_TOKENS
-wrangler secret put STEPWELL_KEYS
-wrangler deploy
+wrangler deploy --durable-objects-code-update-mode immediate
+wrangler rollback --durable-objects-code-update-mode immediate
 ```
 
-During a deployment, each object runs either the old or the new version, and both versions exist for a few minutes. The rules for [internal messages](core.md#internal-messages) and [migrations](storage.md#rules-for-migrations) make this safe. Running attempts continue because executors only see a failed request that they retry.
+This is safe, because everything that matters is stored. Requests that are running at that moment fail and are repeated, and events that were on their way are sent again after a minute. `code_update_strategy` in the configuration changes the mode for all deployments, which is not recommended, because every deployment would then interrupt all active graphs at the same moment.
 
-To roll back, deploy the previous release. This is possible for one release.
+A rollback is possible for one release.

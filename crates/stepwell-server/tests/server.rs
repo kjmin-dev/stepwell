@@ -557,11 +557,9 @@ async fn several_servers_share_a_database() {
         return;
     }
     let second = first.start_another().await;
-    first
-        .admin()
-        .configure_pool("work", &Pool::new("work", 16))
-        .await
-        .unwrap();
+    // Attempts whose answer is lost with the first server run again after a short lease.
+    let pool = Pool::new("work", 16).max_attempt(Duration::from_secs(60));
+    first.admin().configure_pool("work", &pool).await.unwrap();
     let workers = [&first, &second].map(|server| tokio::spawn(adder(server, "work", 8).run()));
     for number in 0..10 {
         let client = if number % 2 == 0 {

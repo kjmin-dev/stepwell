@@ -12,6 +12,7 @@
     "consumers": [
       {
         "queue": "book-workers",
+        // docs/cloudflare.md explains when a larger batch or another executor fits better.
         "max_batch_size": 1,
         "max_batch_timeout": 0,
         "max_retries": 3,

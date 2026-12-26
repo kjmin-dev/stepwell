@@ -5,7 +5,9 @@ use super::types::{
     Caller, Code, Command, Dispatch, Lease, Note, Reason, Reject, Reply, Report, Rows, Save,
     Started,
 };
-use crate::constants::{ACCEPT_MARGIN, DISPATCH_REPEATS, LEASE, MAX_RETRY_AFTER, START_WINDOW};
+use crate::constants::{
+    ACCEPT_MARGIN, DISPATCH_REPEATS, MAX_RETRY_AFTER, START_WINDOW, heartbeat, lease,
+};
 use crate::event::{self, Timing};
 use crate::hash::Hash;
 use crate::message::{Grant, Offer};
@@ -181,11 +183,11 @@ impl Graph {
         row.executor = Some(caller.executor.clone());
         row.started_at = Some(now);
         row.deadline = Some(now + limit);
-        row.lease_until = now + limit.min(LEASE);
-        let lease = row.lease_until;
+        row.lease_until = now + limit.min(lease(limit));
+        let until = row.lease_until;
         let task = self.work.task_mut(no);
         task.state = TaskState::Running;
-        task.wake_at = Some(lease);
+        task.wake_at = Some(until);
         task.attempts += 1;
         let note = Note::Started {
             pool: task.pool_id.clone(),
@@ -217,6 +219,7 @@ impl Graph {
                 Some(Save { number, value })
             }),
             lease: self.lease(no, attempt),
+            heartbeat_ms: heartbeat(self.work.attempt(no, attempt).map_or(0, AttemptRow::limit)),
         })
     }
 
@@ -245,10 +248,11 @@ impl Graph {
             return Err(over());
         }
         let row = self.work.attempt_mut(no, caller.attempt);
-        row.lease_until = row.deadline.unwrap_or(i64::MAX).min(now + LEASE);
-        let lease = row.lease_until;
+        let end = row.deadline.unwrap_or(row.lease_until);
+        row.lease_until = end.min(now + lease(row.limit()));
+        let until = row.lease_until;
         let task = self.work.task_mut(no);
-        task.wake_at = Some(lease);
+        task.wake_at = Some(until);
         let generation = task.generation;
         let last = self.work.checkpoint(no).map_or(0, |(number, _)| number);
         // A request that arrives twice or late must not bring back an older checkpoint.
