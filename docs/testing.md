@@ -76,16 +76,16 @@ In half of the runs, executors compute their results from the payload and inputs
 | Accept a result of an older generation | Simulation |
 | Extend a lease beyond the deadline of its attempt | Simulation |
 | Let the timer of a running task come after its lease | Simulation |
-| Forget to store a task that is resolved later | Simulation |
+| Resolve all tasks in one transaction | Unit test |
 | Resolve a task before its dependency is stored | Simulation |
 | Count generations from 1 for each task | Simulation |
 | Ignore the limit of an owner | Simulation |
 | Let an owner at its limit block the others | Simulation |
 | Serve the newest graph of an owner first | Simulation |
 | Add trials before the wait is over | Simulation |
-| Accept a grant of any age | Unit test |
+| Accept a grant of any age | Simulation |
 | Run a task again if its result is beyond `FOLLOW_UP_BYTES` | Unit test |
-| Ignore the incarnation in the pool | Unit test |
+| Ignore the incarnation in the pool | Simulation |
 | Ignore `max_attempts` | Simulation |
 | Bring back an older checkpoint | Simulation |
 | Use the checkpoint of an earlier generation | Simulation |

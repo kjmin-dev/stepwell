@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::constants::{
-    ACCEPT_MARGIN, FOLLOW_UP_BYTES, MAX_PAYLOAD, SHORT_ATTEMPT, SLOT_MARGIN, START_WINDOW,
-    heartbeat, lease,
+    ACCEPT_MARGIN, FOLLOW_UP_BYTES, FOLLOW_UP_ROWS, MAX_PAYLOAD, RESOLVE_BATCH, SHORT_ATTEMPT,
+    SLOT_MARGIN, START_WINDOW, heartbeat, lease,
 };
 use crate::memory::{Committed, Data, GraphData, transact};
 use crate::message::{Grant, GraphRef, Offer};
@@ -997,13 +997,18 @@ fn many_ready_tasks_move_to_the_next_transactions() {
     let mut bench = Bench::new(tasks);
     let attempt = bench.begin("a");
     bench.accepted("a", attempt, success("1"));
-    let ready = |bench: &Bench| bench.data.counts()[1];
+    let ready = |bench: &Bench| bench.data.counts()[1] as usize;
+    let limit = FOLLOW_UP_ROWS + RESOLVE_BATCH;
+    let mut before = ready(&bench);
+    assert!(before <= limit, "{before} are ready at once");
     let mut rounds = 0;
     while ready(&bench) < 2_500 {
         bench.now += 1;
         bench.run(Event::Timer);
         rounds += 1;
         assert!(rounds < 5, "{} are ready", ready(&bench));
+        assert!(ready(&bench) - before <= limit);
+        before = ready(&bench);
     }
 }
 
