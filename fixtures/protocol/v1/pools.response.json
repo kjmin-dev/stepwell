@@ -1,0 +1,7 @@
+{
+  "pools": [
+    "cpu",
+    "render-api"
+  ],
+  "next": null
+}

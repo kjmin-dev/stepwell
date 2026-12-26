@@ -1,0 +1,8 @@
+{
+  "engine": "1.0.0",
+  "host": "server",
+  "protocols": [
+    "v1"
+  ],
+  "features": []
+}

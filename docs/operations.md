@@ -1,19 +1,22 @@
 # Operations
 
-This document is for operators running the engine. It covers credentials, monitoring, sizing, upgrades, and backups for both hosts. Settings are described in [cloudflare.md](cloudflare.md#configuration) and [server.md](server.md#configuration). Nothing here is implemented yet.
+This document is for operators running the engine. It covers credentials, monitoring, sizing, upgrades, and backups for both hosts. Settings are described in [cloudflare.md](cloudflare.md#configuration) and [server.md](server.md#configuration).
 
 ## API tokens
 
 `stepwell-server token --namespace press --scope client` prints a new token and its configuration entry:
 
-```
-token:  swt_Zk3v…            (43 characters after the prefix; shown only once)
-entry:  { "name": "press-client-1", "namespace": "press", "scope": "client", "sha256": "5e88…" }
+```toml
+[[tokens]]
+name = "press-client"
+namespace = "press"
+scope = "client"
+sha256 = "5e88…"
 ```
 
 The token consists of `swt_` followed by 32 random bytes in Base64url without padding. The engine stores only the SHA-256 hash of the full token. A fast hash is sufficient because the token is random and cannot be guessed.
 
-On the standalone server, the entry belongs in `tokens`, where it is written as an inline table: `{ name = "press-client-1", … }`. The command prints both forms. On Cloudflare, the `STEPWELL_TOKENS` secret holds a JSON array of these entries. The command works without a running server, so it can be used for both hosts.
+On the standalone server, the entry belongs in the configuration file. On Cloudflare, the `STEPWELL_TOKENS` secret holds a JSON array of entries with the same fields, which the command prints as well. `--name` sets another name. The command works without a running server, so it can be used for both hosts.
 
 To replace a token, add the new entry, switch the application, and remove the old entry. `name` appears in logs and has no other meaning.
 
@@ -47,27 +50,27 @@ If a key is exposed, remove it immediately. Running attempts then lose their lea
 
 ## Logs
 
-Both hosts write one JSON object per log line or entry with `time`, `level`, `message`, and whichever of these fields apply: `namespace`, `graph`, `incarnation`, `pool`, `task`, `attempt`, `code`, `duration_ms`, `token_name`, and `request_id`.
+Both hosts write one JSON object for each message about a graph or pool, with `level`, `message`, `namespace`, and whichever of these fields apply: `graph`, `pool`, `state`, `revision`, `tasks`, and `working`. The standalone server writes all messages this way and adds `timestamp`. Its messages about requests have the fields `request_id`, `method`, `path`, `status`, `code`, `token_name`, and `duration_ms`.
 
 | Level | Contents |
 |---|---|
-| `error` | Conditions that need operator attention: a violated invariant, an invalid configuration, or unreachable storage |
-| `warn` | A pool was tripped or stopped, a sink fails repeatedly, or a sweep found a lost timer |
+| `error` | Conditions that need operator attention: an invalid configuration, or storage that fails |
+| `warn` | A pool was tripped or stopped, a sink did not accept events, a slot was never returned, or a sweep found a lost timer |
 | `info` | A graph was submitted, amended, settled, canceled, or deleted; a pool was configured; the server started or stopped |
-| `debug` | Every transition with its event and commands |
+| `debug` | Every request, and the kinds of events in every transaction |
 
 Payloads, results, and tokens are not logged at any level. The engine reads `request_id` from the `X-Request-Id` header, or generates one, and returns it in the response.
 
 ## Metrics
 
-The standalone server exposes these metrics in Prometheus format. On Cloudflare, if the `METRICS` binding exists, the host writes the same values to a [Workers Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/) dataset using the metric name as the index.
+The standalone server exposes these metrics in Prometheus format. On Cloudflare, if the `METRICS` binding exists, the host writes the metrics about graphs, tasks, attempts, pushes, and the sweep to a [Workers Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/) dataset. The name of the metric is the index, the values of the labels are the blobs in the order below, and the value is the first double. The state of a pool is available through the [pool API](protocol.md#pool-api).
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `stepwell_requests_total` | Counter | `endpoint`, `status` | Requests to the public protocol |
 | `stepwell_request_seconds` | Histogram | `endpoint` | Request duration, excluding long-poll wait time |
-| `stepwell_transaction_seconds` | Histogram | `unit`, `event` | Transition duration, including commit |
-| `stepwell_transaction_retries_total` | Counter | `unit` | Transactions retried after a deadlock or lost connection |
+| `stepwell_transaction_seconds` | Histogram | `unit` | Duration of a transaction, including the commit |
+| `stepwell_transaction_retries_total` | Counter | | Transactions on a shared database that were repeated after a deadlock |
 | `stepwell_graphs_settled_total` | Counter | `namespace` | Settled graphs |
 | `stepwell_tasks_finished_total` | Counter | `namespace`, `pool`, `state` | Finished tasks |
 | `stepwell_attempts_total` | Counter | `namespace`, `pool`, `outcome` | Ended attempts, including `lost` and `unused` |
@@ -78,13 +81,12 @@ The standalone server exposes these metrics in Prometheus format. On Cloudflare,
 | `stepwell_pool_used` | Gauge | `namespace`, `pool` | Slots in use |
 | `stepwell_pool_waiting` | Gauge | `namespace`, `pool`, `class` | Waiting tasks, up to 1,000 per graph |
 | `stepwell_pool_state` | Gauge | `namespace`, `pool` | 0 open, 1 tripped, 2 probing, 3 stopped |
-| `stepwell_event_age_seconds` | Gauge | `namespace`, `sink` | Age of the oldest unacknowledged event |
+| `stepwell_event_age_seconds` | Gauge | `namespace`, `sink` | Age of the oldest event that this instance delivers or could not deliver in the last six minutes |
 | `stepwell_push_failures_total` | Counter | `namespace`, `sink` | Failed event deliveries |
 | `stepwell_timer_delay_seconds` | Histogram | `unit` | Time between `wake_at` and when the timer runs |
 | `stepwell_sweep_repairs_total` | Counter | `unit` | Units that were due but had not been woken |
-| `stepwell_commands_dropped_total` | Counter | | Commands that did not fit in the queue |
 
-Graph and task names are never used as labels. Gauges are read from storage at most every ten seconds, so every instance reports the same values. Queries across instances take the maximum of a gauge and the sum of a counter.
+Graph and task names are never used as labels. Gauges are read from storage at most every ten seconds, so every instance reports the same values about pools. Queries across instances take the maximum of a gauge and the sum of a counter.
 
 ### Alerts
 

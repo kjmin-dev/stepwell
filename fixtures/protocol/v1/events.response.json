@@ -1,0 +1,86 @@
+{
+  "graph": "book-9",
+  "incarnation": 1798243200000,
+  "events": [
+    {
+      "seq": 12,
+      "at": 1798243207050,
+      "type": "task.succeeded",
+      "task": "page-1/render",
+      "generation": 8,
+      "result": {
+        "ref": "pages/1.png"
+      },
+      "digest": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "reused": false,
+      "timing": {
+        "attempts": 2,
+        "tries": 1,
+        "wait_ms": 4200,
+        "run_ms": 1850
+      }
+    },
+    {
+      "seq": 13,
+      "at": 1798243207051,
+      "type": "task.succeeded",
+      "task": "page-2/render",
+      "generation": 8,
+      "result": {
+        "ref": "pages/2.png"
+      },
+      "digest": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "reused": true,
+      "timing": null
+    },
+    {
+      "seq": 14,
+      "at": 1798243207052,
+      "type": "task.failed",
+      "task": "page-3/render",
+      "generation": 8,
+      "error": {
+        "class": "permanent",
+        "message": "the page is empty"
+      },
+      "timing": {
+        "attempts": 2,
+        "tries": 1,
+        "wait_ms": 4200,
+        "run_ms": 1850
+      }
+    },
+    {
+      "seq": 15,
+      "at": 1798243207053,
+      "type": "task.skipped",
+      "task": "book",
+      "generation": 8,
+      "dependency": "page-3/render"
+    },
+    {
+      "seq": 16,
+      "at": 1798243207053,
+      "type": "graph.settled",
+      "revision": 8,
+      "tasks": {
+        "blocked": 0,
+        "ready": 0,
+        "granted": 0,
+        "running": 0,
+        "retry_wait": 0,
+        "succeeded": 998,
+        "failed": 1,
+        "skipped": 1,
+        "canceled": 0
+      }
+    },
+    {
+      "seq": 17,
+      "at": 1798243209000,
+      "type": "graph.canceled",
+      "revision": 8
+    }
+  ],
+  "last_seq": 17
+}

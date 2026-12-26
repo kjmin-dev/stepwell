@@ -1,0 +1,13 @@
+{
+  "error": {
+    "code": "invalid_graph",
+    "message": "these tasks depend on each other",
+    "retryable": false,
+    "details": {
+      "tasks": [
+        "a",
+        "b"
+      ]
+    }
+  }
+}

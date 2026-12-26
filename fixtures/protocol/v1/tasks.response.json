@@ -1,0 +1,38 @@
+{
+  "tasks": [
+    {
+      "key": "page-1/render",
+      "kind": "render",
+      "pool": "render-api",
+      "class": 0,
+      "max_tries": 5,
+      "state": "succeeded",
+      "generation": 8,
+      "tries": 1,
+      "attempts": 2,
+      "result": {
+        "ref": "pages/1.png"
+      },
+      "digest": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "error": null
+    },
+    {
+      "key": "page-3/render",
+      "kind": "render",
+      "pool": "render-api",
+      "class": 0,
+      "max_tries": 5,
+      "state": "failed",
+      "generation": 8,
+      "tries": 1,
+      "attempts": 2,
+      "result": null,
+      "digest": null,
+      "error": {
+        "class": "permanent",
+        "message": "the page is empty"
+      }
+    }
+  ],
+  "next": null
+}

@@ -1,0 +1,32 @@
+{
+  "owner": "user-42",
+  "sink": "app",
+  "retain_ms": 604800000,
+  "tasks": [
+    {
+      "key": "page-1/render",
+      "kind": "render",
+      "pool": "render-api",
+      "class": 2,
+      "max_tries": 5,
+      "payload": {
+        "page": 1
+      }
+    },
+    {
+      "key": "book",
+      "kind": "bind",
+      "pool": "cpu",
+      "class": 2,
+      "after": [
+        {
+          "key": "page-1/render",
+          "on": "settled"
+        }
+      ],
+      "payload": {
+        "format": "pdf"
+      }
+    }
+  ]
+}

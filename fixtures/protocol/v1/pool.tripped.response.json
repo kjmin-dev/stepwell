@@ -1,0 +1,21 @@
+{
+  "pool": "render-api",
+  "route": "render-workers",
+  "capacity": 15,
+  "working": 10,
+  "max_attempt_ms": 600000,
+  "reserved": [
+    {
+      "class": 0,
+      "slots": 3
+    }
+  ],
+  "state": "tripped",
+  "resumes_in_ms": 28000,
+  "used": 0,
+  "waiting": {
+    "2": 140
+  },
+  "graphs": 3,
+  "owners": 2
+}

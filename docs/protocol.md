@@ -219,7 +219,7 @@ Points in time are milliseconds since the Unix epoch.
 }
 ```
 
-`result` and `digest` are non-null only in the `succeeded` state, and `error` only in `failed`; otherwise they are `null`.
+`result` and `digest` are `null` unless the state is `succeeded`, and `error` is `null` unless it is `failed`. The result of a task that succeeded can also be `null`, if its executor reported that.
 
 `GET …/tasks/{task}` returns the same object with three more fields: `payload`, `after`, and `history`, which lists the last 100 attempts, newest first:
 
@@ -389,7 +389,7 @@ or:
 { "failed": { "class": "throttled", "message": "429 from render-api", "retry_after_ms": 2000 } }
 ```
 
-`digest` is optional and identifies the content the task produced, formatted as `sha256:` followed by 64 hexadecimal digits. If a later run produces the same digest, dependent tasks keep their results. Without a digest, the engine uses the SHA-256 of the `result` bytes.
+`digest` is optional and identifies the content the task produced, formatted as `sha256:` followed by 64 lowercase hexadecimal digits. If a later run produces the same digest, dependent tasks keep their results. Without a digest, the engine uses the SHA-256 of the `result` bytes.
 
 The response says whether the report was accepted. A repeated report gets the same answer as the first one:
 
@@ -409,7 +409,7 @@ The response says whether the report was accepted. A repeated report gets the sa
 The engine's guarantees depend on these rules. The [SDK](sdk.md) implements them.
 
 1. **Start before working.** Call `start` first. On `already_started` or `attempt_over`, drop the message without doing any work.
-2. **Stop in time.** While working, send a heartbeat every `heartbeat_ms`. Stop when a heartbeat returns `attempt_over`, when `lease_ms` has passed since the last successful heartbeat or start was sent, or when `remaining_ms` has passed since `start` was sent. Stopping includes canceling requests to external services.
+2. **Stop in time.** While working, send a heartbeat every `heartbeat_ms`. Stop when a heartbeat returns `attempt_over`, when `lease_ms` has passed since the last successful heartbeat or start was sent, or when `remaining_ms` has passed since the same request was sent. Stopping includes canceling requests to external services.
 3. **Do not overwrite other attempts.** Include the attempt number in the name of every external output because two attempts can overlap in storage even if they do not overlap in time.
 4. **Report until acknowledged.** Repeat `complete` after connection errors and after every error with `retryable: true`. Report a finished result even if the lease expired in the meantime; the engine still accepts it if the current generation has no result.
 5. **Classify errors carefully.** `throttled`, `unavailable`, and `operator` slow down or stop the whole pool and do not count as tries. Use them only when the external service indicates so.
