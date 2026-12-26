@@ -52,6 +52,9 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 /// The same task sends the heartbeats of the attempt, so a handler must not block it. Long
 /// computations belong on another thread, for example with `tokio::task::spawn_blocking`. Such a
 /// computation should look at [`Attempt::is_canceled`] now and then, because it cannot be dropped.
+///
+/// A panic becomes a `transient` failure. Workers cannot catch it: there, it ends the invocation
+/// with all of its attempts.
 pub trait Handler: MaybeSend + MaybeSync + 'static {
     /// Runs one attempt.
     fn run(&self, attempt: &Attempt) -> impl Future<Output = Result<Success, Failure>> + MaybeSend;

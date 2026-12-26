@@ -100,7 +100,7 @@ For each message, the SDK:
 2. Runs the handler while sending heartbeats concurrently. Time limits are measured from the moment before each request is sent. A heartbeat that fails is repeated after 1 to 2 seconds until the lease ends, whatever `Retry-After` says. Each one may take 10 seconds, but at most half of the time that is left, so a request that hangs leaves time for another one. An attempt therefore survives every outage that ends a few seconds before the handler has to stop.
 3. Cancels the attempt if a heartbeat returns `attempt_over`, or shortly before a time limit is reached: five seconds, or a tenth of the time if an attempt may run for less than 50 seconds. A handler that does not finish in this time is dropped, so it never works longer than its lease.
 4. Reports the outcome, retrying until acknowledged for up to 10 minutes. If the handler finishes even though the attempt was canceled, a success is still reported. Otherwise, the SDK reports why it has canceled the attempt: `timeout` if the attempt has run out of time, and `interrupted` if the executor stops or could not reach the engine.
-5. Converts a handler panic into a `transient` failure.
+5. Converts a handler panic into a `transient` failure, except [on Workers](#panics-on-workers).
 
 An unreachable engine costs no try. Reading inputs is repeated as long as the attempt may run, and `save_checkpoint` for up to five minutes. If the lease ends first, the attempt is `interrupted`.
 
@@ -119,6 +119,16 @@ A page has at most 500 inputs and ends at 1 MiB, so the size of the results deci
 | `Binding::address` | As many as a graph can have on the paid plan of Workers. An invocation on the free plan can send only [50 requests](https://developers.cloudflare.com/workers/platform/limits/#subrequests) |
 
 All inputs of an attempt have to fit into memory, which is 128 MB on Workers. If the calls of a service binding are not enough, `inputs()` returns an `interrupted` failure, because another invocation may have more of them. A task that always needs more fails when it reaches `max_attempts`. Combine such results in a layer of tasks in between, or let an executor with another transport run the task.
+
+### Panics on Workers
+
+WebAssembly is compiled without unwinding on stable Rust, so nothing can catch a panic there. A panic in a handler ends the whole invocation:
+
+- All attempts of the batch that are still running stop without a report. The engine notices this when their leases end, after [one or three minutes](core.md#constants), and counts a try for each of them.
+- Attempts that have already been reported are not affected.
+- Other invocations in the same isolate use the same WebAssembly instance and can fail as well.
+
+Handlers on Workers should therefore return errors and not use `unwrap` or `expect` on anything that comes from outside. With a `max_batch_size` of 1, a panic does not affect other messages of a batch.
 
 ### Running executors
 

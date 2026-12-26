@@ -156,6 +156,10 @@ impl<T: Transport> Executor<T> {
     /// messages go back to the queue when the batch ends. Consume queues with long tasks with a
     /// `max_batch_size` of 1.
     ///
+    /// A panic in a handler ends the invocation and every attempt in it, because a Worker cannot
+    /// catch it. The engine gives these attempts up when their leases end, which costs each of
+    /// them a try.
+    ///
     /// # Errors
     ///
     /// Fails if a message is not an attempt. The queue then delivers the batch again.
