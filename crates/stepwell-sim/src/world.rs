@@ -107,6 +107,8 @@ pub(crate) struct World<'a> {
     pub limits: BTreeMap<Name, u32>,
     /// When the external services are down.
     pub outage: Range<i64>,
+    /// When the database of the first graph fails.
+    stuck: Range<i64>,
     queue: BinaryHeap<Reverse<(i64, u64)>>,
     actions: HashMap<u64, Action>,
     next_action: u64,
@@ -200,6 +202,7 @@ impl<'a> World<'a> {
             failure: None,
             limits: BTreeMap::new(),
             outage: 0..0,
+            stuck: 0..0,
             queue: BinaryHeap::new(),
             actions: HashMap::new(),
             next_action: 0,
@@ -326,6 +329,10 @@ impl<'a> World<'a> {
             let from = START + self.rng.millis(600_000);
             self.outage = from..from + self.rng.millis(1_200_000);
         }
+        if self.config.stuck {
+            let from = START + self.rng.millis(600_000);
+            self.stuck = from..from + self.rng.millis(1_800_000);
+        }
         if self.config.restore {
             let first = self.rng.millis(800_000);
             let second = first + self.rng.millis(800_000);
@@ -415,6 +422,8 @@ impl<'a> World<'a> {
         self.count("restored");
         *self.store.memory() = memory;
         self.app = app;
+        // The backup was restored to a database that works.
+        self.stuck = 0..0;
         self.executors.halt();
         self.hosts.clear();
         let keep = |action: &Action| {
@@ -520,6 +529,14 @@ impl<'a> World<'a> {
         host.is_waiting = false;
         let mut inbox = std::mem::take(&mut host.inbox);
         if inbox.is_empty() {
+            return;
+        }
+        if self.stuck.contains(&self.now) && *unit == graph_unit(&numbered('g', 0)) {
+            // Everybody gets an error. The host tries again later.
+            self.count("fault: stuck");
+            let end = self.stuck.end;
+            self.hosts.entry(unit.clone()).or_default().timer = Some(end);
+            self.after(end - self.now, Action::Timer(unit.clone(), end));
             return;
         }
         // A host can wake a unit at any time, and then the timer shares a transaction with others.

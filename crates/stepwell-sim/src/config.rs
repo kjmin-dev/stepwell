@@ -61,6 +61,8 @@ pub struct Config {
     pub outage: bool,
     /// Whether attempts run for minutes, in larger pools and graphs.
     pub long: bool,
+    /// Whether the transactions of one graph fail for a while.
+    pub stuck: bool,
     /// Whether all units go back to an earlier state.
     pub restore: bool,
     /// Rows after which follow-ups move to the next transaction.
@@ -112,6 +114,7 @@ impl Config {
             recreate: !exact && rng.chance(40),
             configure: rng.chance(40),
             outage: long || rng.chance(20),
+            stuck: Rng::new(seed ^ 0x57ac).chance(15),
             long,
             restore: rng.chance(20),
             follow_up_rows: if rng.chance(50) { 4 } else { 1_000 },
@@ -162,6 +165,7 @@ impl Config {
         with(&|c| c.configure = false);
         with(&|c| c.outage = false);
         with(&|c| c.long = false);
+        with(&|c| c.stuck = false);
         with(&|c| c.restore = false);
         with(&|c| c.waits = 0);
         with(&|c| c.collect_ms = 0);

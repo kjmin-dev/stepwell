@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::constants::{
-    ATTEMPT_RANGE, CLASSES, MAX_CAPACITY, OFFER_REPEAT, SLOT_MARGIN, START_WINDOW,
+    ATTEMPT_RANGE, CLASSES, MAX_CAPACITY, OFFER_AGE, OFFER_REPEAT, SLOT_MARGIN, START_WINDOW,
 };
 use crate::message::{Gone, Grant, GraphRef, Offer, Report};
 use crate::model::{
@@ -256,6 +256,11 @@ impl fmt::Display for Status {
     }
 }
 
+/// Whether the graph of a slot has not answered while it could accept the offer.
+fn is_unanswered(slot: &PoolSlotRow, now: Millis) -> bool {
+    slot.offered && now - slot.granted_at >= OFFER_AGE
+}
+
 fn count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
@@ -341,7 +346,9 @@ impl Unit for Pool {
             self.forget(&graph);
         }
         self.update_turns();
-        if let Some(status) = self.rows.status() {
+        if wants_status.contains(&true)
+            && let Some(status) = self.rows.status()
+        {
             for (reply, _) in replies
                 .iter_mut()
                 .zip(wants_status)
@@ -659,7 +666,8 @@ impl Pool {
             PoolState::Tripped | PoolState::Stopped => return (free, 0, false),
             PoolState::Probing => {}
         }
-        let mut trials = self.rows.slots.range(epoch_slot..).map(|(_, slot)| slot);
+        let trials = self.rows.slots.range(epoch_slot..).map(|(_, slot)| slot);
+        let mut trials = trials.filter(|slot| !is_unanswered(slot, now));
         let number = count(trials.clone().count());
         if number == 0 {
             (free, 1, true)
@@ -711,11 +719,19 @@ impl Pool {
         if free.min(allowed) == 0 {
             return;
         }
-        let limit = self.row().max_per_owner.unwrap_or(u32::MAX);
+        let now = self.context.now;
+        let row = self.row();
+        let limit = row.max_per_owner.unwrap_or(u32::MAX);
+        let (working, capacity) = (row.working, row.capacity.max(1));
         let mut in_class = [0u32; CLASSES as usize];
         let mut by_owner: BTreeMap<Name, u32> = BTreeMap::new();
         let mut offers: BTreeMap<(Name, u8), u32> = BTreeMap::new();
+        // A graph that does not answer would get one slot after the other and use none of them.
+        let mut silent: BTreeSet<Name> = BTreeSet::new();
         for slot in self.rows.slots.values() {
+            if is_unanswered(slot, now) {
+                silent.insert(slot.graph_id.clone());
+            }
             in_class[usize::from(slot.class)] += 1;
             *by_owner.entry(slot.owner.clone()).or_default() += 1;
             if slot.offered {
@@ -730,7 +746,7 @@ impl Pool {
             let mut queues: BTreeMap<Name, Vec<Waiting>> = BTreeMap::new();
             for ((graph, of), row) in &self.rows.demand {
                 let open = offers.get(&(graph.clone(), class)).copied().unwrap_or(0);
-                if *of == class && row.waiting > open {
+                if *of == class && row.waiting > open && !silent.contains(graph) {
                     let entry = (
                         Reverse(self.rows.graphs[graph].incarnation),
                         Reverse(graph.clone()),
@@ -773,7 +789,10 @@ impl Pool {
                 allowed -= 1;
             }
             if !is_first_trial {
+                // A pool that was throttled keeps its reserved slots in proportion. Otherwise they
+                // could be all that is left, and nobody else would get one.
                 let reserved = self.rows.classes.get(&class).copied().unwrap_or(0);
+                let reserved = reserved * working / capacity;
                 kept_free += reserved.saturating_sub(in_class[usize::from(class)]);
             }
         }

@@ -450,7 +450,7 @@ The response says whether the report was accepted. A repeated report gets the sa
 
 | `reason` | Meaning |
 |---|---|
-| `task_finished` | Another attempt was faster |
+| `task_finished` | Another attempt was faster, or the task has failed because its last try ran out of time |
 | `superseded` | An amendment started a new generation |
 | `graph_canceled` | The graph was canceled |
 | `attempt_over` | The attempt failed after the engine had already given up on it |
@@ -461,13 +461,13 @@ Some services take a job, work on it for minutes or hours, and report later. An 
 
 1. It begins the job and saves its number as a [checkpoint](#attempt-requests).
 2. It completes the attempt with `waiting` and can work on something else. The attempt ends in the state `waited`.
-3. After `check_after_ms`, the engine dispatches another attempt. An executor starts it, finds the number in the checkpoint, and asks the service for the result. Then it reports the result, or `waiting` once more.
+3. After `check_after_ms`, the engine dispatches another attempt. If this time is longer than the attempt may run, the engine does so once shortly before the end. An executor starts it, finds the number in the checkpoint, and asks the service for the result. Then it reports the result, or `waiting` once more.
 
 If the service can call a webhook, its receiver sends this request, and the engine dispatches the next attempt at once:
 
 `POST /v1/graphs/{graph}/tasks/{task}/wake` takes no body and needs the scope `client` or `executor`. It returns `{ "woken": true }`, or `false` if the task does not wait for a job. It can be repeated, and it is not lost if it arrives before the attempt has been completed. It carries no result, so a request that comes too early or too often only makes an executor look once more.
 
-- The task keeps its slot in the pool all the time, because the job still uses the service. Its state is `granted` until the next attempt starts.
+- The task keeps its slot in the pool all the time, because the job still uses the service. Its state is `granted` until the next attempt starts. If no executor is available, the engine offers the attempt again every few minutes.
 - All attempts of a job share the time limit `max_attempt_ms`, which starts with the first one. After that, the task fails with `timeout` or is tried again, and the checkpoint is still there.
 - Together, they count as one attempt for `max_attempts` and in the `timing` of the event, and waiting never costs a try.
 - If the graph is canceled or the task runs again because of an amendment, the slot becomes free at once. The engine cannot stop the job. An application that needs this stops it at the service.
@@ -480,7 +480,7 @@ The engine's guarantees depend on these rules. The [SDK](sdk.md) implements them
 1. **Start before working.** Call `start` first. On `already_started` or `attempt_over`, drop the message without doing any work.
 2. **Stop in time.** While working, send a heartbeat every `heartbeat_ms`. Stop when a heartbeat returns `attempt_over`, when `lease_ms` has passed since the last successful heartbeat or start was sent, or when `remaining_ms` has passed since the same request was sent. Stopping includes canceling requests to external services.
 3. **Do not overwrite other attempts.** Include the attempt number in the name of every external output because two attempts can overlap in storage even if they do not overlap in time.
-4. **Report until acknowledged.** Repeat `complete` after connection errors and after every error with `retryable: true`. Report a finished result even if the lease expired in the meantime; the engine still accepts it if the current generation has no result.
+4. **Report until acknowledged.** Repeat `complete` after connection errors and after every error with `retryable: true`. Report a finished result even if the lease expired in the meantime; the engine still accepts it if the task has not finished in this generation. After an interruption of the engine itself, every attempt gets one more lease for that.
 5. **Classify errors carefully.** `throttled`, `unavailable`, and `operator` slow down or stop the whole pool and do not count as tries. Use them only when the external service indicates so. Report `interrupted` if the executor itself has to stop, so that another one can go on at once and no try is lost, and `timeout` if the attempt has run out of time. `lost` cannot be reported.
 
 ## Pool API
@@ -508,7 +508,7 @@ All requests require the `admin` scope.
 - `route` names the queue or claim channel that receives attempts. On Cloudflare, the route must be [configured](cloudflare.md#routes); otherwise the request fails with `unknown_route`.
 - `capacity` is the maximum number of concurrent attempts.
 - `max_attempt_ms` is the maximum duration an attempt may run. Above five minutes, the engine also needs three minutes instead of one to notice that an executor has disappeared, so do not choose a much higher value than the tasks need.
-- `reserved` keeps slots free for a class. Less urgent classes cannot use them, while more urgent classes can. Reserved slots must add up to less than `capacity`, so that at least one slot is open to every class. When capacity is 0, `reserved` must be empty.
+- `reserved` keeps slots free for a class. Less urgent classes cannot use them, while more urgent classes can. Reserved slots must add up to less than `capacity`, so that at least one slot is open to every class. While the pool uses fewer slots because of `throttled` errors, it reserves fewer in proportion. When capacity is 0, `reserved` must be empty.
 - `max_per_owner` is the maximum number of slots that one owner may have at the same time, from 1 to 1,000, in all classes and graphs together. Slots stay free while only owners that have reached it are waiting. A value above `capacity` has no effect. Without this field, or with `null`, owners have no limit.
 
 A `PUT` replaces all settings, so leaving out `reserved` or `max_per_owner` removes them. A lower limit does not stop attempts that are already running.

@@ -34,6 +34,10 @@ pub const OFFER_REPEAT: Millis = 30_000;
 pub const SLOT_MARGIN: Millis = 2 * 60_000;
 /// Part of [`SLOT_MARGIN`] that must be left when a graph accepts a slot.
 pub const ACCEPT_MARGIN: Millis = 60_000;
+/// Age at which no graph accepts an offer any more.
+pub const OFFER_AGE: Millis = SLOT_MARGIN - ACCEPT_MARGIN;
+/// How late a timer can be until the engine has probably been away.
+pub const LATE_TIMER: Millis = 10_000;
 /// Highest number of waiting tasks that is reported for a class.
 pub const WAITING_CAP: u32 = 1_000;
 /// Changed rows after which the remaining tasks are resolved in the next transaction.

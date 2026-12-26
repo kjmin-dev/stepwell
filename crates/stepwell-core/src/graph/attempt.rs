@@ -6,7 +6,8 @@ use super::types::{
     Started,
 };
 use crate::constants::{
-    ACCEPT_MARGIN, CHECK_RANGE, DISPATCH_REPEATS, MAX_RETRY_AFTER, START_WINDOW, heartbeat, lease,
+    ACCEPT_MARGIN, CHECK_RANGE, DISPATCH_REPEATS, LATE_TIMER, MAX_RETRY_AFTER, START_WINDOW,
+    heartbeat, lease,
 };
 use crate::event::{self, Timing};
 use crate::hash::Hash;
@@ -191,10 +192,12 @@ impl Graph {
         task.state = TaskState::Running;
         if is_first {
             task.attempts += 1;
+            // The time since then also contains the earlier attempts of a retry.
+            let wait_ms = (task.attempts == 1).then(|| now - task.ready_at.unwrap_or(now));
             let note = Note::Started {
                 pool: task.pool_id.clone(),
                 class: task.class,
-                wait_ms: now - task.ready_at.unwrap_or(now),
+                wait_ms,
             };
             self.notes.push(note);
         }
@@ -376,12 +379,17 @@ impl Graph {
         row.state = AttemptState::Waited;
         row.ended_at = Some(now);
         let deadline = row.deadline.expect("a running attempt has a deadline");
-        let at = if row.woken {
+        let (is_woken, generation) = (row.woken, row.generation);
+        let (pool, slot) = (row.pool_id.clone(), row.slot_no);
+        let limit = self.work.slot(&pool, slot).map(|slot| slot.max_attempt_ms);
+        // The news of the job can get lost, so somebody looks once before the time is over.
+        let last = deadline - START_WINDOW.min(limit.unwrap_or(0) / 10);
+        let at = if is_woken {
             now
         } else {
-            deadline.min(now + check_after.clamp(shortest, longest))
+            let end = if now < last { last } else { deadline };
+            end.min(now + check_after.clamp(shortest, longest))
         };
-        let (pool, slot, generation) = (row.pool_id.clone(), row.slot_no, row.generation);
         let graph = self.work.graph_mut();
         let next = graph.next_attempt;
         graph.next_attempt += 1;
@@ -397,7 +405,8 @@ impl Graph {
             // Nobody hears of the attempt before this time.
             granted_at: at,
             started_at: None,
-            lease_until: deadline.min(at + START_WINDOW),
+            // The job goes on, whether somebody looks after it or not.
+            lease_until: deadline,
             deadline: Some(deadline),
             ended_at: None,
             error_class: None,
@@ -418,7 +427,6 @@ impl Graph {
         let now = self.now();
         let row = self.work.attempt_mut(no, number);
         row.granted_at = now;
-        row.lease_until = (now + START_WINDOW).min(row.deadline.unwrap_or(Millis::MAX));
         let (lease, pool, slot) = (row.lease_until, row.pool_id.clone(), row.slot_no);
         self.work.task_mut(no).wake_at = Some(lease.min(now + DISPATCH_REPEATS[0]));
         if let Some(route) = self.work.slot(&pool, slot).map(|slot| slot.route.clone()) {
@@ -555,10 +563,10 @@ impl Graph {
             if state == TaskState::Granted && now < granted_at {
                 self.work.task_mut(no).wake_at = Some(granted_at);
             } else if state == TaskState::Granted {
-                let next = DISPATCH_REPEATS.iter().map(|delay| granted_at + delay);
-                let next = next.chain([lease]).find(|at| *at > now);
-                let next = next.map_or(lease, |at| at.min(lease));
-                self.work.task_mut(no).wake_at = Some(next);
+                let mut repeats = DISPATCH_REPEATS.iter().map(|delay| granted_at + delay);
+                let later = if continues { now + START_WINDOW } else { lease };
+                let next = repeats.find(|at| *at > now).unwrap_or(later);
+                self.work.task_mut(no).wake_at = Some(next.min(lease));
                 if let Some(route) = self.work.slot(&pool, slot).map(|slot| slot.route.clone()) {
                     self.dispatch(no, number, route);
                 }
@@ -567,19 +575,9 @@ impl Graph {
             }
             return;
         }
-        let is_late = deadline.is_some_and(|at| now >= at);
-        if continues && !is_late {
-            // No executor has looked after the job. The checkpoint tells a later one about it.
-            self.undispatch(&pool, slot, number);
-            self.release(&pool, slot, Outcome::Unused);
-            let row = self.work.attempt_mut(no, number);
-            row.state = AttemptState::Lost;
-            row.ended_at = Some(now);
-            row.error_class = Some(Outcome::Interrupted);
-            let text = "no executor has looked after the job outside";
-            self.retry_or_fail(no, Outcome::Interrupted, text, 0);
-            return;
-        }
+        let is_over = deadline.is_some_and(|at| now >= at);
+        // The executor could not reach the engine either, so nobody knows whether it has stopped.
+        let was_away = now - lease > LATE_TIMER;
         if state == TaskState::Granted && !continues {
             self.undispatch(&pool, slot, number);
             self.release(&pool, slot, Outcome::Unused);
@@ -589,7 +587,18 @@ impl Graph {
             self.become_ready(no);
             return;
         }
-        let (class, message) = if is_late {
+        if was_away && !is_over {
+            let row = self.work.attempt_mut(no, number);
+            let end = row.deadline.unwrap_or(row.lease_until);
+            row.lease_until = end.min(now + crate::constants::lease(row.limit()));
+            let until = row.lease_until;
+            self.work.task_mut(no).wake_at = Some(until);
+            return;
+        }
+        let (class, message) = if was_away {
+            let text = "the engine was away when the time of the attempt ended";
+            (Outcome::Interrupted, text.to_owned())
+        } else if is_over {
             let limit = self.work.slot(&pool, slot).map(|slot| slot.max_attempt_ms);
             let seconds = limit.unwrap_or(0) / 1_000;
             let text = format!("the attempt did not finish within {seconds} s");

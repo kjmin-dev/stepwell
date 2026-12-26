@@ -147,7 +147,7 @@ Canceling a graph moves every task that has not yet finished to `canceled`.
 |---|---|---|
 | `blocked` | Waiting for dependencies | The last dependency finishes |
 | `ready` | Waiting for a pool slot | The graph assigns it a slot |
-| `granted` | Slot assigned and attempt dispatched to executors, or waiting for a [job outside](protocol.md#jobs-outside) | An executor starts, or five minutes pass without a start |
+| `granted` | Slot assigned and attempt dispatched to executors, or waiting for a [job outside](protocol.md#jobs-outside) | An executor starts, or five minutes pass without a start. For a job outside, only its time limit ends this state |
 | `running` | An executor has started the attempt | The executor reports an outcome, or the lease expires |
 | `retry_wait` | Waiting for backoff before the next attempt | The retry delay elapses |
 | `succeeded` | A result was accepted | An amendment changes the task or something it depends on, or reruns it |
@@ -170,7 +170,7 @@ A graph becomes settled once all of its tasks have finished.
 4. **At most one executor is admitted per attempt.** An executor asks the engine to start an attempt before doing any work, and only the first caller is admitted.
 5. **Late successes are accepted if still relevant.** As long as the task has not finished and the attempt belongs to its current generation, the engine accepts a success report even after the attempt's lease expired or a newer attempt started, which avoids paying twice for completed work.
 6. **Late failures are ignored.** A failure report affects a task only when it comes from the current attempt.
-7. **Lost started attempts consume a try; unstarted attempts do not.** Counting started attempts that vanish prevents an input that crashes executors from retrying forever. An attempt that expires before any executor starts it never read the input, so it does not count against the try limit.
+7. **Lost started attempts consume a try; unstarted attempts do not.** Counting started attempts that vanish prevents an input that crashes executors from retrying forever. An attempt that expires before any executor starts it never read the input, so it does not count against the try limit. Neither does an attempt that ran out of time [while the engine itself was away](core.md#after-an-interruption).
 8. **Executors stop working before their lease expires.** Pools rely on lease expiry to know when capacity is free; an executor that kept working past its lease could cause the pool to over-allocate a slot still in use.
 
 ## Partial re-runs

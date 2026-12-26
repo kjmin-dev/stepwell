@@ -35,6 +35,10 @@ const errors = [
   ["count every look at a job outside as an attempt", `${graph}/attempt.rs`, "if is_first {", "if is_first || true {"],
   ["forget news that come before the wait", `${graph}/attempt.rs`, "let at = if row.woken {", "let at = if false {"],
   ["start the time of a job outside again", `${graph}/attempt.rs`, "*row.deadline.get_or_insert(now + limit);", "*row.deadline.insert(now + limit);"],
+  ["give a job outside up when no executor looks after it", `${graph}/attempt.rs`, "lease_until: deadline,", "lease_until: deadline.min(at + START_WINDOW),"],
+  ["look after a job only when its time is over", `${graph}/attempt.rs`, "let end = if now < last { last } else { deadline };", "let end = deadline.max(last);"],
+  ["give up attempts whose lease ended while the engine was away", `${graph}/attempt.rs`, "if was_away && !is_over {", "if false && was_away && !is_over {"],
+  ["count a time that ended while the engine was away as a try", `${graph}/attempt.rs`, "let (class, message) = if was_away {", "let (class, message) = if false {"],
   ["ignore max_attempts", `${graph}/attempt.rs`, "if is_final || attempts >= task.max_attempts {", "if is_final {"],
   ["count an interruption as a try", `${graph}/attempt.rs`, "task.tries += u32::from(class.is_try());", "task.tries += u32::from(class.is_try() || class == Outcome::Interrupted);"],
   ["handle a due task without its attempt", `${graph}/machine.rs`, "&& has_attempt(task))", "&& (true || has_attempt(task)))"],
@@ -47,6 +51,9 @@ const errors = [
   ["serve the newest graph of an owner first", pool, "Reverse(self.rows.graphs[graph].incarnation)", "Reverse(-self.rows.graphs[graph].incarnation)"],
   ["add trials before the wait is over", pool, "let has_waited = row.state_until.is_none_or(|at| at <= now);", "let has_waited = true;"],
   ["ignore the trials after the pool has opened", pool, "row.state = PoolState::Open;\n        row.state_until = None;", "row.state = PoolState::Open;\n        row.epoch_slot = row.next_slot;\n        row.state_until = None;"],
+  ["offer more slots to a graph that does not answer", pool, "&& !silent.contains(graph)", ""],
+  ["count an offer without an answer as a trial", pool, "trials.filter(|slot| !is_unanswered(slot, now));", "trials.filter(|_| now > 0);"],
+  ["keep all reserved slots of a throttled pool", pool, "let reserved = reserved * working / capacity;", "let _ = (working, capacity);"],
   ["let every new owner go first", pool, "let turn = row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);", "let turn = -row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);"],
 ];
 

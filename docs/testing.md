@@ -31,6 +31,7 @@ Each run picks a random probability for each fault, so some runs have almost no 
 | Host crash | The transaction commits, but its commands are lost |
 | Transaction failure | The transaction rolls back and the event is retried |
 | Timer lost | The timer fires only on the next sweep |
+| Database of one graph fails | For up to 30 minutes, the graph answers nobody, while its pools go on |
 | Executor crash | The executor stops without reporting an outcome |
 | Slow executor | The executor runs until its lease or maximum duration expires, and possibly reports a success afterwards |
 | Misbehaving service | Failures of every class |

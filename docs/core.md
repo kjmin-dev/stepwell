@@ -83,13 +83,15 @@ These values are part of the engine and cannot be configured.
 | `OFFER_REPEAT` | 30 s | Repeating a grant that the graph has not confirmed |
 | `SLOT_MARGIN` | 2 min | Extra lifetime of a slot in the pool |
 | `ACCEPT_MARGIN` | 1 min | How much of that margin must remain when a graph accepts a slot |
+| `OFFER_AGE` | 1 min | Age at which no graph accepts an offer any more: `SLOT_MARGIN` − `ACCEPT_MARGIN` |
+| `LATE_TIMER` | 10 s | Delay of a timer after which the engine has probably been away |
 | `WAITING_CAP` | 1,000 | Maximum waiting tasks reported for a class |
 | `FOLLOW_UP_ROWS` | 1,000 | Changed rows after which follow-ups move to the next transaction |
 | `FOLLOW_UP_BYTES` | 4 MiB | Reused results after which follow-ups move to the next transaction |
 | `RESOLVE_BATCH` | 500 | Tasks that are resolved with one load |
 | `PUSH_TIMEOUT` | 60 s | Repeating an unanswered push of events |
 
-`lease` and `heartbeat` depend on the `max_attempt_ms` that the attempt was granted with, so a later change of the pool does not affect it. Long attempts have a longer lease because every heartbeat costs a request, and a [queue consumer on Cloudflare](cloudflare.md#calls-of-a-consumer) can make only a few of them. An attempt never needs more than 15 heartbeats in the 15 minutes that such a consumer may run. The price is that the engine notices later when the executor of a long attempt has disappeared, and that the executor learns later that its attempt was superseded.
+`lease` and `heartbeat` depend on the `max_attempt_ms` that the attempt was granted with, so a later change of the pool does not affect it. An attempt that [goes on after a wait](#wait-and-wake) uses the time that is left instead. Long attempts have a longer lease because every heartbeat costs a request, and a [queue consumer on Cloudflare](cloudflare.md#calls-of-a-consumer) can make only a few of them. An attempt never needs more than 15 heartbeats in the 15 minutes that such a consumer may run. The price is that the engine notices later when the executor of a long attempt has disappeared, and that the executor learns later that its attempt was superseded.
 
 The margins cover delayed messages and clock skew. A slot is safe as long as the clocks of two units differ by less than one minute. The length of the lease does not matter for this, because a lease never ends after the `deadline` of its attempt. A graph accepts a slot only if `START_WINDOW`, `max_attempt_ms`, and `ACCEPT_MARGIN` fit into the time before the slot expires, so the last possible deadline is `ACCEPT_MARGIN` earlier than the moment at which the pool reuses the slot.
 
@@ -248,7 +250,7 @@ A task can [wait for a job outside](protocol.md#jobs-outside) without an executo
 **Wait** ends the running attempt as `waited` and creates the next one, which goes on in its place:
 
 1. The new attempt is `granted` with the same slot and the same `deadline`. The slot now names this attempt.
-2. `granted_at` is the time at which an executor has to look after the job: `now + check_after_ms`, but not later than the `deadline`, or `now` if the attempt is `woken`. `lease_until` is `granted_at + START_WINDOW`, but not later than the `deadline`.
+2. `granted_at` is the time at which an executor has to look after the job: `now` if the attempt is `woken`, and `now + check_after_ms` otherwise. If that is late, somebody still looks once before the time is over, because the news of the job can get lost: until `START_WINDOW` before the `deadline`, or a tenth of `max_attempt_ms` if that is less, `granted_at` is not later than this moment. After it, `granted_at` is not later than the `deadline`. `lease_until` is the `deadline`, because the job goes on and needs its slot whether somebody looks after it or not.
 3. The task becomes `granted` with `wake_at = granted_at`. The attempt is not dispatched before that. The pool hears nothing, because the slot stays in use.
 
 A `granted` attempt with a `deadline` is therefore one that goes on after a wait.
@@ -257,7 +259,7 @@ A `granted` attempt with a `deadline` is therefore one that goes on after a wait
 
 | Attempt | Result |
 |---|---|
-| `granted`, with `granted_at` in the future | Set `granted_at` to `now`, set `lease_until` again, dispatch the attempt, and reply `true` |
+| `granted`, with `granted_at` in the future | Set `granted_at` to `now`, dispatch the attempt, and reply `true` |
 | `granted` with a `deadline` | Reply `true`. An executor is about to look after the job |
 | `running` | Set `woken` and reply `true`. The executor may be about to report that it waits |
 | Anything else | Reply `false` |
@@ -270,17 +272,23 @@ The timer handles all rows whose `wake_at` has passed, at most 1,000 per transac
 |---|---|
 | Task `blocked` | [Resolve](#resolve) |
 | Task `granted`, before `granted_at` | Set `wake_at` to `granted_at` |
-| Task `granted` with a `deadline`, `deadline` reached | The same as for a `running` task |
-| Task `granted` with a `deadline`, `lease_until` reached | The slot is released as `unused`, and `Undispatch` is returned. The attempt becomes `lost`, and retry or fail runs with `interrupted` |
-| Task `granted`, before `lease_until` | `Dispatch` again and set `wake_at` to the next time in `DISPATCH_REPEATS`, or to `lease_until` after the last one |
+| Task `granted` with a `deadline`, `deadline` reached | The same as for a `running` task, and `Undispatch` is returned |
+| Task `granted`, before `lease_until` | `Dispatch` again and set `wake_at` to the next time in `DISPATCH_REPEATS`. After the last one, set it to `lease_until`, or to `now + START_WINDOW` if the attempt has a `deadline` |
 | Task `granted`, `lease_until` reached | The slot is released as `unused`, `Undispatch` is returned, the attempt is deleted, and the task becomes ready. No try is counted |
 | Task `running`, before `lease_until` | Set `wake_at` to `lease_until` |
 | Task `running`, `lease_until` reached | The attempt becomes `lost`. The slot is released and retry or fail runs, both with `timeout` if `deadline` has been reached, and with `lost` otherwise |
+| The same, but `lease_until` was more than `LATE_TIMER` ago | [The engine was away](#after-an-interruption). Before the `deadline`, set `lease_until = min(now + lease, deadline)` and `wake_at = lease_until`. After it, the attempt ends as above, but with `interrupted` |
 | Task `retry_wait` | The task becomes ready |
 | Slot of a superseded attempt | Release it as `lost` |
 | `pool_link` | [Report](#build-a-report) |
 | `feed_wake_at` of the graph | `PushEvents`; see [Event feed](#event-feed) |
 | Graph `settled` or `canceled`, all events acknowledged, `settled_at + retain_ms` reached | The same as [Delete](#cancel-and-delete) |
+
+#### After an interruption
+
+The timer runs within a second after a lease has ended. If it comes much later, the engine or its database was away, so the executors could not send heartbeats or reports either. Nobody knows then which of them have stopped. Ending all attempts as `lost` would cost every running task a try, and tasks on their last try would fail although their executors are about to report a success.
+
+The core therefore gives such an attempt one more lease. An executor that has finished reports its outcome in this time, one that has stopped its work reports `interrupted`, and an attempt without an executor is lost when the new lease ends on time. The lease still never ends after the `deadline`, so the slot is not used longer than the pool expects.
 
 ### Cancel and delete
 
@@ -341,9 +349,11 @@ The pool's state determines how many slots may be handed out. `used` is the numb
 
 Then, for each class from 0 to 9:
 
-1. Compute the number of slots that must stay free: the sum of `max(0, reserved − used in that class)` across all more urgent classes. For the first trial of a `probing` pool, this number is 0.
-2. While more slots are free than must stay free, choose a graph. A graph qualifies if its waiting tasks in this class outnumber its open offers in this class, and if its owner has fewer than `max_per_owner` slots, whether offered or held, in all classes and graphs together. Take the owner with the lowest `turn`, then the graph with the lowest incarnation, which is the oldest one, then the lowest graph ID in byte order.
+1. Compute the number of slots that must stay free: the sum of `max(0, floor(reserved × working / capacity) − used in that class)` across all more urgent classes. A pool that was throttled keeps its reserved slots in proportion, so at least one slot stays open to every class. For the first trial of a `probing` pool, this number is 0.
+2. While more slots are free than must stay free, choose a graph. A graph qualifies if its waiting tasks in this class outnumber its open offers in this class, if its owner has fewer than `max_per_owner` slots, whether offered or held, in all classes and graphs together, and if none of its offers is older than `OFFER_AGE`. Take the owner with the lowest `turn`, then the graph with the lowest incarnation, which is the oldest one, then the lowest graph ID in byte order.
 3. Create a slot numbered `next_slot` with `offered = 1`, `wake_at = now + OFFER_REPEAT`, and `expires_at = now + START_WINDOW + max_attempt_ms + SLOT_MARGIN`. Set the owner's `turn` to `next_turn`, and increment `next_slot` and `next_turn`.
+
+A graph confirms an offer within seconds. If it does not do so while it could still accept the offer, it cannot run its transactions, for example because its database fails. Each offer to it blocks a slot until `expires_at`, so without this rule such a graph would collect the slots of the pool one after the other. The repeated grants tell when it answers again: it returns the old offers as `unused`, and then it can get new ones.
 
 `owner_turn` has one row per owner with waiting tasks. A newly waiting owner gets `next_turn`, placing it at the end of the line, and its row is deleted once it has no tasks waiting. New owners can therefore never delay an owner that is already waiting. An owner that has reached `max_per_owner` keeps its `turn` while it is passed over, so it is among the first to get a slot once it may have one again.
 
@@ -365,7 +375,7 @@ While a pool is `stopped`, outcomes do not change its state.
 
 ### Probing
 
-A pool that was `tripped` tests the service with a few attempts before it grants all slots again. While it is `probing`, slots numbered `epoch_slot` or higher are its trials.
+A pool that was `tripped` tests the service with a few attempts before it grants all slots again. While it is `probing`, slots numbered `epoch_slot` or higher are its trials, except for offers older than `OFFER_AGE`, which nobody will accept.
 
 | Trials | How many may be added |
 |---|---|
