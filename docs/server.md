@@ -154,7 +154,7 @@ A client that is gone must not hold a place forever:
 
 - The headers of a request have to arrive within 30 seconds after its first byte. Otherwise the server closes the connection. A connection without a request may stay open.
 - A body can be slow, but it has to make progress: at most 30 seconds may pass without new data, and after the first 30 seconds, at least 1 KiB per second has to arrive on average. Otherwise the answer is 408 with code `request_timeout`.
-- All large bodies together can use 256 MiB. The first 128 KiB of each body do not count, so heartbeats, results, and small graphs never wait for large submissions. A body that waits for memory for 5 seconds is refused with 503.
+- All large bodies together can use 256 MiB. The first 128 KiB of each body do not count, so heartbeats, results, and small graphs never wait for large submissions. A larger body takes all of its memory at once, or 8 MiB if it has no `Content-Length`. If it waits for that longer than 5 seconds, it is refused with 503.
 
 A request that exceeds `limits.requests` or waits more than 5 seconds for a database connection receives 503 with code `overloaded` and `Retry-After: 1`. When `limits.waiting_requests` is reached, further `claim` and `events` requests return immediately, as if `wait_ms` were 0. The SDK then pauses for up to 5 seconds between its requests.
 

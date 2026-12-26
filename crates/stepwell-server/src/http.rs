@@ -157,7 +157,8 @@ fn overloaded() -> ApiError {
     )
 }
 
-/// Reads a body. The permit belongs to its memory.
+/// Reads a body. The permit belongs to its memory. A large body takes all of it at once. Otherwise,
+/// many of them could each hold a part of the memory, and none of them would end.
 async fn read_body<'a>(
     headers: &HeaderMap,
     body: Body,
@@ -184,10 +185,12 @@ async fn read_body<'a>(
     if length.is_some_and(|length| length > MAX_BODY) {
         return Err(too_large());
     }
+    let large = length.unwrap_or(MAX_BODY).saturating_sub(SMALL);
+    let large = u32::try_from(large.div_ceil(1_024)).unwrap_or(u32::MAX);
+    let mut held = memory.try_acquire_many(0).map_err(|_| overloaded())?;
     let mut bytes = Vec::with_capacity(length.unwrap_or(0));
     let mut parts = body.into_data_stream();
     let started = tokio::time::Instant::now();
-    let mut held = memory.try_acquire_many(0).map_err(|_| overloaded())?;
     loop {
         // Slow connections are fine, but a client that is gone must not hold its place.
         let seconds = u64::try_from(bytes.len() / BODY_RATE).unwrap_or(0);
@@ -204,14 +207,9 @@ async fn read_body<'a>(
         if bytes.len() + part.len() > MAX_BODY {
             return Err(too_large());
         }
-        let needed = (bytes.len() + part.len())
-            .saturating_sub(SMALL)
-            .div_ceil(1_024);
-        let missing = needed.saturating_sub(held.num_permits());
-        if missing > 0 {
-            let missing = u32::try_from(missing).unwrap_or(u32::MAX);
-            let more = tokio::time::timeout(MEMORY_WAIT, memory.acquire_many(missing)).await;
-            held.merge(more.ok().and_then(Result::ok).ok_or_else(overloaded)?);
+        if held.num_permits() == 0 && bytes.len() + part.len() > SMALL {
+            let all = tokio::time::timeout(MEMORY_WAIT, memory.acquire_many(large)).await;
+            held.merge(all.ok().and_then(Result::ok).ok_or_else(overloaded)?);
         }
         bytes.extend_from_slice(&part);
     }
@@ -513,35 +511,42 @@ mod tests {
             .map_err(|error| error.code)
     }
 
+    /// Reads a body of this many KiB, with a header that says so. It takes a second.
+    async fn read_large(kibibytes: usize, memory: &Semaphore) -> Result<(usize, usize), ErrorCode> {
+        let json = HeaderValue::from_static("application/json");
+        let length = HeaderValue::from(kibibytes * 1_024);
+        let headers = [
+            (header::CONTENT_TYPE, json),
+            (header::CONTENT_LENGTH, length),
+        ];
+        let body = slow(4, kibibytes * 256, Duration::from_millis(250));
+        let result = read_body(&HeaderMap::from_iter(headers), body, memory).await;
+        let (bytes, held) = result.map_err(|error| error.code)?;
+        Ok((bytes.len(), held.num_permits()))
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn large_bodies_share_their_memory() {
-        let headers = [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        )];
-        let headers = HeaderMap::from_iter(headers);
-        let memory = Semaphore::new(1_024);
-        let read = async |parts| {
-            let body = slow(parts, 1_024, Duration::ZERO);
-            let result = read_body(&headers, body, &memory).await;
-            result.map_err(|error| error.code)
-        };
-        let (_, first) = read(1_000).await.unwrap();
-        assert_eq!(first.num_permits(), 1_000 - 128);
+    async fn large_bodies_wait_for_each_other_and_small_ones_do_not() {
+        let memory = Semaphore::new(2_048);
         let started = tokio::time::Instant::now();
-        assert_eq!(read(1_000).await.unwrap_err(), ErrorCode::Overloaded);
-        assert_eq!(started.elapsed(), MEMORY_WAIT);
-        // Nothing is left of the refused one, and small bodies do not wait.
-        assert_eq!(memory.available_permits(), 128 + 24);
-        let (small, held) = read(128).await.unwrap();
-        assert_eq!((small.len(), held.num_permits()), (SMALL, 0));
-        // The next large one gets the memory of the first one.
-        let (second, ()) = tokio::join!(read(1_000), async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            drop(first);
+        // Two of them fit at the same time, and each group takes a second.
+        let all = [(); 8].map(|()| read_large(1_024, &memory));
+        let (all, small) = tokio::join!(futures_util::future::join_all(all), async {
+            let small = read_large(128, &memory).await;
+            (small, started.elapsed().as_secs())
         });
-        assert_eq!(second.unwrap().0.len(), 1_024_000);
-        assert_eq!(memory.available_permits(), 1_024);
+        let expected = Ok((1_024 * 1_024, 1_024 - 128));
+        assert!(all.iter().all(|read| *read == expected), "{all:?}");
+        // The first quarter of each body is read before it needs the memory.
+        assert_eq!(started.elapsed().as_millis(), 4 * 1_000 + 250);
+        assert_eq!(small, (Ok((SMALL, 0)), 1));
+        assert_eq!(memory.available_permits(), 2_048);
+        // Nobody waits longer than a few seconds.
+        let _held = memory.acquire_many(2_000).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let refused = read_large(1_024, &memory).await;
+        assert_eq!(refused, Err(ErrorCode::Overloaded));
+        assert_eq!(started.elapsed(), MEMORY_WAIT);
     }
 
     #[tokio::test(start_paused = true)]
