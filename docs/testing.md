@@ -109,7 +109,7 @@ The tests in `crates/stepwell-server/tests` start the real executable and use it
 
 The graph must settle, the application must have received every finished generation of each task as one event, and concurrent attempts must never exceed the capacity of a pool.
 
-Other tests cover restoring a backup with `recover`, changing the configuration while the server runs, an attempt that its executor loses, and the shutdown sequence.
+Unit tests of the server cover events that arrive before their unit is restored. Other tests cover restoring a backup with `recover`, changing the configuration while the server runs, an attempt that its executor loses, and the shutdown sequence.
 
 ### On Cloudflare
 

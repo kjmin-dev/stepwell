@@ -106,11 +106,21 @@ pools/<first two digits>/<SHA-256 of "namespace|pool">.db
 ```
 
 - The server holds an exclusive lock on `stepwell.lock` while it runs. A second server on the same directory exits with an error.
-- Transactions run on blocking threads, at most 64 at the same time. A database is closed after 60 seconds without an event. At most 512 databases are open at a time. If more are needed, the server closes the one that has been idle the longest.
+- Transactions run on blocking threads, at most 64 at the same time. A database is closed after 60 seconds without an event. At most `limits.open_databases` are open at a time. If more are needed, the server closes the one that has been idle the longest, which costs about as much as a transaction. The limit should therefore be higher than the number of graphs and pools that are active at the same time. An open database uses about 0.4 MB of memory, and up to 1 MB more if the graph is large.
+- Every open database needs two files. The server raises its own limit for open files as far as the system allows, up to 65,536, and uses at most a quarter of it for the number of databases. It logs a warning if that is less than the setting.
 - Changes to the catalog are collected and written by one thread. A submission is confirmed only after the graph is in the catalog.
-- Timers are kept in memory, ordered by time. At startup, the server reads the timers of every unit in the catalog, 50 units at a time. The sweep is the same as on Cloudflare.
+- Timers are kept in memory, ordered by time. The sweep is the same as on Cloudflare. It starts when all units are [restored](#after-a-start).
 - Time never goes backwards. If the system clock is set back, the time of the server continues at half the speed until the system clock has caught up. Leases and timers last up to twice as long during that time, which is safe.
-- Attempts waiting for an executor are kept in memory for each route, ordered by class and age. They are lost when the server stops. At startup, the server therefore offers all granted attempts again and repeats pushes that were interrupted, before it accepts requests.
+- Attempts waiting for an executor are kept in memory for each route, ordered by class and age. They are lost when the server stops, and offered again [after the next start](#after-a-start).
+- A request that waits for events reads the graph again only when the server announces a change. It announces every commit that appends an event or makes the graph disappear, right after the commit, and every transaction with an unknown outcome. The request starts to listen before it reads, so it cannot miss anything.
+
+#### After a start
+
+Timers, offers, and the knowledge of which pushes are on their way exist only in memory. The server reads the list of all units, accepts requests, and restores the units in the background, 16 at a time and in the order of their next check, so those with work come first. To restore a unit, it reads the next timer, offers all granted attempts again, and treats a push that was interrupted as failed, so it is repeated soon.
+
+Only the task that handles the events of a unit restores it, always before the first event. An early request to a graph therefore restores that graph at once. Since no transaction of the unit can run in between, an old timer never replaces a newer one, and an attempt that was started or withdrawn after the start is never offered again. Executors that ask before an attempt is offered wait for it as usual.
+
+If a unit cannot be read, the server logs the error and tries again after one minute, or before the next event of that unit.
 
 ### With a shared database
 

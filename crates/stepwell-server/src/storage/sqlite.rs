@@ -71,9 +71,19 @@ pub struct Woken {
     pub push: Option<Millis>,
 }
 
+impl Woken {
+    /// Whether the database will probably be needed soon.
+    fn is_busy(&self) -> bool {
+        let is_due_soon = self.wake_at.is_some_and(|at| at < now() + IDLE);
+        is_due_soon || self.push.is_some() || !self.offers.is_empty()
+    }
+}
+
 /// The data directory.
 pub struct Files {
     directory: PathBuf,
+    /// Databases that stay open at the same time.
+    most_open: usize,
     open: Mutex<HashMap<UnitId, Arc<Open>>>,
     permits: Semaphore,
     catalog: Mutex<Connection>,
@@ -372,6 +382,7 @@ impl Files {
     /// What a unit has to do after a restart, or nothing if it has no rows.
     pub async fn wake(self: &Arc<Self>, id: UnitId) -> Result<Option<Woken>> {
         self.blocking(move |files| {
+            let was_open = lock(&files.open).contains_key(&id);
             let woken = files.with(&id, false, |database| {
                 if identity(database, id.kind)?.is_none() {
                     return Ok(None);
@@ -389,7 +400,11 @@ impl Files {
                     },
                 }))
             })?;
-            Ok(woken.flatten())
+            let woken = woken.flatten();
+            if !was_open && !woken.as_ref().is_some_and(Woken::is_busy) {
+                files.close_now(&id);
+            }
+            Ok(woken)
         })
         .await
     }
@@ -538,18 +553,17 @@ impl Files {
         .await
     }
 
-    /// All units.
+    /// All units, in the order of their next check.
     pub async fn all(self: &Arc<Self>) -> Result<Vec<UnitId>> {
         self.catalog(|db| Ok(catalog::all(db)?)).await
     }
 
     /// All pools.
     pub async fn all_pools(self: &Arc<Self>) -> Result<Vec<UnitId>> {
-        let units = self.all().await?;
-        Ok(units
-            .into_iter()
-            .filter(|unit| unit.kind == UnitKind::Pool)
-            .collect())
+        let mut units = self.all().await?;
+        units.retain(|unit| unit.kind == UnitKind::Pool);
+        units.sort_unstable();
+        Ok(units)
     }
 
     /// Graphs of a namespace after the given ID.
