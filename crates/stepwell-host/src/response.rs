@@ -2,7 +2,6 @@
 
 use serde::Serialize;
 use stepwell_core::Name;
-use stepwell_core::constants::HEARTBEAT;
 use stepwell_core::graph::{Code, DepRow, Event, Reject, Reply};
 use stepwell_core::message::GraphRef;
 use stepwell_core::model::{
@@ -109,7 +108,7 @@ pub fn reply(graph: &Name, event: &EventKind, reply: Reply) -> Result<Response, 
                 tries: started.tries,
                 max_tries: started.max_tries,
                 lease_ms: started.lease.lease_ms,
-                heartbeat_ms: HEARTBEAT,
+                heartbeat_ms: started.heartbeat_ms,
                 remaining_ms: started.lease.remaining_ms,
             },
         ),

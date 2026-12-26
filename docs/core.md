@@ -75,8 +75,8 @@ These values are part of the engine and cannot be configured.
 |---|---|---|
 | `START_WINDOW` | 5 min | Time for an executor to start a granted attempt |
 | `DISPATCH_REPEATS` | 30 s, 90 s, 210 s after the grant | Repeating the dispatch of an attempt that has not started |
-| `LEASE` | 60 s | Time without a heartbeat after which a started attempt is lost |
-| `HEARTBEAT` | 20 s | Interval that executors are told to use |
+| `lease` | 60 s, or 180 s if `max_attempt_ms` is above 5 min | Time without a heartbeat after which a started attempt is lost |
+| `heartbeat` | 20 s, or 60 s if `max_attempt_ms` is above 5 min | Interval that executors are told to use |
 | `REPORT_REPEAT` | 10 s | Repeating a report that the pool has not confirmed |
 | `REPORT_DELAY` | 10 s | Maximum delay for a report that only confirms accepted slots |
 | `OFFER_REPEAT` | 30 s | Repeating a grant that the graph has not confirmed |
@@ -87,7 +87,9 @@ These values are part of the engine and cannot be configured.
 | `FOLLOW_UP_ROWS` | 1,000 | Changed rows after which follow-ups move to the next transaction |
 | `PUSH_TIMEOUT` | 60 s | Repeating an unanswered push of events |
 
-The margins cover delayed messages and clock skew. A slot is safe as long as the clocks of two units differ by less than one minute.
+`lease` and `heartbeat` depend on the `max_attempt_ms` that the attempt was granted with, so a later change of the pool does not affect it. Long attempts have a longer lease because every heartbeat costs a request, and a [queue consumer on Cloudflare](cloudflare.md#calls-of-a-consumer) can make only a few of them. An attempt never needs more than 15 heartbeats in the 15 minutes that such a consumer may run. The price is that the engine notices later when the executor of a long attempt has disappeared, and that the executor learns later that its attempt was superseded.
+
+The margins cover delayed messages and clock skew. A slot is safe as long as the clocks of two units differ by less than one minute. The length of the lease does not matter for this, because a lease never ends after the `deadline` of its attempt. A graph accepts a slot only if `START_WINDOW`, `max_attempt_ms`, and `ACCEPT_MARGIN` fit into the time before the slot expires, so the last possible deadline is `ACCEPT_MARGIN` earlier than the moment at which the pool reuses the slot.
 
 ## Graph
 
@@ -198,12 +200,12 @@ The host verifies the [run token](#run-tokens) before creating any of these even
 
 | Attempt | Result |
 |---|---|
-| `granted`, before `lease_until` | The attempt and the task become `running`. Store `executor` and `started_at`, set `deadline = now + max_attempt_ms` and `lease_until = min(now + LEASE, deadline)`, set the task's `wake_at` to `lease_until`, increase `attempts`, and return `Undispatch` |
+| `granted`, before `lease_until` | The attempt and the task become `running`. Store `executor` and `started_at`, set `deadline = now + max_attempt_ms` and `lease_until = min(now + lease, deadline)`, set the task's `wake_at` to `lease_until`, increase `attempts`, and return `Undispatch` |
 | `running` with the same executor, before `lease_until` | Nothing changes. The reply is the same, with the remaining times |
 | `running` with another executor | `already_started` |
 | Anything else | `attempt_over` |
 
-**Heartbeat:** if the attempt is `running`, belongs to this executor, and has not reached `lease_until`, set `lease_until = min(now + LEASE, deadline)` and the task's `wake_at` to the same time. Otherwise, reply `attempt_over`. A superseded attempt gets this reply, which is how executors learn to stop.
+**Heartbeat:** if the attempt is `running`, belongs to this executor, and has not reached `lease_until`, set `lease_until = min(now + lease, deadline)` and the task's `wake_at` to the same time. Otherwise, reply `attempt_over`. A superseded attempt gets this reply, which is how executors learn to stop.
 
 **Reading inputs** changes nothing, so it is a query and not an event. It needs the same token and the same `executor` as `Complete`. If the attempt is `running`, return one page of the task's dependencies in key order, with their states, results, and errors. Otherwise, reply `attempt_over`. Dependencies cannot change while the attempt is running, because any amendment that affects them also supersedes the attempt.
 

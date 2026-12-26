@@ -208,7 +208,7 @@ Within a graph, ready tasks of the same class receive slots in submission order.
 Each granted attempt is governed by two time limits:
 
 - **Before start:** an executor has five minutes to pick up and start the attempt. If the initial dispatch message is lost, the engine resends it after 30 seconds and then at increasing intervals.
-- **After start:** the attempt holds a 60-second lease extended by heartbeats, up to a hard cap of `max_attempt_ms` from the pool's configuration.
+- **After start:** the attempt holds a lease extended by heartbeats, up to a hard cap of `max_attempt_ms` from the pool's configuration. The lease lasts 60 seconds, or three minutes if `max_attempt_ms` is above five minutes. A longer lease needs fewer heartbeats and survives longer outages, but the loss of an executor is noticed later, which matters less when the work itself takes long.
 
 The graph releases the slot when the attempt reports an outcome, fails to start within five minutes, or lets its lease expire (because the executor must have stopped by then). If the graph never answers, the pool reclaims the slot two minutes after the sum of both limits. A graph that receives a grant too late to finish within this time returns the slot unused.
 
@@ -256,7 +256,7 @@ Three Cloudflare platform behaviors shape the Cloudflare host:
 
 - A Durable Object supports [one alarm](https://developers.cloudflare.com/durable-objects/api/alarms/) at a time. Alarms run at least once and retry at most six times after an uncaught exception, so the alarm handler catches errors internally and always schedules the next alarm.
 - Cloudflare Queues deliver messages [at least once](https://developers.cloudflare.com/queues/reference/delivery-guarantees/), which rules 3 and 4 already assume.
-- A Queue consumer invocation has a [15-minute limit](https://developers.cloudflare.com/queues/platform/limits/). Executors whose tasks take longer hand the work off to a separate service that sends heartbeats and reports completion directly to the engine.
+- A Queue consumer invocation has a [15-minute limit](https://developers.cloudflare.com/queues/platform/limits/) and can make [32 calls to other Workers](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/#limits). Heartbeats are rare enough for this, and the SDK shares the calls out between the messages of a batch. Longer tasks need [another kind of executor](cloudflare.md#long-tasks).
 
 ## Upgrades
 

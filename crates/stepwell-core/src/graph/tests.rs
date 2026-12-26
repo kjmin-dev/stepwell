@@ -1,13 +1,16 @@
 //! Tests of single transitions, named after the rows of the tables in `docs/core.md`.
 
 use super::*;
-use crate::constants::{LEASE, START_WINDOW};
+use crate::constants::{ACCEPT_MARGIN, SHORT_ATTEMPT, SLOT_MARGIN, START_WINDOW, heartbeat, lease};
 use crate::memory::{Committed, Data, GraphData, transact};
 use crate::message::{Grant, GraphRef, Offer};
 use crate::model::{AttemptState, Condition, GraphState, Outcome, TaskState};
 use crate::{Context, Millis, Name, UnitId};
 
 const NOW: Millis = 1_000_000_000_000;
+/// Longest time of an attempt.
+const LIMIT: Millis = 600_000;
+const LEASE: Millis = lease(LIMIT);
 
 fn name(text: &str) -> Name {
     Name::new(text).unwrap()
@@ -18,6 +21,7 @@ struct Bench {
     data: GraphData,
     now: Millis,
     slot: i64,
+    limit: Millis,
 }
 
 fn spec(key: &str, after: &[(&str, Condition)]) -> TaskSpec {
@@ -77,6 +81,7 @@ impl Bench {
             data: GraphData::default(),
             now: NOW,
             slot: 0,
+            limit: LIMIT,
         };
         let reply = bench.reply(Event::Submit(submission(tasks)));
         assert!(
@@ -125,11 +130,11 @@ impl Bench {
             pool: name("p"),
             acked_seq: 0,
             route: name("r"),
-            max_attempt_ms: 600_000,
+            max_attempt_ms: self.limit,
             offers: vec![Offer {
                 slot,
                 class: 2,
-                expires_at: self.now + 1_020_000,
+                expires_at: self.now + START_WINDOW + self.limit + SLOT_MARGIN,
             }],
         })
     }
@@ -231,6 +236,7 @@ fn an_invalid_graph_leaves_no_rows() {
         data: GraphData::default(),
         now: NOW,
         slot: 0,
+        limit: LIMIT,
     };
     let settled = Condition::Settled;
     for tasks in [
@@ -529,6 +535,76 @@ fn heartbeats_extend_the_lease_up_to_the_deadline() {
         bench.code(Event::Heartbeat(caller("a", attempt))),
         Code::AttemptOver
     );
+}
+
+#[test]
+fn a_long_attempt_has_a_longer_lease() {
+    for (limit, expected, interval) in [
+        (30_000, 30_000, 20_000),
+        (SHORT_ATTEMPT, 60_000, 20_000),
+        (SHORT_ATTEMPT + 1, 180_000, 60_000),
+        (24 * 3_600_000, 180_000, 60_000),
+    ] {
+        let mut bench = Bench::new(vec![spec("a", &[])]);
+        bench.limit = limit;
+        let attempt = bench.grant();
+        // A repeated start gets the same interval.
+        for passed in [0, 1_000] {
+            bench.now = NOW + passed;
+            let Reply::Started(started) = bench.reply(Event::Start(caller("a", attempt))) else {
+                panic!("the attempt was not started")
+            };
+            assert_eq!(started.heartbeat_ms, interval);
+            assert_eq!(started.lease.lease_ms, expected - passed);
+        }
+        bench.now = NOW + 20_000;
+        let Reply::Extended(lease) = bench.reply(Event::Heartbeat(caller("a", attempt))) else {
+            panic!("the lease was not extended")
+        };
+        assert_eq!(lease.lease_ms, expected.min(limit - 20_000));
+        bench.now += lease.lease_ms - 1;
+        bench.run(Event::Timer);
+        assert_eq!(bench.attempt("a", attempt), AttemptState::Running);
+        bench.now += 1;
+        bench.run(Event::Timer);
+        assert_eq!(bench.attempt("a", attempt), AttemptState::Lost);
+    }
+}
+
+#[test]
+fn a_lease_ends_before_the_pool_reuses_the_slot() {
+    for limit in [1_000, SHORT_ATTEMPT, SHORT_ATTEMPT + 1, 24 * 3_600_000] {
+        let mut bench = Bench::new(vec![spec("a", &[])]);
+        bench.limit = limit;
+        // The last moments at which the slot is accepted and the attempt is started.
+        let offer = bench.offer(1);
+        let expires_at = NOW + START_WINDOW + limit + SLOT_MARGIN;
+        bench.now += ACCEPT_MARGIN;
+        bench.run(offer);
+        bench.now += START_WINDOW - 1;
+        let mut reply = bench.reply(Event::Start(caller("a", 1)));
+        let mut end = 0;
+        while let Reply::Started(Started { lease: next, .. }) | Reply::Extended(next) = reply {
+            end = bench.now + next.lease_ms;
+            assert!(end + SLOT_MARGIN - ACCEPT_MARGIN <= expires_at + 1);
+            bench.now = end - next.lease_ms.min(1);
+            if next.lease_ms <= 1 {
+                break;
+            }
+            reply = bench.reply(Event::Heartbeat(caller("a", 1)));
+        }
+        assert_eq!(end, NOW + ACCEPT_MARGIN + START_WINDOW - 1 + limit);
+    }
+}
+
+#[test]
+fn two_heartbeats_can_get_lost() {
+    for limit in [SHORT_ATTEMPT, SHORT_ATTEMPT + 1] {
+        assert!(3 * heartbeat(limit) <= lease(limit));
+        // A consumer of a queue runs for 15 minutes and has 32 calls.
+        let longest = limit.max(15 * 60_000 * i64::from(limit > SHORT_ATTEMPT));
+        assert_eq!(longest / heartbeat(limit), 15);
+    }
 }
 
 #[test]

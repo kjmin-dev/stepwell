@@ -498,6 +498,8 @@ pub struct Started {
     pub max_tries: u32,
     /// The lease.
     pub lease: Lease,
+    /// Interval for heartbeats.
+    pub heartbeat_ms: Millis,
 }
 
 /// How long an executor may continue.

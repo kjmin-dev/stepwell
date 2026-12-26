@@ -323,6 +323,16 @@ pub struct AttemptRow {
     pub error_class: Option<Outcome>,
 }
 
+impl AttemptRow {
+    /// How long the attempt may run in total, or 0 if it was not started.
+    pub fn limit(&self) -> Millis {
+        match (self.started_at, self.deadline) {
+            (Some(start), Some(end)) => end - start,
+            _ => 0,
+        }
+    }
+}
+
 /// A slot as the graph sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphSlotRow {

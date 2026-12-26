@@ -190,7 +190,8 @@ async fn canceling_a_graph_stops_its_handlers() {
         assert_eq!(engine.state("g", "t"), Some(TaskState::Running));
         assert_eq!(client.task("g", "t").await.unwrap().attempts, 1);
         client.cancel("g").await.unwrap();
-        engine.advance(Duration::from_secs(20));
+        // The next heartbeat tells the executor. Long attempts send one every minute.
+        engine.advance(Duration::from_secs(60));
     };
     tokio::join!(engine.run_until_settled(&executor), test);
     assert_eq!(canceled.load(Ordering::Relaxed), 1);
@@ -320,7 +321,7 @@ async fn a_handler_can_ask_whether_its_attempt_is_over() {
             tokio::task::yield_now().await;
         }
         client.cancel("g").await.unwrap();
-        for _ in 0..50 {
+        for _ in 0..130 {
             engine.advance(Duration::from_millis(500));
             tokio::task::yield_now().await;
         }

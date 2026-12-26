@@ -85,6 +85,12 @@ pub(crate) fn graph(memory: &Memory, unit: &UnitId) -> Result<(), String> {
         if slot.is_none_or(|slot| slot.released_seq.is_some()) {
             return Err(format!("{key} is {state} without a slot"));
         }
+        if attempt
+            .deadline
+            .is_some_and(|end| attempt.lease_until > end)
+        {
+            return Err(format!("the lease of {key} is longer than its attempt"));
+        }
         users.insert((attempt.pool_id.clone(), attempt.slot_no));
     }
     if open != graph.open_tasks {

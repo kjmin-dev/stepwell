@@ -1,4 +1,4 @@
 {
-  "lease_ms": 60000,
-  "remaining_ms": 580000
+  "lease_ms": 180000,
+  "remaining_ms": 540000
 }

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use stepwell_core::Name;
 use stepwell_core::graph::{
-    Caller, Code, Dispatch, Event, Lease, Reject, Reply, Report, admit_inputs,
+    Caller, Code, Dispatch, Event, Reject, Reply, Report, Started, admit_inputs,
 };
 use stepwell_core::hash::Hash;
 use stepwell_core::model::{Outcome, TaskState};
@@ -39,6 +39,7 @@ struct Execution {
     pool: Name,
     lease_end: i64,
     end: i64,
+    heartbeat: i64,
     output: Option<String>,
     report: Option<Report>,
     reported: u32,
@@ -114,6 +115,7 @@ impl World<'_> {
                 asked: 0,
                 lease_end: 0,
                 end: 0,
+                heartbeat: 0,
                 output: None,
                 report: None,
                 reported: 0,
@@ -149,7 +151,7 @@ impl World<'_> {
             return;
         };
         match reply {
-            Reply::Started(started) => self.begin(id, sent, started.lease),
+            Reply::Started(started) => self.begin(id, sent, &started),
             Reply::Extended(lease) => {
                 if execution.phase == Phase::Working {
                     // Answers can overtake each other.
@@ -190,8 +192,8 @@ impl World<'_> {
         }
     }
 
-    fn begin(&mut self, id: usize, sent: i64, lease: Lease) {
-        let now = self.now;
+    fn begin(&mut self, id: usize, sent: i64, started: &Started) {
+        let (now, lease) = (self.now, started.lease);
         let Some(execution) = self.executors.all.get_mut(&id) else {
             return;
         };
@@ -210,6 +212,7 @@ impl World<'_> {
         }
         execution.lease_end = sent + lease.lease_ms;
         execution.end = sent + lease.remaining_ms;
+        execution.heartbeat = started.heartbeat_ms;
         if now >= execution.lease_end.min(execution.end) {
             return self.stop(id, Phase::Stopped);
         }
@@ -255,7 +258,12 @@ impl World<'_> {
             ));
         }
         self.after(lease_end - now, Action::Executor(id, Tick::Guard));
-        self.after(20_000, Action::Executor(id, Tick::Heartbeat));
+        self.after(started.heartbeat_ms, Action::Executor(id, Tick::Heartbeat));
+        self.count(if started.heartbeat_ms > 20_000 {
+            "lease: long"
+        } else {
+            "lease: short"
+        });
         if self.strikes(self.config.faults.death) {
             let delay = self.rng.millis(50_000);
             return self.after(delay, Action::Executor(id, Tick::Die));
@@ -293,8 +301,9 @@ impl World<'_> {
             }
             Tick::Heartbeat if working => {
                 let event = Event::Heartbeat(execution.caller.clone());
+                let pause = execution.heartbeat;
                 self.call(id, event);
-                self.after(20_000, Action::Executor(id, Tick::Heartbeat));
+                self.after(pause, Action::Executor(id, Tick::Heartbeat));
             }
             Tick::Die if working => {
                 self.count("fault: executor died");

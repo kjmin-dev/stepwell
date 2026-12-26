@@ -16,6 +16,7 @@ const errors = [
   ["reuse a result without comparing hashes", `${graph}/machine.rs`, "if hash == inputs => {", "if hash == inputs || true => {"],
   ["keep result_hash after a rerun", `${graph}/amend.rs`, "if forget {", "if false && forget {"],
   ["accept a result of an older generation", `${graph}/attempt.rs`, "let same_generation = attempt.generation == task.generation;", "let same_generation = true;"],
+  ["extend a lease beyond the deadline", `${graph}/attempt.rs`, "row.lease_until = end.min(now + lease(row.limit()));", "row.lease_until = end.max(now + lease(row.limit()));"],
   ["count generations from 1 for each task", `${graph}/amend.rs`, "task.generation = revision;", "let _ = revision; task.generation += 1;"],
   ["accept a grant of any age", `${graph}/attempt.rs`, "if active && in_time {", "if active || in_time {"],
   ["ignore the incarnation in the pool", pool, "Some(known) if known.incarnation > sender => return,", ""],
