@@ -1,0 +1,43 @@
+# Databases for the storage tests and the end-to-end tests:
+#
+#   docker compose -f scripts/databases.yaml up -d --wait
+#   export STEPWELL_TEST_DATABASES="$(cat scripts/databases.txt)"
+#
+# The data stays in memory. The servers must not be reachable from other computers.
+name: stepwell-tests
+
+x-postgres: &postgres
+  environment: { POSTGRES_HOST_AUTH_METHOD: trust }
+  command: ["-c", "max_connections=300"]
+  tmpfs: ["/var/lib/postgresql"]
+  healthcheck:
+    test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+    interval: 1s
+    retries: 60
+
+x-mysql: &mysql
+  environment: { MYSQL_ALLOW_EMPTY_PASSWORD: "yes", MYSQL_ROOT_HOST: "%" }
+  command: ["--max-connections=300"]
+  tmpfs: ["/var/lib/mysql"]
+  healthcheck:
+    test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--protocol=tcp"]
+    interval: 1s
+    retries: 120
+
+services:
+  postgres-18:
+    <<: *postgres
+    image: postgres:18
+    ports: ["127.0.0.1:5518:5432"]
+  postgres-19:
+    <<: *postgres
+    image: postgres:19
+    ports: ["127.0.0.1:5519:5432"]
+  mysql-9:
+    <<: *mysql
+    image: mysql:9.7
+    ports: ["127.0.0.1:3397:3306"]
+  mysql-26:
+    <<: *mysql
+    image: mysql:26.10
+    ports: ["127.0.0.1:3326:3306"]
