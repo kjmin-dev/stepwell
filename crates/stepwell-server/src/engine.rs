@@ -27,6 +27,9 @@ use crate::storage::{Machine, Storage, StorageError, now};
 const MAX_BATCH: usize = 256;
 /// Time after which a unit is woken if its transaction has failed.
 const RETRY: Millis = 1_000;
+/// Delays in milliseconds after which events are handled again if their transaction has failed and
+/// nobody waits for the answer. Afterwards, the core repeats them itself.
+const AGAIN: [u64; 4] = [250, 1_000, 4_000, 15_000];
 /// Units that the sweep wakes at once.
 const SWEEP: u32 = 500;
 /// Units that are restored at the same time after a start, while requests are processed.
@@ -75,6 +78,8 @@ impl<U: Handled> Drop for Handling<U> {
 struct Item<U: Unit> {
     event: U::Event,
     answer: Option<Answer<U>>,
+    /// Failed transactions with this event.
+    tries: usize,
 }
 
 /// Events that wait for the transaction of their unit. A unit is in the map while a task handles
@@ -129,6 +134,9 @@ pub struct Engine {
     /// Lets the next transaction panic.
     #[cfg(test)]
     panics: AtomicBool,
+    /// The next transactions of these units fail.
+    #[cfg(test)]
+    failures: Mutex<HashMap<UnitId, u32>>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -152,7 +160,7 @@ impl From<StorageError> for ApiError {
 }
 
 /// How the engine handles each kind of state machine.
-pub trait Handled: Machine {
+pub trait Handled: Machine<Event: PartialEq> {
     /// Label for metrics.
     const LABEL: &'static str;
     /// The event of a timer.
@@ -160,6 +168,11 @@ pub trait Handled: Machine {
     /// The event after a start if events of this incarnation were being pushed. Nobody else can be
     /// sending them.
     fn interrupted(incarnation: Millis) -> Option<Self::Event>;
+    /// The events that take the place of one whose transaction has failed. If it was stored
+    /// nevertheless, its commands were lost.
+    fn again(event: Self::Event) -> Vec<Self::Event> {
+        vec![event]
+    }
     /// Waiting events of this kind.
     fn units(engine: &Engine) -> &Units<Self>;
     /// Handles what happened, and carries out the commands.
@@ -234,6 +247,8 @@ impl Engine {
             stop: watch::Sender::new(None),
             #[cfg(test)]
             panics: AtomicBool::new(false),
+            #[cfg(test)]
+            failures: Mutex::default(),
         }))
     }
 
@@ -311,16 +326,39 @@ impl Engine {
         event: U::Event,
         answer: Option<Answer<U>>,
     ) {
-        let item = Item { event, answer };
+        let item = Item::<U> {
+            event,
+            answer,
+            tries: 0,
+        };
+        self.put::<U>(id, vec![item]);
+    }
+
+    fn put<U: Handled>(self: &Arc<Self>, id: &UnitId, items: Vec<Item<U>>) {
         let mut units = lock(&U::units(self).0);
         if let Some(inbox) = units.get_mut(id) {
-            inbox.push(item);
+            inbox.extend(items);
             return;
         }
-        units.insert(id.clone(), vec![item]);
+        units.insert(id.clone(), items);
         drop(units);
         let working = self.working();
         tokio::spawn(run_unit::<U>(self.clone(), id.clone(), working, None));
+    }
+
+    /// Handles events again some time after their transaction has failed.
+    fn put_later<U: Handled>(self: &Arc<Self>, id: &UnitId, items: Vec<Item<U>>) {
+        let Some(tries) = items.iter().map(|item| item.tries).min() else {
+            return;
+        };
+        let (engine, id) = (self.clone(), id.clone());
+        tokio::spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(AGAIN[tries - 1])) => {}
+                () = engine.stopped() => return,
+            }
+            engine.put::<U>(&id, items);
+        });
     }
 
     /// Restores a unit after a start. The permit is given back when this is done.
@@ -368,6 +406,7 @@ impl Engine {
                         Item {
                             event,
                             answer: None,
+                            tries: 0,
                         },
                     );
                 }
@@ -611,6 +650,12 @@ async fn run_unit<U: Handled>(
                 }
             }
         };
+        let again = |item: &Item<U>| item.answer.is_none() && item.tries < AGAIN.len();
+        let again: Vec<(U::Event, usize)> = items
+            .iter()
+            .filter(|item| again(item))
+            .map(|item| (item.event.clone(), item.tries + 1))
+            .collect();
         let (events, answers) = items
             .into_iter()
             .map(|item| (item.event, item.answer))
@@ -625,6 +670,8 @@ async fn run_unit<U: Handled>(
         let started = Instant::now();
         let token_key = engine.access().keys.current();
         let result = engine.storage.transact::<U>(&id, events, token_key).await;
+        #[cfg(test)]
+        let result = engine.inject_failure(&id, result);
         let seconds = started.elapsed().as_secs_f64();
         engine.metrics.observe(
             "stepwell_transaction_seconds",
@@ -660,6 +707,17 @@ async fn run_unit<U: Handled>(
                     let _ = answer.send(Err(error.clone()));
                 }
                 engine.set_timer(&id, Some(now() + RETRY));
+                let again = again.into_iter().flat_map(|(event, tries)| {
+                    let events = U::again(event).into_iter();
+                    events.map(move |event| Item {
+                        event,
+                        answer: None,
+                        tries,
+                    })
+                });
+                let mut again: Vec<Item<U>> = again.collect();
+                again.dedup_by(|a, b| a.event == b.event);
+                engine.put_later::<U>(&id, again);
             }
         }
     }
@@ -825,6 +883,15 @@ impl Handled for Graph {
 
     fn interrupted(incarnation: Millis) -> Option<graph::Event> {
         Some(graph::Event::FeedFailed { incarnation })
+    }
+
+    fn again(event: graph::Event) -> Vec<graph::Event> {
+        // The next push may have been one of the lost commands. This repeats it soon.
+        let next = match event {
+            graph::Event::FeedAcked { incarnation, .. } => Self::interrupted(incarnation),
+            _ => None,
+        };
+        std::iter::once(event).chain(next).collect()
     }
 
     fn units(engine: &Engine) -> &Units<Self> {
@@ -1004,6 +1071,48 @@ mod tests {
         }
     }
 
+    impl Engine {
+        /// The answer of a transaction can get lost although it was stored.
+        pub(super) fn inject_failure<T>(
+            &self,
+            id: &UnitId,
+            result: crate::storage::Result<T>,
+        ) -> crate::storage::Result<T> {
+            match lock(&self.failures).get_mut(id) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    Err(StorageError::Busy)
+                }
+                _ => result,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn events_without_an_answer_are_handled_again_after_a_failure() {
+        let started = Instant::now();
+        let pool = UnitId::pool(name("n"), name("p"));
+        // The pool fails twice after it was configured, so it does not hear of the graph at first.
+        let fail = |engine: &Engine| {
+            lock(&engine.failures).insert(pool.clone(), 2);
+        };
+        let (bench, _) = Bench::with_offers_after("stepwell-again", None, fail).await;
+        assert_eq!(lock(&bench.0.failures)[&pool], 0);
+        // The graph itself would repeat its report after ten seconds.
+        assert!(started.elapsed() < Duration::from_secs(9));
+    }
+
+    #[test]
+    fn a_repeated_acknowledgment_starts_the_next_push() {
+        let acked = graph::Event::FeedAcked {
+            incarnation: 1,
+            seq: 5,
+        };
+        let failed = graph::Event::FeedFailed { incarnation: 1 };
+        assert_eq!(Graph::again(acked.clone()), [acked, failed]);
+        assert_eq!(Graph::again(graph::Event::Timer), [graph::Event::Timer]);
+    }
+
     #[tokio::test]
     async fn a_unit_stays_usable_after_a_panic() {
         let bench = Bench::new("stepwell-panic");
@@ -1059,6 +1168,15 @@ mod tests {
     impl Bench {
         /// Submits the graph `g` and waits until both of its tasks are offered.
         async fn with_offers(name_of_test: &str, sink: Option<&str>) -> (Self, UnitId) {
+            Self::with_offers_after(name_of_test, sink, |_| ()).await
+        }
+
+        /// Calls a function before the submission.
+        async fn with_offers_after(
+            name_of_test: &str,
+            sink: Option<&str>,
+            prepare: impl FnOnce(&Engine),
+        ) -> (Self, UnitId) {
             let bench = Self::new(name_of_test);
             let pool = UnitId::pool(name("n"), name("p"));
             let settings = pool::Settings {
@@ -1073,6 +1191,7 @@ mod tests {
             let event = pool::Event::Configure(settings);
             engine.storage.enter_pool(&pool).await.unwrap();
             engine.ask::<Pool>(&pool, event).await.unwrap();
+            prepare(engine);
             let id = UnitId::graph(name("n"), name("g"));
             engine
                 .storage
