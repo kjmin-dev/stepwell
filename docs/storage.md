@@ -48,7 +48,7 @@ Every load includes the graph or pool row itself. For a graph, it also includes 
 | `Delete` | All pool links |
 | `Start`, `Heartbeat` | The task, the attempt, the current attempt if different, and their slots. For `Start`, also the payload and the number of dependencies |
 | `Complete` | The same, and the direct dependents with their `deps_left` |
-| Resolve | The task with its stored result, and the key, condition, state, and result digest of each dependency |
+| Resolve | The task, and the key, condition, state, and result digest of each dependency. Then the stored results of the tasks that can reuse them, up to [4 MiB](core.md#resolve) in one transaction |
 | `Grant` | The pool link, the released slots of this pool, and the first ready tasks in each offered class, one per offer |
 | Report | The pool link, the slots of this pool, and the number of ready tasks in each class |
 | Settle | The number of tasks in each state if the graph has just settled. While deleting, the pool links and the slots in use |
@@ -61,6 +61,8 @@ Every load includes the graph or pool row itself. For a graph, it also includes 
 | `Configure`, `Resume`, `Stop`, `Timer` | The same, without the row of a sender |
 
 A pool loads all of its rows because deciding who gets a slot depends on all of them. There are at most 1,000 slots and one demand row per graph and class.
+
+A list of results, errors, or events ends at a number of bytes, for example 1 MiB for a page or a batch. The storage reads no more than one large value beyond that limit, because 500 results can have 32 MiB. It finds the length of each value first and then reads the values that fit, with one statement, so that both see the same state. The core decides where the list ends, so pages are the same on every database.
 
 Finishing a task with many dependents updates one row per dependent. A task may have thousands of dependents, so a host that reaches its database over a network reads and writes them in batches.
 

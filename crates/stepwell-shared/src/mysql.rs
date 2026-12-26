@@ -369,7 +369,7 @@ impl Batch<'_> {
 
     async fn add(&mut self, statement: &Statement<'_>) -> Result<()> {
         match statement {
-            Statement::Sql(sql, params) => push_sql(&mut self.sql, sql, params),
+            Statement::Sql(sql, params) => push_sql(&mut self.sql, sql.mysql(), params),
             Statement::Write(parent, write) => {
                 return match write.kind {
                     Kind::Insert | Kind::Upsert => self.insert(Some(*parent), write).await,

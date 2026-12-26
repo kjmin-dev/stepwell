@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::constants::PAGE_BYTES;
 use crate::graph::{self, DepRow, Graph};
 use crate::hash::Hash;
 use crate::model::{
@@ -92,6 +93,21 @@ pub fn transact<U: Unit, D: Data<U>>(
             }
         }
     }
+}
+
+/// The first items, up to and including the one that exceeds the limit. This is what a storage
+/// reads at most, and then the caller decides which items fit.
+fn until<T>(
+    items: impl Iterator<Item = T>,
+    limit: usize,
+    size: impl Fn(&T) -> usize,
+) -> impl Iterator<Item = T> {
+    let mut bytes = 0;
+    items.take_while(move |item| {
+        let is_wanted = bytes <= limit;
+        bytes += size(item);
+        is_wanted
+    })
 }
 
 impl GraphData {
@@ -238,14 +254,18 @@ impl Data<Graph> for GraphData {
                         self.dependents(*parent, &mut rows);
                     }
                 }
-                Load::Resolve { tasks, results } => {
+                Load::Resolve(tasks) => {
                     for task in tasks {
                         rows.deps.extend(self.deps(*task));
                     }
-                    for no in results {
-                        let result = self.bodies.get(no).and_then(|body| body.result.clone());
-                        rows.results.extend(result.map(|result| (*no, result)));
-                    }
+                }
+                Load::Results { tasks, bytes } => {
+                    let results = tasks.iter().filter_map(|no| {
+                        let result = self.bodies.get(no)?.result.clone()?;
+                        Some((*no, result))
+                    });
+                    rows.results
+                        .extend(until(results, *bytes, |(_, result)| result.len()));
                 }
                 Load::Ready { pool, classes } => {
                     let released =
@@ -308,8 +328,9 @@ impl Data<Graph> for GraphData {
                     rows.live_slots = u32::try_from(live.count()).unwrap_or(u32::MAX);
                 }
                 Load::Events { limit } => {
+                    let events = self.events.values().take(*limit as usize).cloned();
                     rows.events
-                        .extend(self.events.values().take(*limit as usize).cloned());
+                        .extend(until(events, PAGE_BYTES, EventRow::json_len));
                 }
             }
         }

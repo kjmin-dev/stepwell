@@ -3,11 +3,11 @@
 use stepwell_core::graph::{Change, Dispatch, Load, Rows};
 use stepwell_core::message::GraphRef;
 use stepwell_core::model::{GraphSlotRow, Outcome, TaskRow, TaskState};
-use stepwell_core::{Millis, Name};
+use stepwell_core::{Bytes, Millis, Name};
 
 use crate::rows::{
-    ATTEMPT, DEP, EVENT, GRAPH, LINK, SLOT, TASK, attempt, bytes, class, dep, edge, event, graph,
-    hash, int, link, name, number, read, read_int, slot, task,
+    ATTEMPT, DEP, GRAPH, LINK, SLOT, TASK, attempt, bytes, class, dep, edge, event, events_until,
+    graph, hash, int, link, name, number, read, read_int, slot, task, until,
 };
 use crate::{Connection, Error, Value};
 
@@ -166,7 +166,7 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
             rows.tasks.push(found);
         }
         Load::Dependents(parents) => dependents(db, &list(parents.iter().copied()), rows)?,
-        Load::Resolve { tasks, results } => {
+        Load::Resolve(tasks) => {
             let sql = format!(
                 "SELECT {DEP} FROM edge e JOIN task p ON p.task_no = e.parent \
                  WHERE e.child IN (SELECT value FROM json_each(?1))"
@@ -174,18 +174,26 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
             let tasks = list(tasks.iter().copied());
             rows.deps
                 .extend(read(db, &sql, &[tasks.as_str().into()], dep)?);
-            if !results.is_empty() {
-                let sql = "SELECT task_no, result FROM task_body WHERE result IS NOT NULL \
-                           AND task_no IN (SELECT value FROM json_each(?1))";
-                let results = list(results.iter().copied());
-                rows.results
-                    .extend(read(db, sql, &[results.as_str().into()], |row| {
-                        Ok((
-                            number(row, 0, "task_no")?,
-                            bytes(row, 1, "task_body.result")?,
-                        ))
-                    })?);
-            }
+        }
+        Load::Results { tasks, bytes } => {
+            let sql = until(
+                "SELECT value AS no, value AS place FROM json_each(?1)",
+                (
+                    "task_body",
+                    "task_no",
+                    "coalesce(octet_length(b.result), 0)",
+                ),
+                "?2",
+                "SELECT b.task_no, b.result FROM chosen c \
+                 CROSS JOIN task_body b ON b.task_no = c.no",
+            );
+            let tasks = list(tasks.iter().copied());
+            let limit = i64::try_from(*bytes).unwrap_or(i64::MAX);
+            let found = read(db, &sql, &[tasks.as_str().into(), limit.into()], |row| {
+                Ok((number(row, 0, "task_body.task_no")?, row.blob(1)))
+            })?;
+            let stored = |(no, result): (u32, Option<Bytes>)| result.map(|result| (no, result));
+            rows.results.extend(found.into_iter().filter_map(stored));
         }
         Load::Ready { pool, classes } => {
             let sql = format!(
@@ -253,7 +261,8 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
                 .unwrap_or(0);
         }
         Load::Events { limit } => {
-            let sql = format!("SELECT {EVENT} FROM event ORDER BY seq LIMIT ?1");
+            let sql =
+                events_until("SELECT seq AS no, seq AS place FROM event ORDER BY seq LIMIT ?1");
             rows.events
                 .extend(read(db, &sql, &[(*limit).into()], event)?);
         }

@@ -1,12 +1,14 @@
 //! Columns of the tables, and turning rows of a result into the types of the core. All databases
 //! share them.
 
+use crate::event::EVENT_OVERHEAD;
 use crate::graph::DepRow;
 use crate::hash::Hash;
 use crate::model::{
     AttemptRow, AttemptState, Checkpoint, Condition, EdgeRow, EventRow, GraphRow, GraphSlotRow,
     GraphState, LinkRow, Outcome, PoolRow, PoolState, TaskRow, TaskState,
 };
+use crate::view::ITEM_OVERHEAD;
 use crate::{Bytes, Name};
 
 /// Columns of [`graph`].
@@ -37,6 +39,19 @@ pub const DEP_COLUMNS: usize = 5;
 /// Columns of [`pool`].
 pub const POOL: &str = "namespace, pool_id, route, capacity, working, max_attempt_ms, \
     max_per_owner, state, state_until, failures, throttled_at, recover_at, epoch_slot, next_slot, next_turn";
+
+/// What a list counts for the result and error of a task in the table `task_body b`. It is the same
+/// as [`TaskItem::size`](crate::view::TaskItem::size) with its overhead.
+pub fn item_size() -> String {
+    format!(
+        "coalesce(octet_length(b.result), 0) + coalesce(octet_length(b.error), 0) + {ITEM_OVERHEAD}"
+    )
+}
+
+/// What a batch counts for an event in the table `event b`, the same as [`EventRow::json_len`].
+pub fn event_size() -> String {
+    format!("octet_length(b.body) + coalesce(octet_length(b.task_key), 0) + {EVENT_OVERHEAD}")
+}
 
 /// A parameter of a statement.
 #[derive(Clone, Copy, Debug)]

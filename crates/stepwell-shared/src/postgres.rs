@@ -304,7 +304,10 @@ impl<'a> Prepared<'a> {
     fn new(statement: &Statement<'a>) -> Self {
         match statement {
             Statement::Sql(sql, params) => {
-                let sql = sql.replace("IN {", "= ANY(ARRAY(").replace('}', "))");
+                let sql = sql
+                    .postgres()
+                    .replace("IN {", "= ANY(ARRAY(")
+                    .replace('}', "))");
                 let mut prepared = Self::plain(&sql);
                 for param in params {
                     prepared.push_param(param);

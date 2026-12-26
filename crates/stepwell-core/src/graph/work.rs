@@ -52,7 +52,6 @@ pub(super) struct Work {
     pub edges: BTreeMap<u32, BTreeMap<u32, Condition>>,
     pub dependents: BTreeMap<u32, BTreeSet<u32>>,
     pub payloads: HashMap<u32, Bytes>,
-    pub results: HashMap<u32, Bytes>,
     /// Generation, number, and the value if it is known.
     checkpoints: HashMap<u32, (u32, u32, Option<Bytes>)>,
     new_payloads: BTreeMap<u32, Bytes>,
@@ -101,7 +100,6 @@ impl Work {
                 .or_insert_with(|| Cell::clean(row));
         }
         self.payloads.extend(rows.payloads.drain(..));
-        self.results.extend(rows.results.drain(..));
         for (no, generation, number, value) in rows.checkpoints.drain(..) {
             let known = self.checkpoints.get(&no);
             if known.is_none_or(|(_, _, value)| value.is_none()) {
@@ -288,7 +286,6 @@ impl Work {
     }
 
     pub fn set_result(&mut self, no: u32, result: Bytes) {
-        self.results.insert(no, result.clone());
         self.after_tasks.push(Change::SetResult(no, result));
     }
 

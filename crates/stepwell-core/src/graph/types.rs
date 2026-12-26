@@ -180,12 +180,15 @@ pub enum Load {
     },
     /// The edges to all direct dependents of these tasks, and the tasks of the dependents.
     Dependents(Vec<u32>),
-    /// All dependencies of these tasks, and stored results.
-    Resolve {
-        /// Tasks whose dependencies are read.
+    /// All dependencies of these tasks.
+    Resolve(Vec<u32>),
+    /// The stored results of these tasks in the order of the list, up to the first one that
+    /// exceeds the given number of bytes.
+    Results {
+        /// Tasks in the order of their numbers.
         tasks: Vec<u32>,
-        /// Tasks whose result is read.
-        results: Vec<u32>,
+        /// Bytes after which no further result is read.
+        bytes: usize,
     },
     /// The released slots of the pool, and the first ready tasks of each class.
     Ready {
@@ -213,7 +216,7 @@ pub enum Load {
     Counts,
     /// The number of slots in use.
     LiveSlots,
-    /// The first unacknowledged events.
+    /// The first unacknowledged events, up to the first one that exceeds 1 MiB.
     Events {
         /// Highest number of events.
         limit: u32,
@@ -255,7 +258,7 @@ pub struct Rows {
     pub revisions: Vec<(u32, Hash)>,
     /// Payloads.
     pub payloads: Vec<(u32, Bytes)>,
-    /// Stored results.
+    /// Results of a [`Load::Results`].
     pub results: Vec<(u32, Bytes)>,
     /// Checkpoints of tasks: generation, number, and the value if it was asked for.
     pub checkpoints: Vec<(u32, u32, u32, Option<Bytes>)>,

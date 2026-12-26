@@ -36,7 +36,7 @@ Each run picks a random probability for each fault, so some runs have almost no 
 | Misbehaving service | Failures of every class |
 | Restart from a backup | All units roll back to an earlier state at once, followed by `Recover` |
 
-Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and limits per owner, and resumes stopped pools. In some runs, attempts take many minutes in larger pools, and all services are down for a while, so that pools recover while their trials are still running. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached. For the same reason, a timer handles only one task in half of the runs. In some runs, the application cancels a graph at the moment when its last task finishes.
+Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and limits per owner, and resumes stopped pools. In some runs, attempts take many minutes in larger pools, and all services are down for a while, so that pools recover while their trials are still running. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached. `FOLLOW_UP_BYTES` is lowered to 30 in half of them, independently. For the same reason, a timer handles only one task in half of the runs. In some runs, the application cancels a graph at the moment when its last task finishes.
 
 ### Checks
 
@@ -78,6 +78,7 @@ In half of the runs, executors compute their results from the payload and inputs
 | Let an owner at its limit block the others | Simulation |
 | Add trials before the wait is over | Simulation |
 | Accept a grant of any age | Unit test |
+| Run a task again if its result is beyond `FOLLOW_UP_BYTES` | Unit test |
 | Ignore the incarnation in the pool | Unit test |
 | Ignore `max_attempts` | Simulation |
 | Bring back an older checkpoint | Simulation |
@@ -96,7 +97,8 @@ Before the transitions in core.md were written down, they were tested with a sma
 
 `stepwell-sim` accepts any implementation of its trait `Database`, which runs the events of one transaction and returns all rows of a graph or pool.
 
-- The same seeds run in memory and against every database at the same time. Every transaction must have the same outcome, and all rows are compared for every tenth transaction and at the end of a run. Some transactions are rolled back first and then repeated.
+- The same seeds run in memory and against every database at the same time. Every transaction must have the same outcome, and all rows are compared for every tenth transaction and at the end of a run. Some transactions are rolled back first and then repeated. A page of every list is compared as well.
+- A graph with several megabytes of results is read page by page. Every page must be the same as in memory, and the tests count the bytes that the database returns for it.
 - On the shared databases, two instances change the same pool at the same time, and a migration is interrupted at different moments and started twice at once.
 - On SQLite, the plan of every query is checked for the expected indexes. PostgreSQL may not use sequential scans in the server's connections, so a query without a fitting index would show up in the performance test.
 - Every released schema is migrated and tested, as described in [storage.md](storage.md#tests-that-enforce-this).

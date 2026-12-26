@@ -120,6 +120,7 @@ Once the [core](core.md#settle) decides that a deleted graph is no longer needed
 | Insert or update | `ON CONFLICT … DO UPDATE` | `ON DUPLICATE KEY UPDATE` |
 | Returning changed rows | Omits `RETURNING` so both backends follow the same query flow | Clause not supported |
 | Writing many rows | Arrays with `unnest` | Lists of rows in statements of about 1 MiB, up to 5 MiB in one text; `max_allowed_packet` has to be at least 16 MiB |
+| Reading large values up to a limit | A running sum of the lengths, which are known without reading the values | A recursive query that stops at the limit, because MySQL reads a value to find its length |
 | Free space for updates | `fillfactor = 80` on frequently updated tables | Not needed |
 
 Neither schema uses foreign keys: each graph or pool has a single writer that maintains references in its own transactions, and foreign-key checks would add extra lock overhead on every insert.

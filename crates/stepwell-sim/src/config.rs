@@ -1,5 +1,7 @@
 //! What happens in a run, derived from a seed.
 
+use stepwell_core::constants::FOLLOW_UP_BYTES;
+
 use crate::rng::Rng;
 
 /// Probabilities in percent.
@@ -65,6 +67,8 @@ pub struct Config {
     pub follow_up_rows: usize,
     /// Rows that one timer event handles.
     pub timer_rows: u32,
+    /// Bytes of reused results after which follow-ups move to the next transaction.
+    pub follow_up_bytes: usize,
     /// How long a unit collects events before it handles them together.
     pub collect_ms: i64,
     /// Probabilities of faults.
@@ -108,6 +112,7 @@ impl Config {
             restore: rng.chance(20),
             follow_up_rows: if rng.chance(50) { 4 } else { 1_000 },
             collect_ms: *rng.pick(&[0, 0, 50, 1_000]),
+            follow_up_bytes: if rng.chance(50) { 30 } else { FOLLOW_UP_BYTES },
             faults,
             timer_rows: if rng.chance(50) { 1 } else { 1_000 },
             cancel_at_end: !exact && rng.chance(20),
@@ -147,6 +152,7 @@ impl Config {
         with(&|c| c.collect_ms = 0);
         with(&|c| c.follow_up_rows = 1_000);
         with(&|c| c.timer_rows = 1_000);
+        with(&|c| c.follow_up_bytes = FOLLOW_UP_BYTES);
         with(&|c| c.faults.loss = 0);
         with(&|c| c.faults.repeat = 0);
         with(&|c| c.faults.delay = 0);
