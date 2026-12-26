@@ -18,7 +18,7 @@ Everything planned for 1.0 is implemented and part of 0.1.0. It is covered by th
 
 These need time, a Cloudflare account, or other people, so they are not done yet:
 
-1. **A test in a Cloudflare account.** The Cloudflare host has run only on the local Workers runtime. A graph with 20,000 tasks has to finish while the engine and the application are deployed again. The table of [costs](docs/cloudflare.md#costs) has to be compared with the measured usage and corrected.
+1. **A test in a Cloudflare account.** The Cloudflare host has run only on the local Workers runtime. A graph with 20,000 tasks has to finish while the engine and the application are deployed again. The table of [costs](docs/cloudflare.md#costs) has to be compared with the measured usage and corrected. The test also has to show whether [pushes of events](docs/cloudflare.md#sinks) count toward the 32 invocations of a request.
 2. **Seven days under load** on Cloudflare, SQLite, PostgreSQL, and MySQL, with one injected failure per hour.
 3. **Ten million simulated runs** on at least three different days.
 4. **Performance on the reference hardware.** The [published results](docs/testing.md#performance) come from a laptop.
