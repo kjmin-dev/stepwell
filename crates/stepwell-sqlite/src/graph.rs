@@ -218,7 +218,13 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
         }
         Load::Reports { pools, cap } => {
             let slots = format!("SELECT {SLOT} FROM graph_slot s WHERE s.pool_id = ?1");
-            let classes = "SELECT DISTINCT class FROM task WHERE state = 1 AND pool_id = ?1";
+            // This jumps from one class to the next. DISTINCT would read every ready task.
+            let classes = "WITH RECURSIVE found(class) AS ( \
+                           SELECT min(class) FROM task WHERE state = 1 AND pool_id = ?1 \
+                           UNION ALL SELECT (SELECT min(t.class) FROM task t \
+                             WHERE t.state = 1 AND t.pool_id = ?1 AND t.class > found.class) \
+                           FROM found WHERE found.class IS NOT NULL) \
+                           SELECT class FROM found WHERE class IS NOT NULL";
             let count = "SELECT count(*) FROM (SELECT 1 FROM task \
                          WHERE state = 1 AND pool_id = ?1 AND class = ?2 LIMIT ?3)";
             for pool in pools {
