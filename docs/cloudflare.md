@@ -126,7 +126,7 @@ The object creates or migrates the schema before its first transaction. A graph 
 
 ## Timers
 
-An object has one alarm. An alarm that is too early does no harm, and leaving it alone saves a write for every heartbeat. The handler runs the `Timer` event and sets the next alarm. It catches every error and, when one occurs, sets an alarm for one minute later because Cloudflare gives up after six failed retries.
+An object has one alarm. An alarm that is too early does no harm, and leaving it alone saves a write for every heartbeat. An object that was idle for some seconds has lost its memory, so it asks the storage for the time of the alarm before it sets another one. The handler runs the `Timer` event and sets the next alarm. It catches every error and, when one occurs, sets an alarm for one minute later because Cloudflare gives up after six failed retries.
 
 ### Catalog
 
@@ -183,15 +183,33 @@ Messages are sent with the content type `json`. An attempt message is far below 
 
 ## Costs
 
-A task without retries that runs for less than 20 seconds generates about this usage:
+A task without retries that ends within 30 seconds after its grant generates about this usage:
 
 | Usage | Amount | Price for one million tasks |
 |---|---|---|
-| Durable Object requests | About 5: start, complete, report, and some for alarms | $0.75 |
-| Rows written | About 35: [25 in the graph and 7 in the pool](storage-sqlite.md#measurements), and some for alarms | $35 |
+| Rows written | About 37: 27 in the graph, 6 in the pool, and 4 when the graph is erased | $37 |
 | Queue operations | 3: write, read, delete | $1.20 |
+| Durable Object requests | About 5: start, complete, the report to the pool, the grant from the pool, and some for alarms | $0.75 |
+| Consumer invocations | 1 with a `max_batch_size` of 1 | $0.30 |
+| Rows read | About 220 | $0.22 |
 
-The table uses the prices for [Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/) and [Queues](https://developers.cloudflare.com/queues/platform/pricing/) after the included amounts. Requests to the Worker, active object duration, and stored data are extra. Rows written dominate, which is why the schemas have few indexes.
+A long task adds heartbeats and alarms. This is the usage of an attempt of ten minutes in a pool with a `max_attempt_ms` of eleven minutes:
+
+| Usage | Amount | Price for one million tasks |
+|---|---|---|
+| Rows written | About 61: the 37 above, 9 for heartbeats, and 15 for about five alarms that find a valid lease | $61 |
+| Durable Object requests | About 19: the 5 above, 9 heartbeats, and 5 alarms | $2.85 |
+| Queue operations, consumer invocations, rows read | As above | $1.70 |
+
+If the pool allowed only five minutes, an attempt of almost five minutes would need 14 heartbeats, because the [interval](core.md#constants) is shorter.
+
+- The tables use the prices for [Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/), [Queues](https://developers.cloudflare.com/queues/platform/pricing/), and [Workers](https://developers.cloudflare.com/workers/platform/pricing/) after the included amounts, checked on 2026-12-26. CPU time, the duration of active objects, and stored data are extra. The pricing page does not say whether an invocation of a queue consumer is billed as a request, so the table assumes that it is.
+- Rows written dominate, which is why the schemas have few indexes. Each index entry that a statement writes counts as a row, a deleted row counts as a written one, and so does each new alarm.
+- Requests through a service binding are not billed. An executor that uses the public address of the engine adds one request to the Worker for each start, heartbeat, page of inputs, and report.
+- Each graph adds about four requests and ten rows for its entry in the catalog. The sweep alone makes about 700,000 requests to the catalog objects in a month, whether there are graphs or not.
+- Events cost one written row each when they are deleted, and about two for each push. A sink that is a Worker adds nothing for requests.
+
+The rows were counted on the local Workers runtime, which reports `rowsRead` and `rowsWritten` like the real one, with a graph of 101 tasks and a sink. The number of requests follows from the code.
 
 ## Local development and tests
 

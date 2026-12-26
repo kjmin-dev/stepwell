@@ -247,6 +247,6 @@ On 2026-12-26, the schemas were run in a local Durable Object runtime (workerd 1
 | 10,000 tasks | 0.5 s | 9.1 s for 30,200 transactions | 25 | 7.5 MB |
 | 20,000 tasks | 1.0 s | 9.3 s for 60,400 transactions | 25 | 14.9 MB |
 
-The two graphs ran concurrently alongside other tests, so only the order of magnitude of the times is meaningful. Rows written per task stayed the same at both sizes because every frequent query uses an index.
+The two graphs ran concurrently alongside other tests, so only the order of magnitude of the times is meaningful. Rows written per task stayed the same at both sizes because every frequent query uses an index. [cloudflare.md](cloudflare.md#costs) has the current numbers of the engine, including alarms, events, and the deletion of the graph.
 
 An amendment resetting all 20,000 tasks took 0.2 s. A pool with 15 slots and 20 waiting graphs writes 7 rows per task.
