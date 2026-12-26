@@ -182,6 +182,16 @@ impl<T: Transport> Client<T> {
         }))
     }
 
+    /// The same client with another transport.
+    #[cfg(any(test, all(feature = "worker", target_arch = "wasm32")))]
+    pub(crate) fn replace_transport<U: Transport>(&self, transport: U) -> Client<U> {
+        Client(Arc::new(Inner {
+            transport,
+            authorization: self.0.authorization.clone(),
+            retry_for: self.0.retry_for,
+        }))
+    }
+
     /// Sends a request once.
     async fn send_once(&self, request: Request) -> Result<Response, Error> {
         let response = self

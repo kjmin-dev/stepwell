@@ -19,8 +19,11 @@ pub trait Transport {
     async fn send(&self, request: Request) -> Result<Response, TransportError>;
     async fn sleep(&self, duration: Duration);
     fn elapsed(&self) -> Duration;
+    fn call_limit(&self) -> Option<u32> { None }
 }
 ```
+
+`call_limit` is only important for queue consumers on Cloudflare. It returns how many requests one invocation may send, and [`handle_batch`](cloudflare.md#calls-of-a-consumer) keeps to it.
 
 ## Client
 
@@ -93,7 +96,7 @@ For each message, the SDK:
 4. Reports the outcome, retrying until acknowledged for up to 10 minutes. If the handler finishes even though the attempt was canceled, a success is still reported.
 5. Converts a handler panic into a `transient` failure.
 
-Heartbeats are sent by the same Tokio task that runs the handler. A long computation therefore has to run on another thread, for example with `tokio::task::spawn_blocking`. Otherwise no heartbeat is sent, and the engine gives the attempt to another executor after 60 seconds.
+Heartbeats are sent by the same Tokio task that runs the handler. A long computation therefore has to run on another thread, for example with `tokio::task::spawn_blocking`. Otherwise no heartbeat is sent, and the engine gives the attempt to another executor when the lease ends, after [one or three minutes](core.md#constants).
 
 If the engine rejects a result, for example with `too_large`, the SDK reports a `permanent` failure instead.
 
@@ -115,7 +118,7 @@ Executor::new(client, "render-workers")
 - If an attempt's kind has no handler, the SDK logs an error without starting it, and the engine offers the attempt again. This allows new kinds to be introduced while older executors are still running.
 - After the shutdown signal arrives, no more attempts are claimed. Running attempts may finish within a configurable grace period, 60 seconds by default; any remaining attempts are reported as `transient`.
 
-With the `worker` feature, `worker::Binding` is the transport, `worker::read_events` reads the events of a request, and `Executor::handle_batch(batch)` processes a queue batch and acknowledges each message [when it is finished](cloudflare.md#executors).
+With the `worker` feature, `worker::Binding` is the transport, `worker::read_events` reads the events of a request, and `Executor::handle_batch(batch)` processes a queue batch and acknowledges each message [when it is finished](cloudflare.md#executors). With a service binding, it begins only as many attempts as the invocation has [calls](cloudflare.md#calls-of-a-consumer) for.
 
 ## Testing
 

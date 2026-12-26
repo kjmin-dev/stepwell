@@ -263,6 +263,23 @@ impl<T: Transport> Executor<T> {
         Self(Arc::new(settings))
     }
 
+    #[cfg(any(test, all(feature = "worker", target_arch = "wasm32")))]
+    pub(crate) fn client(&self) -> &Client<T> {
+        &self.0.client
+    }
+
+    /// The same executor with another transport.
+    #[cfg(any(test, all(feature = "worker", target_arch = "wasm32")))]
+    pub(crate) fn with_transport<U: Transport>(&self, transport: U) -> Executor<U> {
+        Executor(Arc::new(Settings {
+            client: self.0.client.replace_transport(transport),
+            route: self.0.route.clone(),
+            concurrency: self.0.concurrency,
+            shutdown: self.0.shutdown,
+            handlers: self.0.handlers.clone(),
+        }))
+    }
+
     #[cfg(feature = "testing")]
     pub(crate) fn route(&self) -> &str {
         &self.0.route

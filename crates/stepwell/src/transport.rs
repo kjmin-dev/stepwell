@@ -101,4 +101,10 @@ pub trait Transport: MaybeSend + MaybeSync + 'static {
 
     /// Time since a fixed moment.
     fn elapsed(&self) -> Duration;
+
+    /// Requests that one invocation of a Worker may send, if there is a limit. A batch of queue
+    /// messages shares them.
+    fn call_limit(&self) -> Option<u32> {
+        None
+    }
 }
