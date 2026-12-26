@@ -208,6 +208,7 @@ impl Data<Graph> for GraphData {
                     task,
                     attempt,
                     body,
+                    checkpoint,
                     dependents,
                 } => {
                     let Some(row) = self.task(task) else { continue };
@@ -219,6 +220,13 @@ impl Data<Graph> for GraphData {
                         let count = self.edges.range((no, 0)..=(no, u32::MAX)).count();
                         rows.dep_counts
                             .push((no, u32::try_from(count).unwrap_or(u32::MAX)));
+                    }
+                    if let Some(saved) = &self.bodies[&no].checkpoint
+                        && (*body || *checkpoint)
+                    {
+                        let value = body.then(|| saved.value.clone());
+                        rows.checkpoints
+                            .push((no, saved.generation, saved.number, value));
                     }
                     if *dependents {
                         self.dependents(no, &mut rows);
@@ -339,6 +347,7 @@ impl Data<Graph> for GraphData {
                             payload,
                             result: None,
                             error: None,
+                            checkpoint: None,
                         },
                     );
                     let old = self.tasks.insert(no, row);
@@ -358,10 +367,18 @@ impl Data<Graph> for GraphData {
                     self.edges.insert((edge.child, edge.parent), edge.on);
                 }
                 Change::SetResult(no, result) => {
-                    self.bodies.get_mut(&no).expect("the task exists").result = Some(result);
+                    let body = self.bodies.get_mut(&no).expect("the task exists");
+                    body.result = Some(result);
+                    body.checkpoint = None;
+                }
+                Change::SetCheckpoint(no, checkpoint) => {
+                    let body = self.bodies.get_mut(&no).expect("the task exists");
+                    body.checkpoint = Some(checkpoint);
                 }
                 Change::SetError(no, error) => {
-                    self.bodies.get_mut(&no).expect("the task exists").error = Some(error);
+                    let body = self.bodies.get_mut(&no).expect("the task exists");
+                    body.error = Some(error);
+                    body.checkpoint = None;
                 }
                 Change::InsertAttempt(row) => {
                     let old = self.attempts.insert((row.task_no, row.attempt), row);
@@ -369,6 +386,9 @@ impl Data<Graph> for GraphData {
                 }
                 Change::UpdateAttempt(row) => {
                     self.attempts.insert((row.task_no, row.attempt), row);
+                }
+                Change::DeleteAttempt(task, attempt) => {
+                    self.attempts.remove(&(task, attempt));
                 }
                 Change::InsertSlot(row) => {
                     let old = self.slots.insert((row.pool_id.clone(), row.slot_no), row);

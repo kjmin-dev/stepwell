@@ -92,11 +92,13 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
     match change {
         Change::InsertPool(row) | Change::UpdatePool(row) => run(
             "INSERT INTO pool (id, namespace, pool_id, route, capacity, working, max_attempt_ms, \
-             state, state_until, failures, throttled_at, recover_at, epoch_slot, next_slot, \
-             next_turn) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+             max_per_owner, state, state_until, failures, throttled_at, recover_at, epoch_slot, \
+             next_slot, next_turn) \
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
              ON CONFLICT (id) DO UPDATE SET route = ?3, capacity = ?4, working = ?5, \
-             max_attempt_ms = ?6, state = ?7, state_until = ?8, failures = ?9, throttled_at = ?10, \
-             recover_at = ?11, epoch_slot = ?12, next_slot = ?13, next_turn = ?14",
+             max_attempt_ms = ?6, max_per_owner = ?7, state = ?8, state_until = ?9, \
+             failures = ?10, throttled_at = ?11, recover_at = ?12, epoch_slot = ?13, \
+             next_slot = ?14, next_turn = ?15",
             &[
                 row.namespace.as_str().into(),
                 row.pool_id.as_str().into(),
@@ -104,6 +106,7 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
                 row.capacity.into(),
                 row.working.into(),
                 row.max_attempt_ms.into(),
+                row.max_per_owner.into(),
                 row.state.code().into(),
                 row.state_until.into(),
                 row.failures.into(),

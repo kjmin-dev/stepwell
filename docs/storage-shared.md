@@ -181,6 +181,7 @@ CREATE TABLE task (
   pool_id       text COLLATE "C" NOT NULL,
   class         smallint         NOT NULL,
   max_tries     smallint         NOT NULL,
+  max_attempts  smallint         NOT NULL,
   spec_hash     bytea            NOT NULL,
   generation    integer          NOT NULL,
   state         smallint         NOT NULL,
@@ -201,11 +202,14 @@ CREATE INDEX task_ready ON task (graph_no, pool_id, class, task_no) WHERE state 
 CREATE INDEX task_wake ON task (graph_no, wake_at) WHERE wake_at IS NOT NULL;
 
 CREATE TABLE task_body (
-  graph_no bigint  NOT NULL,
-  task_no  integer NOT NULL,
-  payload  bytea   NOT NULL,
-  result   bytea,
-  error    text,
+  graph_no              bigint  NOT NULL,
+  task_no               integer NOT NULL,
+  payload               bytea   NOT NULL,
+  result                bytea,
+  error                 text,
+  checkpoint            bytea,
+  checkpoint_generation integer,
+  checkpoint_no         integer,
   PRIMARY KEY (graph_no, task_no)
 );
 
@@ -281,6 +285,7 @@ CREATE TABLE pool (
   capacity       integer          NOT NULL,
   working        integer          NOT NULL,
   max_attempt_ms bigint           NOT NULL,
+  max_per_owner  integer,
   state          smallint         NOT NULL,
   state_until    bigint,
   failures       integer          NOT NULL,
@@ -416,6 +421,7 @@ CREATE TABLE task (
   pool_id       varchar(128)  NOT NULL,
   class         smallint      NOT NULL,
   max_tries     smallint      NOT NULL,
+  max_attempts  smallint      NOT NULL,
   spec_hash     varbinary(33) NOT NULL,
   generation    int           NOT NULL,
   state         smallint      NOT NULL,
@@ -435,11 +441,14 @@ CREATE TABLE task (
 ) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
 
 CREATE TABLE task_body (
-  graph_no bigint     NOT NULL,
-  task_no  int        NOT NULL,
-  payload  mediumblob NOT NULL,
-  result   mediumblob,
-  error    text CHARACTER SET utf8mb4,
+  graph_no              bigint     NOT NULL,
+  task_no               int        NOT NULL,
+  payload               mediumblob NOT NULL,
+  result                mediumblob,
+  error                 text CHARACTER SET utf8mb4,
+  checkpoint            blob,
+  checkpoint_generation int,
+  checkpoint_no         int,
   PRIMARY KEY (graph_no, task_no)
 ) ENGINE = InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin;
 
@@ -514,6 +523,7 @@ CREATE TABLE pool (
   capacity       int          NOT NULL,
   working        int          NOT NULL,
   max_attempt_ms bigint       NOT NULL,
+  max_per_owner  int,
   state          smallint     NOT NULL,
   state_until    bigint,
   failures       int          NOT NULL,

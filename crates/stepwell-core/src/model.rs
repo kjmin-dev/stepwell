@@ -140,11 +140,11 @@ codes! {
 }
 
 codes! {
-    /// How the use of a slot ended. All but the first and the last one are also error classes.
+    /// How the use of a slot ended. All but `succeeded` and `unused` are also error classes.
     Outcome {
         /// The attempt succeeded.
         Succeeded = 0, "succeeded";
-        /// A timeout or a similar temporary error.
+        /// A broken connection or a similar temporary error.
         Transient = 1, "transient";
         /// The external service asked to slow down.
         Throttled = 2, "throttled";
@@ -158,6 +158,20 @@ codes! {
         Lost = 6, "lost";
         /// No executor started.
         Unused = 7, "unused";
+        /// The executor had to stop, for example because it is replaced.
+        Interrupted = 8, "interrupted";
+        /// The attempt has reached its time limit.
+        Timeout = 9, "timeout";
+    }
+}
+
+impl Outcome {
+    /// Whether an attempt that ended like this counts toward `max_tries`.
+    pub const fn is_try(self) -> bool {
+        matches!(
+            self,
+            Self::Transient | Self::Permanent | Self::Lost | Self::Timeout
+        )
     }
 }
 
@@ -242,6 +256,8 @@ pub struct TaskRow {
     pub class: u8,
     /// Tries before the task fails.
     pub max_tries: u32,
+    /// Started attempts before the task fails.
+    pub max_attempts: u32,
     /// Hash of the definition.
     pub spec_hash: Hash,
     /// Revision that last made the task run.
@@ -277,6 +293,19 @@ pub struct BodyRow {
     pub result: Option<Bytes>,
     /// The JSON object of the last error.
     pub error: Option<Arc<str>>,
+    /// What unfinished attempts have saved.
+    pub checkpoint: Option<Checkpoint>,
+}
+
+/// A value that an attempt saves for the next attempt of the same generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// Generation that it belongs to.
+    pub generation: u32,
+    /// Position among the checkpoints of the generation. A lower number is older.
+    pub number: u32,
+    /// The exact JSON bytes.
+    pub value: Bytes,
 }
 
 /// A dependency between two tasks.
@@ -393,9 +422,11 @@ pub struct PoolRow {
     pub working: u32,
     /// Longest time of an attempt.
     pub max_attempt_ms: Millis,
+    /// Highest number of slots of one owner.
+    pub max_per_owner: Option<u32>,
     /// State of the pool.
     pub state: PoolState,
-    /// End of the pause while tripped.
+    /// End of the pause while tripped, or of the wait before more trials while probing.
     pub state_until: Option<Millis>,
     /// Consecutive failures of the service.
     pub failures: u32,
@@ -403,7 +434,7 @@ pub struct PoolRow {
     pub throttled_at: Option<Millis>,
     /// Time of the next increase.
     pub recover_at: Option<Millis>,
-    /// First slot number after the last change of the state.
+    /// First slot number after the last change of the state, except from probing to open.
     pub epoch_slot: i64,
     /// Number of the next slot.
     pub next_slot: i64,

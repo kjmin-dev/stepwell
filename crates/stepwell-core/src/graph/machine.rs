@@ -136,11 +136,12 @@ impl Graph {
                 }
                 Event::Cancel => loads.push(Load::Unfinished),
                 Event::Recover => loads.push(Load::Everything),
-                Event::Start(caller) | Event::Heartbeat(caller) | Event::Complete(caller, _) => {
+                Event::Start(caller) | Event::Heartbeat(caller, _) | Event::Complete(caller, _) => {
                     let load = Load::Attempt {
                         task: caller.task.clone(),
                         attempt: caller.attempt,
                         body: matches!(event, Event::Start(_)),
+                        checkpoint: matches!(event, Event::Heartbeat(_, Some(_))),
                         dependents: matches!(event, Event::Complete(..)),
                     };
                     if !loads.contains(&load) {
@@ -424,7 +425,7 @@ impl Graph {
             Event::Delete => self.delete(),
             Event::Ack { incarnation, seq } => self.acknowledge(incarnation, seq),
             Event::Start(caller) => self.start(&caller, rows),
-            Event::Heartbeat(caller) => self.heartbeat(&caller),
+            Event::Heartbeat(caller, save) => self.heartbeat(&caller, save),
             Event::Complete(caller, report) => Ok(self.complete(&caller, report)),
             Event::Grant(grant) => {
                 self.accept_grant(grant);
@@ -913,7 +914,7 @@ fn is_small(event: &Event) -> bool {
     matches!(
         event,
         Event::Start(_)
-            | Event::Heartbeat(_)
+            | Event::Heartbeat(..)
             | Event::Complete(..)
             | Event::Ack { .. }
             | Event::FeedAcked { .. }

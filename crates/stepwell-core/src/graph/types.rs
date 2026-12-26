@@ -7,8 +7,8 @@ use crate::Name;
 use crate::hash::Hash;
 use crate::message::{Gone, Grant, GraphRef};
 use crate::model::{
-    AttemptRow, AttemptState, Bytes, Condition, EdgeRow, EventRow, GraphRow, GraphSlotRow,
-    GraphState, LinkRow, Millis, Outcome, TaskRow, TaskState,
+    AttemptRow, AttemptState, Bytes, Checkpoint, Condition, EdgeRow, EventRow, GraphRow,
+    GraphSlotRow, GraphState, LinkRow, Millis, Outcome, TaskRow, TaskState,
 };
 
 /// A dependency in a definition.
@@ -33,6 +33,8 @@ pub struct TaskSpec {
     pub class: u8,
     /// Tries before the task fails.
     pub max_tries: u32,
+    /// Started attempts before the task fails.
+    pub max_attempts: u32,
     /// Dependencies in any order.
     pub after: Vec<Dependency>,
     /// The exact JSON bytes.
@@ -63,6 +65,15 @@ pub struct Amendment {
     pub remove: Vec<Name>,
     /// Keys of tasks to run again.
     pub rerun: Vec<Name>,
+}
+
+/// A checkpoint that an executor wants to save.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Save {
+    /// Position among the checkpoints of the generation, from 1.
+    pub number: u32,
+    /// The exact JSON bytes.
+    pub value: Bytes,
 }
 
 /// An executor that refers to an attempt. The host has verified the run token.
@@ -120,7 +131,7 @@ pub enum Event {
     /// An executor wants to begin.
     Start(Caller),
     /// An executor is still working.
-    Heartbeat(Caller),
+    Heartbeat(Caller, Option<Save>),
     /// An executor has finished.
     Complete(Caller, Report),
     /// A pool offers slots.
@@ -160,8 +171,10 @@ pub enum Load {
         task: Name,
         /// Number of the attempt.
         attempt: u32,
-        /// Also the payload and the number of dependencies.
+        /// Also the payload, the checkpoint, and the number of dependencies.
         body: bool,
+        /// Also the generation and the number of the checkpoint.
+        checkpoint: bool,
         /// Also the edges to all direct dependents, and their tasks.
         dependents: bool,
     },
@@ -244,6 +257,8 @@ pub struct Rows {
     pub payloads: Vec<(u32, Bytes)>,
     /// Stored results.
     pub results: Vec<(u32, Bytes)>,
+    /// Checkpoints of tasks: generation, number, and the value if it was asked for.
+    pub checkpoints: Vec<(u32, u32, u32, Option<Bytes>)>,
     /// Number of dependencies of a task.
     pub dep_counts: Vec<(u32, u32)>,
     /// Dependencies with their states.
@@ -292,12 +307,16 @@ pub enum Change {
     InsertEdge(EdgeRow),
     /// Store an accepted result.
     SetResult(u32, Bytes),
+    /// Store what an unfinished attempt has saved.
+    SetCheckpoint(u32, Checkpoint),
     /// Store the last error.
     SetError(u32, Arc<str>),
     /// Insert an attempt.
     InsertAttempt(AttemptRow),
     /// Update the columns of an attempt that can change.
     UpdateAttempt(AttemptRow),
+    /// Delete an attempt that was never started: the number of its task, and its own.
+    DeleteAttempt(u32, u32),
     /// Insert a slot.
     InsertSlot(GraphSlotRow),
     /// Update `wake_at`, `outcome` and `released_seq` of a slot.
@@ -496,6 +515,12 @@ pub struct Started {
     pub tries: u32,
     /// Tries before the task fails.
     pub max_tries: u32,
+    /// Started attempts, including this one.
+    pub attempts: u32,
+    /// Started attempts before the task fails.
+    pub max_attempts: u32,
+    /// The last checkpoint of this generation.
+    pub checkpoint: Option<Save>,
     /// The lease.
     pub lease: Lease,
 }

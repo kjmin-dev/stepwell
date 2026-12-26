@@ -195,6 +195,7 @@ async fn instances_do_not_disturb_each_other() {
                     capacity: number + 1,
                     max_attempt_ms: 60_000,
                     reserved: Vec::new(),
+                    max_per_owner: Some(number + 1),
                 };
                 let event = [pool::Event::Configure(settings)];
                 let shared = &instances[number as usize % 2];
@@ -249,6 +250,7 @@ async fn many_large_payloads_change_in_one_transaction() {
                 pool: name("p"),
                 class: 0,
                 max_tries: 1,
+                max_attempts: 50,
                 after: Vec::new(),
                 payload: vec![byte; 64 << 10].into(),
             };
@@ -301,6 +303,7 @@ async fn a_replica_of_postgres_counts_as_unavailable() {
             capacity: 1,
             max_attempt_ms: 60_000,
             reserved: Vec::new(),
+            max_per_owner: None,
         };
         let event = [pool::Event::Configure(settings)];
         let error = shared.transact::<Pool>(&id, &event, 1, 1).await;

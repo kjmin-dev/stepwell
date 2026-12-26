@@ -340,6 +340,11 @@ impl World<'_> {
             } else {
                 1 + u32::try_from(self.rng.below(5)).unwrap_or(0)
             },
+            max_attempts: if self.config.exact {
+                1_000
+            } else {
+                1 + u32::try_from(self.rng.below(12)).unwrap_or(0)
+            },
             after,
             payload: self.payload(),
         }
