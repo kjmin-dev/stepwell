@@ -146,7 +146,7 @@ At most 256 pushes are on their way at the same time, and at most 64 to one sink
 2. After three failures in a row, a sink has at most two pushes on their way until it accepts one, and all such sinks together have at most 64.
 3. A free place goes to the sink with the fewest pushes on their way, and then to the one that has waited longest.
 
-A push waits up to 20 seconds for its turn. If its sink is failing, it then counts as failed for the graph, which waits longer before the next one. Otherwise the sink is not to blame: the graph hears nothing and repeats the push one minute after the last one. Neither case counts in `stepwell_push_failures_total`, because nothing was sent.
+A push waits up to 20 seconds for its turn. If its sink is failing, it then counts as failed for the graph, which waits longer before the next one. Otherwise the sink is only slow or busy. With SQLite, the push then keeps its place for up to 15 minutes, and sends the newest events of its graph when its turn comes. On a shared database, another instance may repeat the push one minute after the last one, so this one gives up without telling the graph. Neither case counts in `stepwell_push_failures_total`, because nothing was sent.
 
 ### Overload
 

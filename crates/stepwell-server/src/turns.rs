@@ -103,9 +103,15 @@ pub enum Refused {
 }
 
 impl Turns {
-    /// Waits for a turn, but not longer than the given time.
-    pub async fn wait(self: &Arc<Self>, key: &Key, time: Duration) -> Result<Turn, Refused> {
-        let (sender, receiver) = oneshot::channel();
+    /// Waits for a turn, but not longer than the given number of times this long. If the sink is
+    /// failing at the end of one of these times, it does not wait for the others.
+    pub async fn wait(
+        self: &Arc<Self>,
+        key: &Key,
+        time: Duration,
+        times: u32,
+    ) -> Result<Turn, Refused> {
+        let (sender, mut receiver) = oneshot::channel();
         let waiting = {
             let mut state = lock(&self.0);
             state.arrivals += 1;
@@ -119,18 +125,19 @@ impl Turns {
             }
         };
         self.start_next();
-        let turn = tokio::time::timeout(time, receiver).await;
-        drop(waiting);
-        if let Ok(Ok(turn)) = turn {
-            return Ok(turn);
+        let is_failing = || lock(&self.0).sinks.get(key).is_some_and(Sink::is_failing);
+        let mut refused = Refused::TooMany;
+        for _ in 0..times {
+            if let Ok(Ok(turn)) = tokio::time::timeout(time, &mut receiver).await {
+                return Ok(turn);
+            }
+            if is_failing() {
+                refused = Refused::SinkIsFailing;
+                break;
+            }
         }
-        let state = lock(&self.0);
-        let is_failing = state.sinks.get(key).is_some_and(Sink::is_failing);
-        Err(if is_failing {
-            Refused::SinkIsFailing
-        } else {
-            Refused::TooMany
-        })
+        drop(waiting);
+        Err(refused)
     }
 
     /// Gives free places to pushes that wait.
@@ -208,7 +215,7 @@ mod tests {
     /// Starts as many pushes to a sink as possible.
     async fn fill(turns: &Arc<Turns>, sink: &str) -> Vec<Turn> {
         let mut all = Vec::new();
-        while let Ok(turn) = turns.wait(&key(sink), SOON).await {
+        while let Ok(turn) = turns.wait(&key(sink), SOON, 1).await {
             all.push(turn);
         }
         all
@@ -223,10 +230,10 @@ mod tests {
         }
         assert_eq!(hanging[0].len(), EACH);
         assert!(hanging.iter().all(|turns| !turns.is_empty()));
-        let healthy = turns.wait(&key("healthy"), SOON).await;
+        let healthy = turns.wait(&key("healthy"), SOON, 1).await;
         assert!(healthy.is_ok());
         assert_eq!(
-            turns.wait(&key("hangs-0"), SOON).await.err(),
+            turns.wait(&key("hangs-0"), SOON, 1).await.err(),
             Some(Refused::TooMany)
         );
     }
@@ -239,10 +246,12 @@ mod tests {
         }
         let mut few = fill(&turns, "a").await;
         assert_eq!(few.len(), EACH_FAILING);
+        let started = tokio::time::Instant::now();
         assert_eq!(
-            turns.wait(&key("a"), SOON).await.err(),
+            turns.wait(&key("a"), SOON, 60).await.err(),
             Some(Refused::SinkIsFailing)
         );
+        assert_eq!(started.elapsed(), SOON);
         assert_eq!(fill(&turns, "b").await.len(), EACH);
         few.remove(0).end(true);
         assert_eq!(few.len() + fill(&turns, "a").await.len(), EACH);
@@ -254,7 +263,12 @@ mod tests {
         let sinks: Vec<String> = (0..40).map(|number| format!("fails-{number}")).collect();
         for sink in &sinks {
             for _ in 0..FAILURES {
-                turns.wait(&key(sink), SOON).await.ok().unwrap().end(false);
+                turns
+                    .wait(&key(sink), SOON, 1)
+                    .await
+                    .ok()
+                    .unwrap()
+                    .end(false);
             }
         }
         let mut running = Vec::new();
@@ -266,10 +280,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn pushes_to_a_slow_sink_keep_their_place() {
+        let turns = Arc::new(Turns::default());
+        let started = tokio::time::Instant::now();
+        // The sink needs two seconds for each push.
+        let push = async |_| {
+            let turn = turns.wait(&key("slow"), SOON, 60).await.ok().unwrap();
+            tokio::time::sleep(SOON * 2).await;
+            turn.end(true);
+        };
+        futures_util::future::join_all((0..EACH * 10).map(push)).await;
+        assert_eq!(started.elapsed(), SOON * 20);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn nothing_is_left_after_the_last_push() {
         let turns = Arc::new(Turns::default());
         let all = fill(&turns, "a").await;
-        assert!(turns.wait(&key("a"), SOON).await.is_err());
+        assert!(turns.wait(&key("a"), SOON, 1).await.is_err());
         drop(all);
         assert!(lock(&turns.0).sinks.is_empty());
     }
