@@ -54,6 +54,8 @@ struct Open {
     wake_at: AtomicI64,
     /// Whether it has freed its memory after the last use.
     is_resting: AtomicBool,
+    /// Held by the caller whose turn it is. The others wait here, not on a blocking thread.
+    turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 type Apply = Box<dyn FnOnce(&Connection) -> Result<()> + Send>;
@@ -216,9 +218,28 @@ impl Files {
             .join(format!("{name}.db"))
     }
 
-    fn slot(&self, id: &UnitId) -> Arc<Open> {
+    /// The entry of a unit in the map of databases.
+    fn enter(&self, id: &UnitId) -> Arc<Open> {
         let mut open = lock(&self.open);
-        let oldest = if open.len() >= self.most_open && !open.contains_key(id) {
+        let slot = open.entry(id.clone()).or_insert_with(|| {
+            Arc::new(Open {
+                database: Mutex::new(None),
+                used_at: AtomicI64::new(0),
+                wake_at: AtomicI64::new(0),
+                is_resting: AtomicBool::new(false),
+                turn: Arc::default(),
+            })
+        });
+        slot.used_at.store(now(), Ordering::Relaxed);
+        slot.is_resting.store(false, Ordering::Relaxed);
+        slot.clone()
+    }
+
+    /// The same, and closes the oldest database if there are too many.
+    fn slot(&self, id: &UnitId) -> Arc<Open> {
+        let slot = self.enter(id);
+        let open = lock(&self.open);
+        let oldest = if open.len() > self.most_open {
             open.iter()
                 .filter(|(_, slot)| Arc::strong_count(slot) == 1)
                 .min_by_key(|(_, slot)| slot.used_at.load(Ordering::Relaxed))
@@ -226,17 +247,6 @@ impl Files {
         } else {
             None
         };
-        let slot = open.entry(id.clone()).or_insert_with(|| {
-            Arc::new(Open {
-                database: Mutex::new(None),
-                used_at: AtomicI64::new(0),
-                wake_at: AtomicI64::new(0),
-                is_resting: AtomicBool::new(false),
-            })
-        });
-        slot.used_at.store(now(), Ordering::Relaxed);
-        slot.is_resting.store(false, Ordering::Relaxed);
-        let slot = slot.clone();
         drop(open);
         if let Some((id, slot)) = oldest {
             self.close_unused(&id, &slot);
@@ -328,6 +338,22 @@ impl Files {
         Ok(true)
     }
 
+    /// Runs a function that uses the database of a unit. Many requests for one graph wait for each
+    /// other without keeping others from their transactions.
+    async fn blocking_in_turn<T: Send + 'static>(
+        self: &Arc<Self>,
+        id: &UnitId,
+        run: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let turn = self.enter(id).turn.clone().lock_owned().await;
+        self.blocking(move |files| {
+            // The caller may be gone before this ends.
+            let _turn = turn;
+            run(files)
+        })
+        .await
+    }
+
     async fn blocking<T: Send + 'static>(
         self: &Arc<Self>,
         run: impl FnOnce(&Self) -> Result<T> + Send + 'static,
@@ -350,7 +376,8 @@ impl Files {
         events: Vec<U::Event>,
         token_key: u32,
     ) -> Result<Committed<U>> {
-        self.blocking(move |files| {
+        let unit = id.clone();
+        self.blocking_in_turn(&unit, move |files| {
             let create = U::creates(&events);
             let context = context(now(), token_key);
             // Events for a unit without rows are answered without creating a file.
@@ -376,7 +403,8 @@ impl Files {
 
     /// Reads a graph.
     pub async fn view(self: &Arc<Self>, id: UnitId, query: Query) -> Result<View> {
-        self.blocking(move |files| {
+        let unit = id.clone();
+        self.blocking_in_turn(&unit, move |files| {
             let found = files.with(&id, false, |database| {
                 let transaction = database.transaction()?;
                 Ok(view(&*transaction, &query)?)
@@ -388,7 +416,8 @@ impl Files {
 
     /// Reads a pool.
     pub async fn pool(self: &Arc<Self>, id: UnitId) -> Result<pool::Rows> {
-        self.blocking(move |files| {
+        let unit = id.clone();
+        self.blocking_in_turn(&unit, move |files| {
             Ok(files
                 .with(&id, false, |database| Ok(read_pool(database)?))?
                 .unwrap_or_default())
@@ -398,7 +427,8 @@ impl Files {
 
     /// What a unit has to do after a restart, or nothing if it has no rows.
     pub async fn wake(self: &Arc<Self>, id: UnitId) -> Result<Option<Woken>> {
-        self.blocking(move |files| {
+        let unit = id.clone();
+        self.blocking_in_turn(&unit, move |files| {
             let was_open = lock(&files.open).contains_key(&id);
             let woken = files.with(&id, false, |database| {
                 if identity(database, id.kind)?.is_none() {
@@ -438,7 +468,7 @@ impl Files {
     pub async fn erase(self: &Arc<Self>, id: UnitId, up_to: Millis) -> Result<()> {
         let unit = id.clone();
         let is_empty = self
-            .blocking(move |files| {
+            .blocking_in_turn(&id, move |files| {
                 let slot = files.slot(&unit);
                 let mut database = lock(&slot.database);
                 let path = files.path(&unit);
@@ -595,6 +625,11 @@ impl Files {
         .await
     }
 
+    /// Waits until all earlier changes of the catalog are stored.
+    pub async fn written(&self) -> Result<()> {
+        self.change(true, |_| Ok(())).await
+    }
+
     async fn catalog<T: Send + 'static>(
         self: &Arc<Self>,
         read: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
@@ -726,6 +761,37 @@ mod tests {
             .transact::<Graph>(id.clone(), events, 1)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "this stands for a long transaction"
+    )]
+    async fn requests_for_a_busy_graph_do_not_block_others() {
+        let directory = std::env::temp_dir().join(format!("stepwell-turn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let files = Files::open(&directory, 8).unwrap();
+        let [busy, other] = ["busy", "other"].map(|id| UnitId::graph(name("n"), name(id)));
+        submit(&files, &busy, 1).await;
+        submit(&files, &other, 1).await;
+        // A long transaction of the first graph, which ends when the second one was read.
+        let slot = files.enter(&busy);
+        let long = lock(&slot.database);
+        let mut waiting = tokio::task::JoinSet::new();
+        for _ in 0..4 * PARALLEL {
+            let (files, busy) = (files.clone(), busy.clone());
+            waiting.spawn(async move { files.wake(busy).await.unwrap().is_some() });
+        }
+        // All of them begin.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let time = std::time::Duration::from_secs(10);
+        let read = tokio::time::timeout(time, files.wake(other)).await;
+        assert!(read.expect("the other graph waits").unwrap().is_some());
+        drop(long);
+        assert!(waiting.join_all().await.into_iter().all(|found| found));
+        files.close();
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[tokio::test]

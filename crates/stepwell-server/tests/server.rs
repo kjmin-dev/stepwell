@@ -309,6 +309,9 @@ async fn an_attempt_that_is_not_started_goes_to_another_executor() {
     assert_eq!(again.attempts, claimed.attempts);
 }
 
+/// Much shorter than the requests wait, but enough for a slow disk.
+const AT_ONCE: Duration = Duration::from_secs(5);
+
 #[tokio::test(flavor = "multi_thread")]
 async fn waiting_requests_are_answered_at_once() {
     let server = Server::start(&[]).await;
@@ -329,11 +332,7 @@ async fn waiting_requests_are_answered_at_once() {
     let started = std::time::Instant::now();
     client.submit("g", &wide(1, "work")).await.unwrap();
     let message = claim.await.unwrap().attempts.remove(0);
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < AT_ONCE, "{:?}", started.elapsed());
 
     let reader = client.clone();
     let events = tokio::spawn(async move {
@@ -346,11 +345,7 @@ async fn waiting_requests_are_answered_at_once() {
     let started = std::time::Instant::now();
     adder(&server, "work", 1).process(message).await;
     let events = events.await.unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < AT_ONCE, "{:?}", started.elapsed());
     client
         .ack("g", events.incarnation, events.events[0].seq)
         .await

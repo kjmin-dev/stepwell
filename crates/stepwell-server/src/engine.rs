@@ -27,6 +27,8 @@ use crate::storage::{Machine, Storage, StorageError, now};
 const MAX_BATCH: usize = 256;
 /// Time after which a unit is woken if its transaction has failed.
 const RETRY: Millis = 1_000;
+/// Longest time after which a unit is woken if its transactions fail again and again.
+const LONGEST_RETRY: Millis = 60_000;
 /// Delays in milliseconds after which events are handled again if their transaction has failed and
 /// nobody waits for the answer. Afterwards, the core repeats them itself.
 const AGAIN: [u64; 4] = [250, 1_000, 4_000, 15_000];
@@ -71,7 +73,7 @@ impl<U: Handled> Drop for Handling<U> {
             tracing::error!(unit = %self.id, "a bug has interrupted a transaction; trying again");
         }
         self.engine.announce(&self.id);
-        self.engine.set_timer(&self.id, Some(now() + RETRY));
+        self.engine.set_retry(&self.id);
     }
 }
 
@@ -126,6 +128,8 @@ pub struct Engine {
     unrestored: Mutex<HashSet<UnitId>>,
     known_pools: Mutex<HashSet<UnitId>>,
     watchers: Mutex<HashMap<UnitId, Arc<Notify>>>,
+    /// Units in SQLite files whose last transactions have failed, and how many.
+    failing: Mutex<HashMap<UnitId, u32>>,
     active: AtomicUsize,
     idle: Notify,
     is_ready: AtomicBool,
@@ -241,6 +245,7 @@ impl Engine {
             unrestored: Mutex::default(),
             known_pools: Mutex::default(),
             watchers: Mutex::default(),
+            failing: Mutex::default(),
             active: AtomicUsize::new(0),
             idle: Notify::new(),
             is_ready: AtomicBool::new(false),
@@ -515,6 +520,21 @@ impl Engine {
         }
     }
 
+    /// Wakes a unit some time after a failure. The time doubles while its transactions fail.
+    fn set_retry(&self, id: &UnitId) {
+        if matches!(self.storage, Storage::Shared(_)) {
+            return;
+        }
+        let failures = {
+            let mut failing = lock(&self.failing);
+            let failures = failing.entry(id.clone()).or_default();
+            *failures += 1;
+            *failures
+        };
+        let delay = RETRY << (failures - 1).min(16);
+        self.set_timer(id, Some(now() + delay.min(LONGEST_RETRY)));
+    }
+
     #[allow(
         clippy::cast_precision_loss,
         reason = "durations are far below the limit"
@@ -650,7 +670,12 @@ async fn run_unit<U: Handled>(
                 }
             }
         };
-        let again = |item: &Item<U>| item.answer.is_none() && item.tries < AGAIN.len();
+        // With SQLite, the timer has a delay of its own.
+        let has_timer = matches!(engine.storage, Storage::Sqlite(_));
+        let again = |item: &Item<U>| {
+            let is_lost = item.answer.is_none() && !(has_timer && item.event == U::timer());
+            is_lost && item.tries < AGAIN.len()
+        };
         let again: Vec<(U::Event, usize)> = items
             .iter()
             .filter(|item| again(item))
@@ -685,6 +710,7 @@ async fn run_unit<U: Handled>(
                 notes,
                 wake_at,
             }) => {
+                lock(&engine.failing).remove(&id);
                 // This comes first, so that a client that has deleted a graph does not find it in
                 // the list any more.
                 U::finish(&engine, &id, notes, commands);
@@ -706,7 +732,7 @@ async fn run_unit<U: Handled>(
                 for answer in handling.answers.drain(..).flatten() {
                     let _ = answer.send(Err(error.clone()));
                 }
-                engine.set_timer(&id, Some(now() + RETRY));
+                engine.set_retry(&id);
                 let again = again.into_iter().flat_map(|(event, tries)| {
                     let events = U::again(event).into_iter();
                     events.map(move |event| Item {
@@ -756,18 +782,24 @@ async fn run_timers(engine: Arc<Engine>) {
 
 /// Checks units whose timer should have run long ago.
 async fn run_sweep(engine: Arc<Engine>, files: Arc<Files>) {
+    let mut is_full = false;
     while !engine.is_stopping() {
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_mins(1)) => {}
-            () = engine.stopped() => return,
+        // After a full list, more units may be due. The next one must not contain the same units.
+        if !(is_full && files.written().await.is_ok()) {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_mins(1)) => {}
+                () = engine.stopped() => return,
+            }
         }
         let due = match files.due(SWEEP).await {
             Ok(due) => due,
             Err(error) => {
                 tracing::error!(%error, "the catalog cannot be read");
+                is_full = false;
                 continue;
             }
         };
+        is_full = due.len() >= SWEEP as usize;
         for unit in due {
             let started = now();
             let result = match files.wake(unit.clone()).await {
@@ -796,7 +828,11 @@ async fn run_sweep(engine: Arc<Engine>, files: Arc<Files>) {
                     files.erase(unit, started - catalog::GRACE).await
                 }
                 Ok(None) => files.set_check(unit, None, now() + catalog::IDLE).await,
-                Err(error) => Err(error),
+                Err(error) => {
+                    // Others must not wait because of this one.
+                    let next = now() + catalog::GRACE;
+                    files.set_check(unit, None, next).await.and(Err(error))
+                }
             };
             if let Err(error) = result {
                 tracing::error!(%error, "the sweep has failed");
@@ -1100,6 +1136,29 @@ mod tests {
         assert_eq!(lock(&bench.0.failures)[&pool], 0);
         // The graph itself would repeat its report after ten seconds.
         assert!(started.elapsed() < Duration::from_secs(9));
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_always_fails_is_woken_less_and_less_often() {
+        let bench = Bench::new("stepwell-failing");
+        let engine = &bench.0;
+        let id = UnitId::pool(name("n"), name("p"));
+        lock(&engine.failures).insert(id.clone(), 9);
+        let mut delays = Vec::new();
+        for _ in 0..9 {
+            let error = engine.ask::<Pool>(&id, pool::Event::Resume).await;
+            assert_eq!(error.unwrap_err().code, ErrorCode::Overloaded);
+            // The answer comes before the timer is set.
+            while lock(&engine.pools.0).contains_key(&id) {
+                tokio::task::yield_now().await;
+            }
+            let wake_at = lock(&engine.timers.times).1[&id];
+            // A part of the first second may be over.
+            delays.push((wake_at - now()).unsigned_abs().div_ceil(1_000));
+        }
+        assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        engine.ask::<Pool>(&id, pool::Event::Resume).await.unwrap();
+        assert!(lock(&engine.failing).is_empty());
     }
 
     #[test]

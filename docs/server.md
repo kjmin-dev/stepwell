@@ -94,7 +94,7 @@ Storage uses `rusqlite` (with bundled SQLite), `tokio-postgres` (which can send 
 
 If a transaction fails, for example because the connection to the database is lost, the callers get an error and send their requests again. Nobody waits for timers, for the messages between graphs and pools, and for the outcomes of pushes. The server handles these again itself, after 0.25, 1, 4, and 15 seconds, which is safe because the core expects [repeated messages](core.md#internal-messages). The core would repeat them as well, but only after 10 seconds to a minute.
 
-If a bug interrupts a transaction, the callers that wait for it get the error `internal`, and the graph or pool is woken again one second later.
+If a bug interrupts a transaction, the callers that wait for it get the error `internal`, and the graph or pool is woken again one second later. With SQLite, the same happens after every failed transaction, and the time doubles up to a minute while a unit keeps failing, for example because its file is damaged.
 
 ### With SQLite
 
@@ -108,10 +108,10 @@ pools/<first two digits>/<SHA-256 of "namespace|pool">.db
 ```
 
 - The server holds an exclusive lock on `stepwell.lock` while it runs. A second server on the same directory exits with an error.
-- Transactions run on blocking threads, at most 64 at the same time. A database is closed after 60 seconds without an event, or after about ten if its next timer comes more than a minute later, as in a graph that has settled. One that stays open frees its compiled statements and pages after the same ten seconds, which is about half of its memory. At most `limits.open_databases` are open at a time. If more are needed, the server closes the one that has been idle the longest, which costs about as much as a transaction. The limit should therefore be higher than the number of graphs and pools that are active at the same time. An open database uses about 0.4 MB of memory, and up to 1 MB more if the graph is large.
+- Transactions run on blocking threads, at most 64 at the same time. Requests for the same graph or pool wait for each other before they take one of these places, so many readers of a busy graph do not delay the others. A database is closed after 60 seconds without an event, or after about ten if its next timer comes more than a minute later, as in a graph that has settled. One that stays open frees its compiled statements and pages after the same ten seconds, which is about half of its memory. At most `limits.open_databases` are open at a time. If more are needed, the server closes the one that has been idle the longest, which costs about as much as a transaction. The limit should therefore be higher than the number of graphs and pools that are active at the same time. An open database uses about 0.4 MB of memory, and up to 1 MB more if the graph is large.
 - Every open database needs two files. The server raises its own limit for open files as far as the system allows, up to 65,536, and uses at most a quarter of it for the number of databases. It logs a warning if that is less than the setting.
 - Changes to the catalog are collected and written by one thread. A submission is confirmed only after the graph is in the catalog.
-- Timers are kept in memory, ordered by time. The sweep is the same as on Cloudflare. It starts when all units are [restored](#after-a-start).
+- Timers are kept in memory, ordered by time. The sweep is the same as on Cloudflare, except that it continues at once if more than 500 units are due. It starts when all units are [restored](#after-a-start).
 - Time never goes backwards. If the system clock is set back, the time of the server continues at half the speed until the system clock has caught up. Leases and timers last up to twice as long during that time, which is safe.
 - Attempts waiting for an executor are kept in memory for each route, ordered by class and age. They are lost when the server stops, and offered again [after the next start](#after-a-start).
 - A request that waits for events reads the graph again only when the server announces a change. It announces every commit that appends an event or makes the graph disappear, right after the commit, and every transaction with an unknown outcome. The request starts to listen before it reads, so it cannot miss anything.
@@ -122,7 +122,7 @@ Timers, offers, and the knowledge of which pushes are on their way exist only in
 
 Only the task that handles the events of a unit restores it, always before the first event. An early request to a graph therefore restores that graph at once. Since no transaction of the unit can run in between, an old timer never replaces a newer one, and an attempt that was started or withdrawn after the start is never offered again. Executors that ask before an attempt is offered wait for it as usual.
 
-If a unit cannot be read, the server logs the error and tries again after one minute, or before the next event of that unit.
+If a unit cannot be read, the server logs the error and tries again, first soon and then once a minute, or before the next event of that unit.
 
 ### With a shared database
 
