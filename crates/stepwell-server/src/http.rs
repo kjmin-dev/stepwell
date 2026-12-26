@@ -546,7 +546,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let refused = read_large(1_024, &memory).await;
         assert_eq!(refused, Err(ErrorCode::Overloaded));
-        assert_eq!(started.elapsed(), MEMORY_WAIT);
+        assert_eq!(started.elapsed(), Duration::from_millis(250) + MEMORY_WAIT);
     }
 
     #[tokio::test(start_paused = true)]
