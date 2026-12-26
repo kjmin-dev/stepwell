@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use stepwell_core::Name;
 use stepwell_core::graph::{
-    Caller, Code, Dispatch, Event, Reject, Reply, Report, Started, admit_inputs,
+    Caller, Code, Dispatch, Event, Reject, Reply, Report, Save, Started, admit_inputs,
 };
 use stepwell_core::hash::Hash;
 use stepwell_core::model::{Outcome, TaskState};
@@ -43,6 +43,11 @@ struct Execution {
     output: Option<String>,
     report: Option<Report>,
     reported: u32,
+    generation: u32,
+    /// Number of the last checkpoint that was sent.
+    saved: u32,
+    /// Checkpoints without an answer, by the time at which they were sent.
+    saving: BTreeMap<i64, u32>,
 }
 
 #[derive(Default)]
@@ -51,6 +56,9 @@ pub(crate) struct Executors {
     count: usize,
     working: BTreeMap<Name, BTreeSet<usize>>,
     admitted: BTreeMap<(Name, i64, u32), usize>,
+    /// For each graph, incarnation, task and generation, the last checkpoint that the engine has
+    /// confirmed.
+    confirmed: BTreeMap<(Name, i64, Name, u32), u32>,
 }
 
 impl Executors {
@@ -95,6 +103,21 @@ pub(crate) fn digest(kind: &str, output: &str) -> Hash {
     })
 }
 
+/// Identifies the checkpoints of a generation.
+fn checkpoint_key(execution: &Execution) -> (Name, i64, Name, u32) {
+    let (graph, caller) = (&execution.dispatch.graph, &execution.caller);
+    (
+        graph.id.clone(),
+        graph.incarnation,
+        caller.task.clone(),
+        execution.generation,
+    )
+}
+
+fn checkpoint(generation: u32, number: u32) -> Vec<u8> {
+    format!("[{generation},{number}]").into_bytes()
+}
+
 impl World<'_> {
     pub fn dispatched(&mut self, dispatch: Dispatch) {
         let id = self.executors.count;
@@ -119,6 +142,9 @@ impl World<'_> {
                 output: None,
                 report: None,
                 reported: 0,
+                generation: 0,
+                saved: 0,
+                saving: BTreeMap::new(),
             },
         );
         self.ask_to_start(id);
@@ -157,6 +183,12 @@ impl World<'_> {
                     // Answers can overtake each other.
                     execution.lease_end = execution.lease_end.max(sent + lease.lease_ms);
                 }
+                if let Some(number) = execution.saving.remove(&sent) {
+                    let key = checkpoint_key(execution);
+                    let confirmed = self.executors.confirmed.entry(key).or_default();
+                    *confirmed = number.max(*confirmed);
+                    self.count("saved");
+                }
             }
             Reply::Completed(_) => execution.phase = Phase::Reported,
             Reply::Rejected(Reject { code, .. }) => {
@@ -192,6 +224,7 @@ impl World<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines, reason = "one step after the other")]
     fn begin(&mut self, id: usize, sent: i64, started: &Started) {
         let (now, lease) = (self.now, started.lease);
         let Some(execution) = self.executors.all.get_mut(&id) else {
@@ -210,12 +243,32 @@ impl World<'_> {
         if first != id {
             return self.fail("two executors were admitted for one attempt");
         }
+        execution.generation = started.generation;
+        let key = checkpoint_key(execution);
+        if let Some(Save { number, value }) = &started.checkpoint {
+            execution.saved = *number;
+            if **value != *checkpoint(started.generation, *number) {
+                return self.fail("an executor got the checkpoint of something else");
+            }
+        }
         execution.lease_end = sent + lease.lease_ms;
         execution.end = sent + lease.remaining_ms;
         execution.heartbeat = started.heartbeat_ms;
         if now >= execution.lease_end.min(execution.end) {
             return self.stop(id, Phase::Stopped);
         }
+        // An answer that arrives later than this may be older than the next attempt.
+        let saved = execution.saved;
+        let confirmed = self.executors.confirmed.get(&key).copied();
+        if saved < confirmed.unwrap_or(0) {
+            return self.fail("a checkpoint that was saved is missing");
+        }
+        if saved > 0 {
+            self.count("continued");
+        }
+        let Some(execution) = self.executors.all.get_mut(&id) else {
+            return;
+        };
         // Read the inputs.
         let data = self
             .store
@@ -274,6 +327,8 @@ impl World<'_> {
             } else {
                 self.rng.millis(900_000)
             }
+        } else if self.config.long && !self.outage.contains(&now) {
+            60_000 + self.rng.millis(1_200_000)
         } else {
             self.rng.millis(40_000)
         };
@@ -300,7 +355,19 @@ impl World<'_> {
                 }
             }
             Tick::Heartbeat if working => {
-                let event = Event::Heartbeat(execution.caller.clone());
+                let saves = self.rng.chance(50);
+                let Some(execution) = self.executors.all.get_mut(&id) else {
+                    return;
+                };
+                let save = saves.then(|| {
+                    execution.saved += 1;
+                    execution.saving.insert(now, execution.saved);
+                    Save {
+                        number: execution.saved,
+                        value: checkpoint(execution.generation, execution.saved).into(),
+                    }
+                });
+                let event = Event::Heartbeat(execution.caller.clone(), save);
                 let pause = execution.heartbeat;
                 self.call(id, event);
                 self.after(pause, Action::Executor(id, Tick::Heartbeat));
@@ -358,6 +425,9 @@ impl World<'_> {
                 Outcome::Unavailable,
                 Outcome::Unavailable,
                 Outcome::Operator,
+                Outcome::Interrupted,
+                Outcome::Interrupted,
+                Outcome::Timeout,
             ])
         } else {
             return self.success(id);
@@ -380,7 +450,9 @@ impl World<'_> {
         execution.reported += 1;
         execution.report = Some(report.clone());
         let event = Event::Complete(execution.caller.clone(), report);
+        let graph = execution.dispatch.graph.id.clone();
         self.call(id, event);
+        self.last_report_sent(&graph);
         self.after(1_000, Action::Executor(id, Tick::ReportAgain));
     }
 }

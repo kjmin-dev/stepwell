@@ -2,13 +2,13 @@
 
 use stepwell_core::Name;
 use stepwell_core::columns::{
-    ATTEMPT, DEP, EVENT, GRAPH, LINK, Read, Row as _, SLOT, TASK, Value, attempt, bytes, dep, edge,
-    event, graph, hash, int, link, name, number, slot, task,
+    ATTEMPT, DEP, GRAPH, LINK, Read, Row as _, SLOT, TASK, Value, attempt, bytes, checkpoint, dep,
+    edge, event, graph, hash, int, link, name, number, slot, task,
 };
 use stepwell_core::graph::{Change, Command, Graph, Load, Rows};
-use stepwell_core::model::{Outcome, TaskRow, TaskState};
+use stepwell_core::model::{Checkpoint, Outcome, TaskRow, TaskState};
 
-use crate::batch::{Param, Query, Writes};
+use crate::batch::{Param, Query, Writes, events_until, until};
 use crate::database::Machine;
 use crate::driver::Row;
 use crate::tables::{
@@ -81,6 +81,7 @@ struct Attempts<'a> {
     tasks: Vec<&'a Name>,
     numbers: Vec<u32>,
     bodies: Vec<&'a Name>,
+    checkpoints: Vec<&'a Name>,
     parents: Vec<&'a Name>,
 }
 
@@ -115,7 +116,8 @@ impl<'a> Attempts<'a> {
             queries.push(Query::new(
                 format!(
                     "SELECT b.task_no, b.payload, (SELECT count(*) FROM edge e \
-                     WHERE e.graph_no = b.graph_no AND e.child = b.task_no) \
+                     WHERE e.graph_no = b.graph_no AND e.child = b.task_no), \
+                     b.checkpoint, b.checkpoint_generation, b.checkpoint_no \
                      FROM task_body b WHERE b.graph_no = $1 AND b.task_no IN {{{OF}}}"
                 ),
                 vec![no.into(), names(&self.bodies)],
@@ -124,6 +126,27 @@ impl<'a> Attempts<'a> {
                     rows.payloads
                         .push((no, bytes(row, 1, "task_body.payload")?));
                     rows.dep_counts.push((no, number(row, 2, "count")?));
+                    if let Some(saved) = checkpoint(row, 3)? {
+                        let value = Some(saved.value);
+                        rows.checkpoints
+                            .push((no, saved.generation, saved.number, value));
+                    }
+                    Ok(())
+                },
+            ));
+        }
+        if !self.checkpoints.is_empty() {
+            queries.push(Query::new(
+                format!(
+                    "SELECT task_no, checkpoint_generation, checkpoint_no FROM task_body \
+                     WHERE graph_no = $1 AND task_no IN {{{OF}}} AND checkpoint_no IS NOT NULL"
+                ),
+                vec![no.into(), names(&self.checkpoints)],
+                |row, rows| {
+                    let generation = number(row, 1, "task_body.checkpoint_generation")?;
+                    let position = number(row, 2, "task_body.checkpoint_no")?;
+                    let no = number(row, 0, "task_body.task_no")?;
+                    rows.checkpoints.push((no, generation, position, None));
                     Ok(())
                 },
             ));
@@ -165,8 +188,8 @@ fn dependents(no: i64, parents: &[u32], queries: &mut Queries<'_>) {
     ));
 }
 
-fn resolve(no: i64, tasks: &[u32], results: &[u32], queries: &mut Queries<'_>) {
-    queries.push(Query::new(
+fn resolve<'a>(no: i64, tasks: &[u32]) -> Query<'a, Rows> {
+    Query::new(
         format!(
             "SELECT {DEP} FROM edge e LEFT JOIN task p ON p.graph_no = e.graph_no \
              AND p.task_no = e.parent WHERE e.graph_no = $1 AND e.child = ANY($2)"
@@ -176,20 +199,34 @@ fn resolve(no: i64, tasks: &[u32], results: &[u32], queries: &mut Queries<'_>) {
             rows.deps.push(dep(row)?);
             Ok(())
         },
-    ));
-    if !results.is_empty() {
-        queries.push(Query::new(
-            "SELECT task_no, result FROM task_body \
-             WHERE graph_no = $1 AND task_no = ANY($2) AND result IS NOT NULL",
-            vec![no.into(), ints(results)],
-            |row, rows| {
-                let result = bytes(row, 1, "task_body.result")?;
+    )
+}
+
+fn results<'a>(no: i64, tasks: &[u32], limit: usize) -> Query<'a, Rows> {
+    let sql = until(
+        "SELECT task_no AS no, task_no AS place FROM task_body \
+         WHERE graph_no = $1 AND task_no = ANY($2)",
+        (
+            "task_body",
+            "task_no",
+            "coalesce(octet_length(b.result), 0)",
+        ),
+        "$3",
+        "b.task_no, b.result",
+        "LEFT JOIN task_body b ON b.graph_no = $1 AND b.task_no = c.no",
+    );
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    Query::new(
+        sql,
+        vec![no.into(), ints(tasks), limit.into()],
+        |row, rows| {
+            if let Some(result) = row.blob(1) {
                 rows.results
                     .push((number(row, 0, "task_body.task_no")?, result));
-                Ok(())
-            },
-        ));
-    }
+            }
+            Ok(())
+        },
+    )
 }
 
 fn due(no: i64, now: i64, limit: u32, queries: &mut Queries<'_>) {
@@ -280,6 +317,26 @@ const TASK_STATE: &[&str] = &[
     "result_digest",
     "wake_at",
 ];
+
+const FINISHED_WITH_RESULT: [&str; 5] = [
+    "task_no",
+    "result",
+    "checkpoint",
+    "checkpoint_generation",
+    "checkpoint_no",
+];
+const FINISHED_WITH_ERROR: [&str; 5] = [
+    "task_no",
+    "error",
+    "checkpoint",
+    "checkpoint_generation",
+    "checkpoint_no",
+];
+
+/// Values for the columns above. A finished task does not need its checkpoint any more.
+fn finished(no: u32, outcome: Value<'_>) -> Vec<Value<'_>> {
+    vec![no.into(), outcome, Value::Null, Value::Null, Value::Null]
+}
 
 fn update_task<'a>(row: &'a TaskRow, timer: bool, writes: &mut Writes<'a>) {
     let mut values = vec![
@@ -377,6 +434,7 @@ impl Machine for Graph {
                     task,
                     attempt,
                     body,
+                    checkpoint,
                     dependents,
                 } => {
                     attempts.tasks.push(task);
@@ -384,12 +442,16 @@ impl Machine for Graph {
                     if *body {
                         attempts.bodies.push(task);
                     }
+                    if *checkpoint {
+                        attempts.checkpoints.push(task);
+                    }
                     if *dependents {
                         attempts.parents.push(task);
                     }
                 }
                 Load::Dependents(parents) => dependents(no, parents, &mut queries),
-                Load::Resolve { tasks, results } => resolve(no, tasks, results, &mut queries),
+                Load::Resolve(tasks) => queries.push(resolve(no, tasks)),
+                Load::Results { tasks, bytes } => queries.push(results(no, tasks, *bytes)),
                 Load::Ready { pool, classes } => {
                     queries.push(Query::new(
                         format!(
@@ -458,7 +520,10 @@ impl Machine for Graph {
                     },
                 )),
                 Load::Events { limit } => queries.push(Query::new(
-                    format!("SELECT {EVENT} FROM event WHERE graph_no = $1 ORDER BY seq LIMIT $2"),
+                    events_until(
+                        "SELECT seq AS no, seq AS place FROM event WHERE graph_no = $1 \
+                         ORDER BY seq LIMIT $2",
+                    ),
                     vec![no.into(), (*limit).into()],
                     |row, rows| {
                         rows.events.push(event(row)?);
@@ -561,6 +626,7 @@ impl Machine for Graph {
                         row.pool_id.as_str().into(),
                         row.class.into(),
                         row.max_tries.into(),
+                        row.max_attempts.into(),
                         row.spec_hash.as_bytes().as_slice().into(),
                         row.generation.into(),
                         row.state.code().into(),
@@ -586,6 +652,7 @@ impl Machine for Graph {
                         "pool_id",
                         "class",
                         "max_tries",
+                        "max_attempts",
                         "spec_hash",
                     ],
                     vec![
@@ -594,6 +661,7 @@ impl Machine for Graph {
                         row.pool_id.as_str().into(),
                         row.class.into(),
                         row.max_tries.into(),
+                        row.max_attempts.into(),
                         row.spec_hash.as_bytes().as_slice().into(),
                     ],
                 );
@@ -617,12 +685,32 @@ impl Machine for Graph {
                 vec![row.child.into(), row.parent.into(), row.on.code().into()],
             ),
             Change::SetResult(no, result) => {
-                let row = vec![(*no).into(), (&**result).into()];
-                writes.update(&BODIES, &["task_no", "result"], row);
+                let row = finished(*no, (&**result).into());
+                writes.update(&BODIES, &FINISHED_WITH_RESULT, row);
+            }
+            Change::SetCheckpoint(no, checkpoint) => {
+                let Checkpoint {
+                    generation,
+                    number,
+                    value,
+                } = checkpoint;
+                let row = vec![
+                    (*no).into(),
+                    (&**value).into(),
+                    (*generation).into(),
+                    (*number).into(),
+                ];
+                let columns = &[
+                    "task_no",
+                    "checkpoint",
+                    "checkpoint_generation",
+                    "checkpoint_no",
+                ];
+                writes.update(&BODIES, columns, row);
             }
             Change::SetError(no, error) => {
-                let row = vec![(*no).into(), (&**error).into()];
-                writes.update(&BODIES, &["task_no", "error"], row);
+                let row = finished(*no, (&**error).into());
+                writes.update(&BODIES, &FINISHED_WITH_ERROR, row);
             }
             Change::InsertAttempt(row) => writes.insert(
                 &ATTEMPTS,
@@ -668,6 +756,9 @@ impl Machine for Graph {
                     row.error_class.map(Outcome::code).into(),
                 ],
             ),
+            Change::DeleteAttempt(task, attempt) => {
+                writes.delete(&ATTEMPTS, vec![(*task).into(), (*attempt).into()]);
+            }
             Change::InsertSlot(row) => writes.insert(
                 &SLOTS,
                 vec![

@@ -36,7 +36,7 @@ Each run picks a random probability for each fault, so some runs have almost no 
 | Misbehaving service | Failures of every class |
 | Restart from a backup | All units roll back to an earlier state at once, followed by `Recover` |
 
-Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and resumes stopped pools. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached.
+Every second name differs from another one only in the case of a letter, and all contain the character `@`, because databases treat both in different ways. The application submits graphs with random dependencies, amends them at random times, cancels them, deletes them, and reuses the same IDs. An operator changes capacities and limits per owner, and resumes stopped pools. In some runs, attempts take many minutes in larger pools, and all services are down for a while, so that pools recover while their trials are still running. `FOLLOW_UP_ROWS` is lowered to 4 in half of the runs, because a limit of 1,000 would rarely be reached. `FOLLOW_UP_BYTES` is lowered to 30 in half of them, independently. For the same reason, a timer handles only one task in half of the runs. In some runs, the application cancels a graph at the moment when its last task finishes.
 
 ### Checks
 
@@ -45,8 +45,13 @@ After each step, the simulator checks the [invariants](design.md#invariants) and
 - `open_tasks` and `deps_left` agree with the task states.
 - A `granted` or `running` task has a current attempt in the same state, a slot in use, and a timer.
 - A slot in use belongs to a current attempt or has a `wake_at`.
+- `tries` and `attempts` of a task agree with its attempts and stay within `max_tries` and `max_attempts`.
+- An executor that starts an attempt gets the newest checkpoint of its generation that the engine has confirmed.
+- A `canceled` graph has at least one `canceled` task, because a graph without open tasks settles.
 - A `blocked` task without open dependencies has a `wake_at`, as does any unconfirmed pool link.
 - The number of executors actively working according to their own clocks never exceeds the highest capacity that the pool has had, because attempts that are already running may continue after a reduction. The simulator measures this directly on the simulated executors rather than deriving it from engine rows.
+- A pool grants no slots beyond its current limit. A `probing` pool at most doubles its trials, and only after all of them were held and a minute has passed. If it could add trials, it does so or has a timer.
+- No slot is granted to an owner beyond `max_per_owner`, and an `open` pool without reservations leaves a slot free only if no other owner is waiting.
 
 After some time, all faults stop. A simulated operator still resumes stopped pools. The run must then come to rest: all graphs settled or canceled, all events acknowledged, no slots in use, and no demand left. **A run that ends in any other way is a failure**, even if nothing remains scheduled. A passing run is worthless if its checks were never reached, so the simulator counts how often each kind of transition, fault, and comparison occurred, and CI fails if any of them never did.
 
@@ -60,6 +65,8 @@ In half of the runs, executors compute their results from the payload and inputs
 |---|---|
 | Ignore `last_slot` | Simulation |
 | Release the slot of a superseded attempt at once | Simulation |
+| Handle a due task without its attempt | Simulation |
+| Cancel a graph after its last task has finished | Simulation |
 | Admit a second executor | Simulation |
 | Store a follow-up without `wake_at` | Simulation |
 | Apply a report with an old `seq` | Simulation |
@@ -70,8 +77,16 @@ In half of the runs, executors compute their results from the payload and inputs
 | Let the timer of a running task come after its lease | Simulation |
 | Forget to store a task that is resolved later | Simulation |
 | Count generations from 1 for each task | Simulation |
+| Ignore the limit of an owner | Simulation |
+| Let an owner at its limit block the others | Simulation |
+| Add trials before the wait is over | Simulation |
 | Accept a grant of any age | Unit test |
+| Run a task again if its result is beyond `FOLLOW_UP_BYTES` | Unit test |
 | Ignore the incarnation in the pool | Unit test |
+| Ignore `max_attempts` | Simulation |
+| Bring back an older checkpoint | Simulation |
+| Use the checkpoint of an earlier generation | Simulation |
+| Count an interruption as a try | Simulation |
 
 ### Reproducing a failure
 
@@ -85,7 +100,8 @@ Before the transitions in core.md were written down, they were tested with a sma
 
 `stepwell-sim` accepts any implementation of its trait `Database`, which runs the events of one transaction and returns all rows of a graph or pool.
 
-- The same seeds run in memory and against every database at the same time. Every transaction must have the same outcome, and all rows are compared for every tenth transaction and at the end of a run. Some transactions are rolled back first and then repeated.
+- The same seeds run in memory and against every database at the same time. Every transaction must have the same outcome, and all rows are compared for every tenth transaction and at the end of a run. Some transactions are rolled back first and then repeated. A page of every list is compared as well.
+- A graph with several megabytes of results is read page by page. Every page must be the same as in memory, and the tests count the bytes that the database returns for it.
 - On the shared databases, two instances change the same pool at the same time, and a migration is interrupted at different moments and started twice at once.
 - On SQLite, the plan of every query is checked for the expected indexes. PostgreSQL may not use sequential scans in the server's connections, so a query without a fitting index would show up in the performance test.
 - Every released schema is migrated and tested, as described in [storage.md](storage.md#tests-that-enforce-this).
@@ -109,7 +125,7 @@ The tests in `crates/stepwell-server/tests` start the real executable and use it
 
 The graph must settle, the application must have received every finished generation of each task as one event, and concurrent attempts must never exceed the capacity of a pool.
 
-Other tests cover restoring a backup with `recover`, changing the configuration while the server runs, an attempt that its executor loses, and the shutdown sequence.
+Unit tests of the server cover events that arrive before their unit is restored. Other tests cover restoring a backup with `recover`, changing the configuration while the server runs, an attempt that its executor loses, and the shutdown sequence.
 
 ### On Cloudflare
 
@@ -147,7 +163,7 @@ These results do not come from the reference hardware. They were measured on 202
 | From the end of a task to the start of the next one, median | 1.4 ms | 3.3 ms | 7.0 ms |
 | The same, 99th percentile | 4.3 ms | 8.4 ms | 28.4 ms |
 
-Each scenario ran 10,000 tasks. After all of them, the server used 250 MB of memory with SQLite and less than 120 MB with a shared database. With 1,000 graphs, the rate stays above half of that of a single graph.
+Each scenario ran 10,000 tasks. After all of them, the server used 430 MB of memory with SQLite, most of it for 1,000 open databases, and less than 120 MB with a shared database. With 1,000 graphs, the rate stays above half of that of a single graph.
 
 On the local Workers runtime, one graph reached 67 to 150 tasks per second. Results from a Cloudflare account do not exist yet.
 

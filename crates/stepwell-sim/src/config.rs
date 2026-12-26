@@ -1,5 +1,7 @@
 //! What happens in a run, derived from a seed.
 
+use stepwell_core::constants::FOLLOW_UP_BYTES;
+
 use crate::rng::Rng;
 
 /// Probabilities in percent.
@@ -49,16 +51,24 @@ pub struct Config {
     pub exact: bool,
     /// Whether a graph is canceled.
     pub cancel: bool,
+    /// Whether a graph is canceled while the report of its last open task is on its way.
+    pub cancel_at_end: bool,
     /// Whether a graph is deleted and submitted again under the same ID.
     pub recreate: bool,
     /// Whether the settings of a pool change.
     pub configure: bool,
     /// Whether the external services are down for a while.
     pub outage: bool,
+    /// Whether attempts run for minutes, in larger pools and graphs.
+    pub long: bool,
     /// Whether all units go back to an earlier state.
     pub restore: bool,
     /// Rows after which follow-ups move to the next transaction.
     pub follow_up_rows: usize,
+    /// Rows that one timer event handles.
+    pub timer_rows: u32,
+    /// Bytes of reused results after which follow-ups move to the next transaction.
+    pub follow_up_bytes: usize,
     /// How long a unit collects events before it handles them together.
     pub collect_ms: i64,
     /// Probabilities of faults.
@@ -86,21 +96,26 @@ impl Config {
             refuse: up_to(30),
         };
         let exact = rng.chance(50);
+        let long = rng.chance(8);
         Self {
             seed,
             graphs: 1 + rng.below(4),
-            tasks: if rng.chance(10) { 40 } else { 10 },
+            tasks: if long || rng.chance(10) { 40 } else { 10 },
             pools: 1 + rng.below(3),
             edits: rng.below(4),
             exact,
             cancel: !exact && rng.chance(40),
             recreate: !exact && rng.chance(40),
             configure: rng.chance(40),
-            outage: rng.chance(20),
+            outage: long || rng.chance(20),
+            long,
             restore: rng.chance(20),
             follow_up_rows: if rng.chance(50) { 4 } else { 1_000 },
             collect_ms: *rng.pick(&[0, 0, 50, 1_000]),
+            follow_up_bytes: if rng.chance(50) { 30 } else { FOLLOW_UP_BYTES },
             faults,
+            timer_rows: if rng.chance(50) { 1 } else { 1_000 },
+            cancel_at_end: !exact && rng.chance(20),
         }
     }
 
@@ -128,12 +143,16 @@ impl Config {
         with(&|c| c.pools = (c.pools - 1).max(1));
         with(&|c| c.edits = c.edits.saturating_sub(1));
         with(&|c| c.cancel = false);
+        with(&|c| c.cancel_at_end = false);
         with(&|c| c.recreate = false);
         with(&|c| c.configure = false);
         with(&|c| c.outage = false);
+        with(&|c| c.long = false);
         with(&|c| c.restore = false);
         with(&|c| c.collect_ms = 0);
         with(&|c| c.follow_up_rows = 1_000);
+        with(&|c| c.timer_rows = 1_000);
+        with(&|c| c.follow_up_bytes = FOLLOW_UP_BYTES);
         with(&|c| c.faults.loss = 0);
         with(&|c| c.faults.repeat = 0);
         with(&|c| c.faults.delay = 0);

@@ -2,14 +2,16 @@
 
 use std::sync::Arc;
 
+use stepwell_core::constants::PAGE_BYTES;
+use stepwell_core::event::batch_len;
 use stepwell_core::graph::admit_inputs;
 use stepwell_core::model::{GraphState, TaskRow, TaskState};
 use stepwell_core::view::{HISTORY, Input, Page, Query, TaskDetail, TaskItem, View};
 
 use crate::graph::counts;
 use crate::rows::{
-    ATTEMPT, DEP, DEP_COLUMNS, EVENT, GRAPH, Read, TASK, TASK_COLUMNS, attempt, bytes, dep, event,
-    graph, read, task,
+    ATTEMPT, DEP, DEP_COLUMNS, GRAPH, Read, TASK, TASK_COLUMNS, attempt, bytes, dep, event,
+    events_until, graph, item_size, read, task, until,
 };
 use crate::{Connection, Error, Row};
 
@@ -47,10 +49,18 @@ pub fn view<C: Connection>(db: &C, query: &Query) -> Result<View, Error<C::Error
         if let Err(reject) = admit_inputs(found.as_ref(), running.as_ref(), caller, *now) {
             return Ok(View::Refused(reject));
         }
-        let sql = format!(
-            "SELECT {DEP}, b.result, b.error FROM edge e JOIN task p ON p.task_no = e.parent \
-             JOIN task_body b ON b.task_no = e.parent \
-             WHERE e.child = ?1 AND p.task_key > ?2 ORDER BY p.task_key LIMIT ?3"
+        let sql = until(
+            "SELECT e.parent AS no, p.task_key AS place FROM edge e \
+             JOIN task p ON p.task_no = e.parent \
+             WHERE e.child = ?1 AND p.task_key > ?2 ORDER BY p.task_key LIMIT ?3",
+            ("task_body", "task_no", &item_size()),
+            PAGE_BYTES,
+            &format!(
+                "SELECT {DEP}, b.result, b.error FROM chosen c \
+                 CROSS JOIN edge e ON e.child = ?1 AND e.parent = c.no \
+                 CROSS JOIN task p ON p.task_no = c.no \
+                 CROSS JOIN task_body b ON b.task_no = c.no"
+            ),
         );
         let after = after.as_deref().unwrap_or("");
         let inputs = read(
@@ -88,10 +98,18 @@ pub fn view<C: Connection>(db: &C, query: &Query) -> Result<View, Error<C::Error
             } else {
                 "AND ?3 IS NULL"
             };
-            let sql = format!(
-                "SELECT {TASK}, b.result, b.error FROM task t \
-                 JOIN task_body b ON b.task_no = t.task_no \
-                 WHERE t.task_no > ?1 {filter} ORDER BY t.task_no LIMIT ?2"
+            let sql = until(
+                &format!(
+                    "SELECT t.task_no AS no, t.task_no AS place FROM task t \
+                     WHERE t.task_no > ?1 {filter} ORDER BY t.task_no LIMIT ?2"
+                ),
+                ("task_body", "task_no", &item_size()),
+                PAGE_BYTES,
+                &format!(
+                    "SELECT {TASK}, b.result, b.error FROM chosen c \
+                     CROSS JOIN task t ON t.task_no = c.no \
+                     CROSS JOIN task_body b ON b.task_no = c.no"
+                ),
             );
             let state = state.map(TaskState::code);
             let items = read(
@@ -135,11 +153,11 @@ pub fn view<C: Connection>(db: &C, query: &Query) -> Result<View, Error<C::Error
             })))
         }
         Query::Events { after, limit } => {
-            let sql = format!("SELECT {EVENT} FROM event WHERE seq > ?1 ORDER BY seq LIMIT ?2");
+            let sql = events_until(
+                "SELECT seq AS no, seq AS place FROM event WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+            );
             let mut events = read(db, &sql, &[(*after).into(), (*limit).into()], event)?;
-            let count =
-                stepwell_core::event::batch_len(&events, stepwell_core::constants::PAGE_BYTES);
-            events.truncate(count);
+            events.truncate(batch_len(&events, PAGE_BYTES));
             Ok(View::Events(found, events))
         }
         Query::Inputs { .. } => Ok(View::Missing),

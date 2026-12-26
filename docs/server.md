@@ -42,6 +42,7 @@ tls = "verify"
 [limits]
 requests = 1024
 waiting_requests = 10000
+open_databases = 2048
 shutdown_seconds = 30
 
 [[tokens]]
@@ -71,6 +72,7 @@ current = 1
 | `database.ca_file` | None | Certificates in PEM format that are trusted in addition to those of the system |
 | `limits.requests` | 1,024 | Requests processed at the same time |
 | `limits.waiting_requests` | 10,000 | Requests waiting for attempts or events |
+| `limits.open_databases` | 2,048 | SQLite databases that stay open at the same time, see [With SQLite](#with-sqlite) |
 | `limits.shutdown_seconds` | 30 | Time for running requests to finish after a stop signal |
 | `tokens` | Empty | API tokens, stored as hashes |
 | `sinks.<namespace>.<name>` | Empty | Event destinations, each with one or two signing keys for key rotation |
@@ -90,6 +92,8 @@ The server uses [Tokio](https://tokio.rs) and [axum](https://github.com/tokio-rs
 
 Storage uses `rusqlite` (with bundled SQLite), `tokio-postgres` (which can send multiple statements without waiting for each response), and `mysql_async`.
 
+If a bug interrupts a transaction, the callers that wait for it get the error `internal`, and the graph or pool is woken again one second later.
+
 ### With SQLite
 
 The data directory has this layout:
@@ -102,10 +106,21 @@ pools/<first two digits>/<SHA-256 of "namespace|pool">.db
 ```
 
 - The server holds an exclusive lock on `stepwell.lock` while it runs. A second server on the same directory exits with an error.
-- Transactions run on blocking threads, at most 64 at the same time. A database is closed after 60 seconds without an event. At most 512 databases are open at a time. If more are needed, the server closes the one that has been idle the longest.
+- Transactions run on blocking threads, at most 64 at the same time. A database is closed after 60 seconds without an event. At most `limits.open_databases` are open at a time. If more are needed, the server closes the one that has been idle the longest, which costs about as much as a transaction. The limit should therefore be higher than the number of graphs and pools that are active at the same time. An open database uses about 0.4 MB of memory, and up to 1 MB more if the graph is large.
+- Every open database needs two files. The server raises its own limit for open files as far as the system allows, up to 65,536, and uses at most a quarter of it for the number of databases. It logs a warning if that is less than the setting.
 - Changes to the catalog are collected and written by one thread. A submission is confirmed only after the graph is in the catalog.
-- Timers are kept in memory, ordered by time. At startup, the server reads the timers of every unit in the catalog, 50 units at a time. The sweep is the same as on Cloudflare.
-- Attempts waiting for an executor are kept in memory for each route, ordered by class and age. They are lost when the server stops. At startup, the server therefore offers all granted attempts again and repeats pushes that were interrupted, before it accepts requests.
+- Timers are kept in memory, ordered by time. The sweep is the same as on Cloudflare. It starts when all units are [restored](#after-a-start).
+- Time never goes backwards. If the system clock is set back, the time of the server continues at half the speed until the system clock has caught up. Leases and timers last up to twice as long during that time, which is safe.
+- Attempts waiting for an executor are kept in memory for each route, ordered by class and age. They are lost when the server stops, and offered again [after the next start](#after-a-start).
+- A request that waits for events reads the graph again only when the server announces a change. It announces every commit that appends an event or makes the graph disappear, right after the commit, and every transaction with an unknown outcome. The request starts to listen before it reads, so it cannot miss anything.
+
+#### After a start
+
+Timers, offers, and the knowledge of which pushes are on their way exist only in memory. The server reads the list of all units, accepts requests, and restores the units in the background, 16 at a time and in the order of their next check, so those with work come first. To restore a unit, it reads the next timer, offers all granted attempts again, and treats a push that was interrupted as failed, so it is repeated soon.
+
+Only the task that handles the events of a unit restores it, always before the first event. An early request to a graph therefore restores that graph at once. Since no transaction of the unit can run in between, an old timer never replaces a newer one, and an attempt that was started or withdrawn after the start is never offered again. Executors that ask before an attempt is offered wait for it as usual.
+
+If a unit cannot be read, the server logs the error and tries again after one minute, or before the next event of that unit.
 
 ### With a shared database
 
@@ -119,13 +134,26 @@ If the database does not answer when a server starts, the server tries again for
 
 When a graph sends a report, the same instance runs the transaction of the pool and then the transactions of the graphs that receive slots.
 
-At most 256 pushes are on their way at the same time, and 64 to one sink, so a slow sink does not delay the others. A push that does not get its turn within 20 seconds counts as failed and is repeated later.
-
 If an instance crashes while it sends events to a sink, the events are sent again after one minute, because the other instances cannot know whether it is still working.
+
+### Pushing events
+
+At most 256 pushes are on their way at the same time, and at most 64 to one sink. A sink that hangs keeps its places for up to 30 seconds, so three rules make sure that it does not delay the others, also in other namespaces:
+
+1. A sink can start another push only if it has fewer than half as many on their way as there are free places. Some places therefore stay free for sinks that have none.
+2. After three failures in a row, a sink has at most two pushes on their way until it accepts one, and all such sinks together have at most 64.
+3. A free place goes to the sink with the fewest pushes on their way, and then to the one that has waited longest.
+
+A push waits up to 20 seconds for its turn. If its sink is failing, it then counts as failed for the graph, which waits longer before the next one. Otherwise the sink is not to blame: the graph hears nothing and repeats the push one minute after the last one. Neither case counts in `stepwell_push_failures_total`, because nothing was sent.
 
 ### Overload
 
-A request that exceeds `limits.requests` or waits more than 5 seconds for a database connection receives 503 with code `overloaded` and `Retry-After: 1`. When `limits.waiting_requests` is reached, further `claim` and `events` requests return immediately, as if `wait_ms` were 0.
+A client that is gone must not hold a place forever:
+
+- The headers of a request have to arrive within 30 seconds after its first byte. Otherwise the server closes the connection. A connection without a request may stay open.
+- A body can be slow, but it has to make progress: at most 30 seconds may pass without new data, and after the first 30 seconds, at least 1 KiB per second has to arrive on average. Otherwise the answer is 408 with code `request_timeout`.
+
+A request that exceeds `limits.requests` or waits more than 5 seconds for a database connection receives 503 with code `overloaded` and `Retry-After: 1`. When `limits.waiting_requests` is reached, further `claim` and `events` requests return immediately, as if `wait_ms` were 0. The SDK then pauses for up to 5 seconds between its requests.
 
 ## Health and shutdown
 
@@ -141,7 +169,7 @@ On `SIGTERM` or `SIGINT`, the server:
 
 1. Reports that it is not ready and, after `SIGTERM`, continues accepting requests for 5 seconds so load balancers notice.
 2. Responds to new requests with 503 and code `shutting_down`, and ends waiting `claim` and `events` requests with an empty result.
-3. Lets running requests, pushes, and commands finish for up to `shutdown_seconds`.
+3. Lets running requests and commands finish for up to `shutdown_seconds`. Pushes have only 2 seconds, because a sink may hang and unanswered events are sent again anyway, after the next start or by another instance.
 4. Closes storage and exits with code 0.
 
 On a second signal, the server exits immediately; as with a crash, this is safe.
@@ -152,7 +180,7 @@ Each release includes:
 
 - A container image for `linux/amd64` and `linux/arm64` that runs as an unprivileged user. The working directory is `/data`, where the server looks for `stepwell.toml`.
 - Archives containing the executable for Linux with glibc 2.35 or newer, and for macOS on Apple silicon.
-- `cargo install stepwell-server`.
+- `cargo install stepwell-server`. With the environment variable `LIBSQLITE3_FLAGS=SQLITE_DEFAULT_MEMSTATUS=0`, it builds SQLite like the other packages: without counting its memory, which makes threads wait for each other when many graphs are active.
 
 ### Containers
 

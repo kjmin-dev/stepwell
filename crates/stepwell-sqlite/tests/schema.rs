@@ -4,8 +4,10 @@
 use std::cell::{Cell, RefCell};
 
 use rusqlite::{Connection, StatementStatus};
-use stepwell_core::graph::{Graph, Load};
+use stepwell_core::graph::{Caller, Graph, Load};
+use stepwell_core::model::TaskState;
 use stepwell_core::pool::{self, Pool};
+use stepwell_core::view::Query;
 use stepwell_core::{Name, UnitId, UnitKind};
 use stepwell_sqlite::schema::{self, Kind, SCHEMA};
 use stepwell_sqlite::{Error, Row, Stored, Value, catalog};
@@ -108,8 +110,9 @@ fn frequent_queries_search_an_index() {
     db.db
         .execute_batch(&format!(
             "INSERT INTO graph VALUES (1, 'n', 'g', 1, 'o', NULL, 0, 1, 1, 2, 2, 1, 0, 0, NULL, 1, NULL, 1);
-             INSERT INTO task VALUES (1, 'a', 'k', 'p', 0, 5, x'01{zeros}', 1, 3, 0, 0, 1, 1, 1, 5, NULL, NULL, NULL);
-             INSERT INTO task_body VALUES (1, x'31', NULL, NULL);",
+             INSERT INTO task VALUES (1, 'a', 'k', 'p', 0, 5, 50, x'01{zeros}', 1, 3, 0, 0, 1, 1, 1, 5, NULL, NULL, NULL);
+             INSERT INTO task_body VALUES (1, x'31', NULL, NULL, x'31', 1, 1);
+             INSERT INTO attempt VALUES (1, 1, 1, 1, 1, 'p', 1, 'e', 1, 1, 9, 9, NULL, NULL);",
             zeros = "00".repeat(32)
         ))
         .unwrap();
@@ -120,12 +123,14 @@ fn frequent_queries_search_an_index() {
             task: name("a"),
             attempt: 1,
             body: true,
+            checkpoint: true,
             dependents: true,
         },
         Load::Dependents(vec![1, 2]),
-        Load::Resolve {
+        Load::Resolve(vec![1]),
+        Load::Results {
             tasks: vec![1],
-            results: vec![1],
+            bytes: 10,
         },
         Load::Ready {
             pool: name("p"),
@@ -140,6 +145,32 @@ fn frequent_queries_search_an_index() {
     ];
     Graph::load(&db, &loads).unwrap();
     Graph::wake_at(&db).unwrap();
+    let queries = [
+        Query::Tasks {
+            state: Some(TaskState::Running),
+            after: 0,
+            limit: 10,
+        },
+        Query::Task(name("a")),
+        Query::Events {
+            after: 0,
+            limit: 10,
+        },
+        Query::Inputs {
+            caller: Caller {
+                incarnation: 1,
+                task: name("a"),
+                attempt: 1,
+                executor: name("e"),
+            },
+            after: None,
+            limit: 10,
+            now: 1,
+        },
+    ];
+    for query in queries {
+        stepwell_sqlite::view(&db, &query).unwrap();
+    }
     // These tables have at most one row for each pool, slot, graph, or class.
     let small = [
         "SCAN graph",
@@ -147,6 +178,9 @@ fn frequent_queries_search_an_index() {
         "SCAN graph_slot",
         "SCAN s",
         "SCAN json_each",
+        // The rows of one page.
+        "SCAN c <-",
+        "SCAN k <-",
         "SCAN found",
     ];
     for plan in db
@@ -205,7 +239,7 @@ fn a_report_reads_only_as_many_ready_tasks_as_it_counts() {
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
              INSERT INTO task SELECT i, 't' || i, 'k', CASE i % 5 WHEN 0 THEN 'a' WHEN 1 THEN 'z' \
              ELSE 'p' END, CASE i % 5 WHEN 2 THEN 2 WHEN 3 THEN 5 WHEN 4 THEN 9 ELSE 0 END, \
-             5, x'01', 1, 1, 0, 0, 0, NULL, 1, NULL, NULL, NULL, NULL FROM n",
+             5, 50, x'01', 1, 1, 0, 0, 0, NULL, 1, NULL, NULL, NULL, NULL FROM n",
             [tasks],
         )
         .unwrap();
@@ -255,7 +289,7 @@ fn the_catalog_finds_units_that_are_overdue() {
     assert_eq!(first.kind, UnitKind::Graph);
     let next = catalog::next_check(400_000, Some(900_000));
     assert_eq!(next, 1_200_000);
-    catalog::set_check(&db, &first, next).unwrap();
+    catalog::set_check(&db, &first, Some(1), next).unwrap();
     assert_eq!(due(2_000 + catalog::GRACE), "p b");
     // An amendment brings the check forward again.
     catalog::put_graph(&db, "n", &entry("a", 1), 10_000).unwrap();
@@ -277,7 +311,7 @@ fn a_pool_loads_only_the_graphs_that_matter() {
     let db = explain(Kind::Pool);
     db.db
         .execute_batch(
-            "INSERT INTO pool VALUES (1, 'n', 'p', 'r', 1, 1, 1000, 0, NULL, 0, NULL, NULL, 1, 1, 1);
+            "INSERT INTO pool VALUES (1, 'n', 'p', 'r', 1, 1, 1000, NULL, 0, NULL, 0, NULL, NULL, 1, 1, 1);
              INSERT INTO pool_graph VALUES ('idle', 1, 1), ('sender', 1, 1), ('waits', 1, 1);
              INSERT INTO demand VALUES ('waits', 0, 'o', 1, 1);",
         )
@@ -317,16 +351,23 @@ fn an_announced_graph_is_not_forgotten() {
     put("first", 1_001, 1_600);
     // The first graph is deleted while the second submission is on its way.
     remove(1_001, 2_001);
-    assert_eq!(listed().len(), 1);
+    assert_eq!(listed(), []);
     put("second", 2_002, 2_000);
     remove(1_001, 2_003);
     assert_eq!(listed(), [entry("second", 2_002)]);
     remove(2_002, 2_004);
     assert_eq!(listed(), []);
     // A submission that was refused leaves an entry, which the sweep removes later.
+    let is_entered = || !catalog::all(&db).unwrap().is_empty();
     announce("third", 3_000);
     remove(3_000, 3_001);
-    assert_eq!(listed().len(), 1);
-    remove(3_000, 3_000 + catalog::GRACE);
+    assert!(is_entered());
     assert_eq!(listed(), []);
+    remove(3_000, 3_000 + catalog::GRACE);
+    assert!(!is_entered());
+    // If the host stops before it enters a graph, the sweep does it.
+    announce("fourth", 4_000);
+    assert_eq!(listed(), []);
+    catalog::set_check(&db, &unit, Some(4_001), 5_000).unwrap();
+    assert_eq!(listed(), [entry("fourth", 4_001)]);
 }

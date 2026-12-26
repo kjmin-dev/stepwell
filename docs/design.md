@@ -48,6 +48,7 @@ It is built for workloads where:
 | Task | A unit of work with a key, a `kind`, and an opaque payload that the engine never inspects |
 | Generation | The revision of the graph that last made the task run. It increases each time an amendment forces the task to run again |
 | Incarnation | The time at which a graph was created. It tells apart graphs that used the same ID one after the other |
+| Checkpoint | A small value that an attempt saves for the next attempt of the same generation |
 | Attempt | One execution of a task, authorized by a secret run token; some failed or unstarted attempts do not count as a try |
 | Lease | The deadline by which a started attempt must send a heartbeat or report its outcome |
 | Pool | A shared resource with a concurrency limit |
@@ -195,11 +196,14 @@ The pool responds by granting slots to the graph, and the graph decides which re
 
 ### Which graph gets the next slot
 
-When a pool allocates capacity, it applies three rules:
+When a pool allocates capacity, it applies four rules:
 
 1. **Priority class.** Demand in the most urgent priority class is served ahead of less urgent classes.
 2. **Fair sharing.** Within a class, owners take turns, so one large graph cannot starve other owners. An owner goes to the end of the line after each grant, and a new owner starts there too. Among multiple graphs belonging to an owner, the one with the oldest waiting demand is served first.
 3. **Reserved slots.** A class can reserve slots. Less urgent classes cannot use them, while more urgent ones can, ensuring urgent work starts immediately even when bulk work saturates the rest of the pool.
+4. **Limit per owner.** A pool can limit how many slots one owner has at the same time, in all classes and graphs together.
+
+Fair sharing decides who gets the next free slot, but it cannot free a slot. An owner that is alone in a pool gets every slot, and if its tasks take 30 minutes, the next owner waits that long. `max_per_owner` prevents this. It is a hard limit, not a preference: while only owners that have reached it are waiting, the remaining slots stay free. The difference between `capacity` and `max_per_owner` is what a new owner finds free when another one keeps the pool busy.
 
 Within a graph, ready tasks of the same class receive slots in submission order.
 
@@ -217,7 +221,7 @@ The graph releases the slot when the attempt reports an outcome, fails to start 
 | Signal | Reaction |
 |---|---|
 | `throttled` | Working capacity drops by 30% (at most once every 5 seconds) and recovers by 5% of full capacity (at least one slot) every 30 seconds without throttling |
-| 10 `unavailable` without a success in between | The circuit breaker trips, pausing grants for 30 seconds before sending one trial grant. Each failed trial doubles the pause, capped at 5 minutes |
+| 10 `unavailable` without a success in between | The circuit breaker trips, pausing grants for 30 seconds before [trying again](core.md#probing) with a single attempt. A failed trial trips it again and doubles the pause, capped at 5 minutes. The first sign that the service answers opens the pool. Until then, the number of trials doubles every minute, so long tasks do not hold up recovery |
 | `operator` | The pool stops granting slots until an operator resumes it |
 
 While a pool is paused or stopped, waiting tasks remain `ready` and consume no tries.
@@ -228,14 +232,21 @@ Executors classify every failed attempt, and the error class determines how the 
 
 | Class | Example | Task | Counts as a try |
 |---|---|---|---|
-| `transient` | Timeout, server error | Retry after a delay | Yes |
+| `transient` | Broken connection, server error | Retry after a delay | Yes |
 | `throttled` | Rate limit | Retry after a delay | No |
 | `unavailable` | Outage of the upstream service | Retry after a delay | No |
 | `permanent` | Invalid or rejected input | Fail | Yes |
 | `operator` | Expired credentials, exhausted balance | Return to `ready` | No |
 | `lost` | The executor disappeared. Assigned by the engine | Retry after a delay | Yes |
+| `timeout` | The attempt has reached `max_attempt_ms` | Retry after a delay | Yes |
+| `interrupted` | The executor is replaced or shuts down | Retry at once | No |
 
-Retry delays are chosen randomly between zero and `min(60 s, 1 s × 2^n)`, where `n` is the number of attempts started earlier in this generation, whether or not they counted as a try. If the executor reports `retry_after_ms`, the delay is never shorter than that value. Each task defaults to five tries unless its definition specifies otherwise. After 1,000 started attempts in one generation, a task fails regardless of error class, so a misclassified error cannot cost money forever.
+Retry delays are chosen randomly between zero and `min(60 s, 1 s × 2^n)`, where `n` is the number of attempts started earlier in this generation, whether or not they counted as a try. After `throttled` and `unavailable`, they grow up to 10 minutes. If the executor reports `retry_after_ms`, the delay is never shorter than that value.
+
+Two limits end a task that never succeeds:
+
+- `max_tries`, 5 by default, limits the attempts that count as a try.
+- `max_attempts`, 50 by default, limits all started attempts of a generation. One request can make a healthy service answer with 503 again and again, and none of these attempts counts as a try. Without this limit, it would be repeated, and perhaps paid for, without end. A lower value suits expensive requests, and a higher one suits work that has to survive an outage of many hours.
 
 ## What is and is not guaranteed
 
@@ -246,7 +257,7 @@ Retry delays are chosen randomly between zero and `min(60 s, 1 s × 2^n)`, where
 | Events match committed transitions and arrive in order within each graph | Events are delivered at most once |
 | Pool capacity limits hold while executors meet their [obligations](protocol.md#obligations-of-an-executor) | Capacity limits hold for executors that violate those obligations |
 
-If an external service finishes a request but the connection drops before the response arrives, the next attempt will repeat the call. Executors should pass the attempt's run token as an idempotency key whenever the upstream service supports one.
+If an external service finishes a request but the connection drops before the response arrives, the next attempt will repeat the call. If the service recognizes repeated requests by a key, executors should derive that key from the graph, its incarnation, the task, and the generation, which all attempts of a generation share. The SDK does this with [`idempotency_key`](sdk.md#executor). For a long job at an external service, an executor saves the job's number as a [checkpoint](protocol.md#attempt-requests), and the next attempt waits for the same job.
 
 ## Recovery
 
@@ -269,7 +280,7 @@ Applications and executors upgrade independently of the engine because the proto
 The simulator checks six safety properties after every step:
 
 1. A generation of a task accepts at most one result.
-2. Unexpired slots never exceed a pool's capacity.
+2. Unexpired slots never exceed a pool's capacity, and no owner is granted more than the pool's limit per owner.
 3. Every task that has succeeded, failed, or been skipped has exactly one event for its generation, and event sequence numbers have no gaps.
 4. Applying the same incoming event twice produces the same state as applying it once.
 5. Every pending outbound message has a stored row that will regenerate it on timer expiry.

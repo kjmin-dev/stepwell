@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use stepwell_core::columns::{Read, Value};
+use stepwell_core::columns::{EVENT, Read, Value, event_size};
+use stepwell_core::constants::PAGE_BYTES;
 
 use crate::driver::Row;
 use crate::tables::{Kind, Table};
@@ -32,6 +33,89 @@ pub(crate) struct Write<'a> {
     pub rows: Vec<Vec<Value<'a>>>,
 }
 
+/// The text of a statement in the common dialect.
+#[derive(Clone, Debug)]
+pub(crate) enum Text {
+    Common(Cow<'static, str>),
+    /// The databases need different statements for the same rows.
+    Each {
+        postgres: String,
+        mysql: String,
+    },
+}
+
+impl<T: Into<Cow<'static, str>>> From<T> for Text {
+    fn from(text: T) -> Self {
+        Self::Common(text.into())
+    }
+}
+
+impl Text {
+    pub fn postgres(&self) -> &str {
+        match self {
+            Self::Common(text) => text,
+            Self::Each { postgres, .. } => postgres,
+        }
+    }
+
+    pub fn mysql(&self) -> &str {
+        match self {
+            Self::Common(text) => text,
+            Self::Each { mysql, .. } => mysql,
+        }
+    }
+}
+
+/// Builds a query for rows with large values that reads only the values that fit into a limit.
+///
+/// - `keys` selects `no`, which identifies a row of the graph `$1`, and `place`, the order of the
+///   rows. It selects at most 501 rows, because MySQL ends a recursion after 1,000 steps.
+/// - `size` is the number of bytes of a row in `table b`, whose key is the column `key`.
+/// - `columns` and `joins` select from `chosen c`: the first rows, up to and including the one that
+///   exceeds `limit`.
+///
+/// PostgreSQL knows the length of a value without reading it. MySQL reads the value, so it adds one
+/// row after another and stops at the limit.
+pub(crate) fn until(
+    keys: &str,
+    (table, key, size): (&str, &str, &str),
+    limit: impl std::fmt::Display,
+    columns: &str,
+    joins: &str,
+) -> Text {
+    let size = format!("(SELECT {size} FROM {table} b WHERE b.graph_no = $1 AND b.{key} = k.no)");
+    let postgres = format!(
+        "WITH chosen AS (SELECT no, place, sum(size) OVER (ORDER BY place \
+         ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS used \
+         FROM (SELECT k.no, k.place, {size} AS size FROM ({keys}) k) s) \
+         SELECT {columns} FROM chosen c {joins} \
+         WHERE coalesce(c.used, 0) <= {limit} ORDER BY c.place"
+    );
+    let mysql = format!(
+        "WITH RECURSIVE numbered AS (SELECT no, row_number() OVER (ORDER BY place) AS n \
+         FROM ({keys}) k), \
+         added AS (SELECT CAST(1 AS SIGNED) AS n, CAST(0 AS SIGNED) AS used UNION ALL \
+         SELECT a.n + 1, a.used + coalesce({size}, 0) FROM added a JOIN numbered k ON k.n = a.n \
+         WHERE a.used <= {limit}), \
+         chosen AS (SELECT k.no, k.n FROM added a JOIN numbered k ON k.n = a.n \
+         WHERE a.used <= {limit}) \
+         SELECT {columns} FROM chosen c {joins} ORDER BY c.n"
+    );
+    Text::Each { postgres, mysql }
+}
+
+/// The query for the events of the graph `$1` that `keys` selects by their `seq`, up to the first
+/// one that does not fit into a batch.
+pub(crate) fn events_until(keys: &str) -> Text {
+    until(
+        keys,
+        ("event", "seq", &event_size()),
+        PAGE_BYTES,
+        EVENT,
+        "LEFT JOIN event ON graph_no = $1 AND seq = c.no",
+    )
+}
+
 /// One or more statements of a database.
 #[derive(Debug)]
 pub(crate) enum Statement<'a> {
@@ -41,7 +125,7 @@ pub(crate) enum Statement<'a> {
     /// - `x IN {SELECT …}` runs the subquery first and finds the rows through an index on `x`.
     /// - Joins are left joins, which start with the first table. The planner of PostgreSQL would
     ///   sometimes start with all tasks of a graph if the statistics are old.
-    Sql(Cow<'static, str>, Vec<Param<'a>>),
+    Sql(Text, Vec<Param<'a>>),
     /// Rows to write. They belong to the graph or pool with this number.
     Write(i64, Write<'a>),
     /// Starts a transaction that can write.
@@ -56,21 +140,21 @@ pub(crate) enum Statement<'a> {
 }
 
 impl<'a> Statement<'a> {
-    pub fn sql(text: impl Into<Cow<'static, str>>, params: Vec<Param<'a>>) -> Self {
+    pub fn sql(text: impl Into<Text>, params: Vec<Param<'a>>) -> Self {
         Self::Sql(text.into(), params)
     }
 }
 
 /// A query, and what to do with its rows.
 pub(crate) struct Query<'a, R> {
-    pub sql: Cow<'static, str>,
+    pub sql: Text,
     pub params: Vec<Param<'a>>,
     pub each: fn(&Row, &mut R) -> Read<()>,
 }
 
 impl<'a, R> Query<'a, R> {
     pub fn new(
-        sql: impl Into<Cow<'static, str>>,
+        sql: impl Into<Text>,
         params: Vec<Param<'a>>,
         each: fn(&Row, &mut R) -> Read<()>,
     ) -> Self {

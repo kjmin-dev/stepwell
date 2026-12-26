@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::constants::PAGE_BYTES;
 use crate::graph::{self, DepRow, Graph};
 use crate::hash::Hash;
 use crate::model::{
@@ -92,6 +93,21 @@ pub fn transact<U: Unit, D: Data<U>>(
             }
         }
     }
+}
+
+/// The first items, up to and including the one that exceeds the limit. This is what a storage
+/// reads at most, and then the caller decides which items fit.
+fn until<T>(
+    items: impl Iterator<Item = T>,
+    limit: usize,
+    size: impl Fn(&T) -> usize,
+) -> impl Iterator<Item = T> {
+    let mut bytes = 0;
+    items.take_while(move |item| {
+        let is_wanted = bytes <= limit;
+        bytes += size(item);
+        is_wanted
+    })
 }
 
 impl GraphData {
@@ -208,6 +224,7 @@ impl Data<Graph> for GraphData {
                     task,
                     attempt,
                     body,
+                    checkpoint,
                     dependents,
                 } => {
                     let Some(row) = self.task(task) else { continue };
@@ -220,6 +237,13 @@ impl Data<Graph> for GraphData {
                         rows.dep_counts
                             .push((no, u32::try_from(count).unwrap_or(u32::MAX)));
                     }
+                    if let Some(saved) = &self.bodies[&no].checkpoint
+                        && (*body || *checkpoint)
+                    {
+                        let value = body.then(|| saved.value.clone());
+                        rows.checkpoints
+                            .push((no, saved.generation, saved.number, value));
+                    }
                     if *dependents {
                         self.dependents(no, &mut rows);
                     }
@@ -230,14 +254,18 @@ impl Data<Graph> for GraphData {
                         self.dependents(*parent, &mut rows);
                     }
                 }
-                Load::Resolve { tasks, results } => {
+                Load::Resolve(tasks) => {
                     for task in tasks {
                         rows.deps.extend(self.deps(*task));
                     }
-                    for no in results {
-                        let result = self.bodies.get(no).and_then(|body| body.result.clone());
-                        rows.results.extend(result.map(|result| (*no, result)));
-                    }
+                }
+                Load::Results { tasks, bytes } => {
+                    let results = tasks.iter().filter_map(|no| {
+                        let result = self.bodies.get(no)?.result.clone()?;
+                        Some((*no, result))
+                    });
+                    rows.results
+                        .extend(until(results, *bytes, |(_, result)| result.len()));
                 }
                 Load::Ready { pool, classes } => {
                     let released =
@@ -300,8 +328,9 @@ impl Data<Graph> for GraphData {
                     rows.live_slots = u32::try_from(live.count()).unwrap_or(u32::MAX);
                 }
                 Load::Events { limit } => {
+                    let events = self.events.values().take(*limit as usize).cloned();
                     rows.events
-                        .extend(self.events.values().take(*limit as usize).cloned());
+                        .extend(until(events, PAGE_BYTES, EventRow::json_len));
                 }
             }
         }
@@ -339,6 +368,7 @@ impl Data<Graph> for GraphData {
                             payload,
                             result: None,
                             error: None,
+                            checkpoint: None,
                         },
                     );
                     let old = self.tasks.insert(no, row);
@@ -348,10 +378,9 @@ impl Data<Graph> for GraphData {
                     self.tasks.insert(row.task_no, row);
                 }
                 Change::UpdateTask { row, timer } => {
-                    let no = row.task_no;
-                    let wake_at = row.wake_at;
-                    let old = self.tasks.insert(no, row).expect("the task exists");
-                    assert!(timer || old.wake_at == wake_at, "the timer of {no} is lost");
+                    let old = self.tasks.insert(row.task_no, row.clone());
+                    let is_same = old.is_some_and(|old| old.wake_at == row.wake_at);
+                    assert!(timer || is_same, "the timer of {} is lost", row.task_no);
                 }
                 Change::SetPayload(no, payload) => {
                     self.bodies.get_mut(&no).expect("the task exists").payload = payload;
@@ -364,10 +393,18 @@ impl Data<Graph> for GraphData {
                     self.edges.insert((edge.child, edge.parent), edge.on);
                 }
                 Change::SetResult(no, result) => {
-                    self.bodies.get_mut(&no).expect("the task exists").result = Some(result);
+                    let body = self.bodies.get_mut(&no).expect("the task exists");
+                    body.result = Some(result);
+                    body.checkpoint = None;
+                }
+                Change::SetCheckpoint(no, checkpoint) => {
+                    let body = self.bodies.get_mut(&no).expect("the task exists");
+                    body.checkpoint = Some(checkpoint);
                 }
                 Change::SetError(no, error) => {
-                    self.bodies.get_mut(&no).expect("the task exists").error = Some(error);
+                    let body = self.bodies.get_mut(&no).expect("the task exists");
+                    body.error = Some(error);
+                    body.checkpoint = None;
                 }
                 Change::InsertAttempt(row) => {
                     let old = self.attempts.insert((row.task_no, row.attempt), row);
@@ -375,6 +412,9 @@ impl Data<Graph> for GraphData {
                 }
                 Change::UpdateAttempt(row) => {
                     self.attempts.insert((row.task_no, row.attempt), row);
+                }
+                Change::DeleteAttempt(task, attempt) => {
+                    self.attempts.remove(&(task, attempt));
                 }
                 Change::InsertSlot(row) => {
                     let old = self.slots.insert((row.pool_id.clone(), row.slot_no), row);

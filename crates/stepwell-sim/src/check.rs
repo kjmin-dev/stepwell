@@ -4,8 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use stepwell_core::graph::TaskSpec;
 use stepwell_core::hash::{Hash, inputs_hash};
-use stepwell_core::memory::{GraphData, Memory};
-use stepwell_core::model::{AttemptState, Condition, GraphRow, GraphState, TaskState};
+use stepwell_core::memory::{GraphData, Memory, PoolData};
+use stepwell_core::model::{
+    AttemptState, Condition, GraphRow, GraphState, Outcome, PoolRow, PoolState, TaskRow, TaskState,
+};
+use stepwell_core::pool;
 use stepwell_core::{Name, UnitId};
 
 use crate::app::Feed;
@@ -55,6 +58,31 @@ pub(crate) fn graph(memory: &Memory, unit: &UnitId) -> Result<(), String> {
                 return Err(format!("{key} is {state} with the hash of other inputs"));
             }
         }
+        // A recovery runs tasks again whose attempts are unknown.
+        let is_recovered = graph.incarnation != graph.created_at;
+        let (mut started, mut tries) = (0, 0);
+        for row in data
+            .attempts
+            .range((task.task_no, 0)..=(task.task_no, u32::MAX))
+            .map(|(_, row)| row)
+            .filter(|row| row.generation == task.generation)
+        {
+            started += u32::from(row.started_at.is_some());
+            tries += u32::from(row.error_class.is_some_and(Outcome::is_try));
+            if row.state == AttemptState::Lost && row.started_at.is_none() && !is_recovered {
+                return Err(format!("{key} keeps an attempt that nobody has started"));
+            }
+        }
+        if (task.attempts, task.tries) != (started, tries) {
+            return Err(format!(
+                "{key} counts {} attempts and {} tries, but has {started} and {tries}",
+                task.attempts, task.tries
+            ));
+        }
+        let is_exceeded = task.attempts > task.max_attempts || task.tries > task.max_tries;
+        if is_exceeded && !is_recovered && graph.revision == task.generation {
+            return Err(format!("{key} was started more often than allowed"));
+        }
         let needs_timer = match state {
             TaskState::Blocked => task.deps_left == 0,
             TaskState::Granted | TaskState::Running | TaskState::RetryWait => true,
@@ -103,6 +131,10 @@ pub(crate) fn graph(memory: &Memory, unit: &UnitId) -> Result<(), String> {
             "open_tasks is {}, but {open} tasks are open",
             graph.open_tasks
         ));
+    }
+    let was_open = |task: &TaskRow| task.state == TaskState::Canceled;
+    if graph.state == GraphState::Canceled && !data.tasks.values().any(was_open) {
+        return Err("the graph was canceled after all of its tasks had finished".into());
     }
     let live = data
         .attempts
@@ -177,6 +209,83 @@ pub(crate) fn pool(memory: &Memory, unit: &UnitId) -> Result<(), String> {
         return Err("two owners have the same turn".into());
     }
     Ok(())
+}
+
+/// Checks the slots that a transaction of a pool has granted, and those that it left free.
+/// Returns what should be counted.
+pub(crate) fn grants(
+    before: &PoolRow,
+    data: &PoolData,
+    events: &[pool::Event],
+    now: i64,
+) -> Result<Vec<&'static str>, String> {
+    let pool = data.pool.as_ref().ok_or("rows without a pool")?;
+    let mut seen = Vec::new();
+    let granted = data.slots.range(before.next_slot..).count();
+    let used = data.slots.len();
+    if granted > 0 && used > pool.working as usize {
+        return Err(format!("{used} slots are in use of {}", pool.working));
+    }
+    let limit = pool
+        .max_per_owner
+        .map_or(usize::MAX, |slots| slots as usize);
+    let slots_of = |owner: &Name| data.slots.values().filter(|s| s.owner == *owner).count();
+    for (_, slot) in data.slots.range(before.next_slot..) {
+        let slots = slots_of(&slot.owner);
+        if slots > limit {
+            return Err(format!("{} got one of {slots} slots", slot.owner));
+        }
+    }
+    // Only success resets the failures, so this pool has opened because its trials went on.
+    let opened =
+        before.state == PoolState::Probing && pool.state == PoolState::Open && pool.failures >= 10;
+    let is_probing = pool.state == PoolState::Probing;
+    let old = pool.epoch_slot..before.next_slot.max(pool.epoch_slot);
+    let trials: Vec<_> = data.slots.range(old).map(|(_, slot)| slot).collect();
+    if granted > 0 && (is_probing || opened) {
+        if granted > trials.len().max(1) {
+            return Err(format!("{granted} new trials follow {}", trials.len()));
+        }
+        if trials
+            .iter()
+            .any(|slot| slot.offered || now - slot.granted_at < 60_000)
+        {
+            return Err("new trials came before the others were held for a minute".into());
+        }
+        if opened {
+            seen.push("opened by trials");
+        } else if !trials.is_empty() {
+            seen.push("more trials");
+        }
+    }
+    let waiting = data.demand.iter().filter(|((graph, class), row)| {
+        let offers = data
+            .slots
+            .values()
+            .filter(|slot| slot.offered && slot.graph_id == *graph && slot.class == *class);
+        row.waiting as usize > offers.count()
+    });
+    let (at_limit, below): (Vec<_>, Vec<_>) =
+        waiting.partition(|(_, row)| slots_of(&row.owner) >= limit);
+    // The offers of a closed graph disappear only after the slots were handed out.
+    let is_closing = events
+        .iter()
+        .any(|event| matches!(event, pool::Event::Report(report) if report.closed));
+    if used >= pool.working as usize || !data.classes.is_empty() || is_closing {
+        return Ok(seen);
+    }
+    if !at_limit.is_empty() && pool.state == PoolState::Open {
+        seen.push("owner at its limit");
+    }
+    let may_grant = pool.state == PoolState::Open
+        || is_probing
+            && granted == 0
+            && pool.state_until.is_none()
+            && trials.iter().all(|slot| !slot.offered);
+    if may_grant && !below.is_empty() {
+        return Err("a slot stays free although a task may have it".into());
+    }
+    Ok(seen)
 }
 
 /// Whether nothing is left to do.

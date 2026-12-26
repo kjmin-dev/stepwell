@@ -7,6 +7,9 @@ use crate::hash::Hash;
 use crate::json;
 use crate::model::{EventRow, Millis, Outcome, TaskState};
 
+/// Bytes that the JSON object of an event needs in addition to its body and task key, at most.
+pub const EVENT_OVERHEAD: usize = 120;
+
 /// Attempts and times of a generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
@@ -138,7 +141,7 @@ impl EventRow {
 
     /// An upper bound for the length of the JSON object.
     pub fn json_len(&self) -> usize {
-        self.body.len() + self.task_key.as_ref().map_or(0, |key| key.len()) + 120
+        self.body.len() + self.task_key.as_ref().map_or(0, |key| key.len()) + EVENT_OVERHEAD
     }
 }
 

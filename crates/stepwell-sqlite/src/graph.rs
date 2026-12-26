@@ -3,11 +3,11 @@
 use stepwell_core::graph::{Change, Dispatch, Load, Rows};
 use stepwell_core::message::GraphRef;
 use stepwell_core::model::{GraphSlotRow, Outcome, TaskRow, TaskState};
-use stepwell_core::{Millis, Name};
+use stepwell_core::{Bytes, Millis, Name};
 
 use crate::rows::{
-    ATTEMPT, DEP, EVENT, GRAPH, LINK, SLOT, TASK, attempt, bytes, class, dep, edge, event, graph,
-    hash, int, link, name, number, read, read_int, slot, task,
+    ATTEMPT, DEP, GRAPH, LINK, SLOT, TASK, attempt, bytes, class, dep, edge, event, events_until,
+    graph, hash, int, link, name, number, read, read_int, slot, task, until,
 };
 use crate::{Connection, Error, Value};
 
@@ -126,6 +126,7 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
             task: key,
             attempt,
             body,
+            checkpoint,
             dependents: with_dependents,
         } => {
             let sql = format!("SELECT {TASK} FROM task t WHERE t.task_key = ?1");
@@ -147,13 +148,25 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
                     rows.dep_counts.push((no, count));
                 }
             }
+            if *body || *checkpoint {
+                let value = if *body { "checkpoint" } else { "NULL" };
+                let sql = format!(
+                    "SELECT checkpoint_generation, checkpoint_no, {value} FROM task_body \
+                     WHERE task_no = ?1 AND checkpoint_no IS NOT NULL"
+                );
+                rows.checkpoints.extend(read(db, &sql, &[no.into()], |row| {
+                    let generation = number(row, 0, "task_body.checkpoint_generation")?;
+                    let position = number(row, 1, "task_body.checkpoint_no")?;
+                    Ok((no, generation, position, row.blob(2)))
+                })?);
+            }
             if *with_dependents {
                 dependents(db, &list([no]), rows)?;
             }
             rows.tasks.push(found);
         }
         Load::Dependents(parents) => dependents(db, &list(parents.iter().copied()), rows)?,
-        Load::Resolve { tasks, results } => {
+        Load::Resolve(tasks) => {
             let sql = format!(
                 "SELECT {DEP} FROM edge e JOIN task p ON p.task_no = e.parent \
                  WHERE e.child IN (SELECT value FROM json_each(?1))"
@@ -161,18 +174,26 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
             let tasks = list(tasks.iter().copied());
             rows.deps
                 .extend(read(db, &sql, &[tasks.as_str().into()], dep)?);
-            if !results.is_empty() {
-                let sql = "SELECT task_no, result FROM task_body WHERE result IS NOT NULL \
-                           AND task_no IN (SELECT value FROM json_each(?1))";
-                let results = list(results.iter().copied());
-                rows.results
-                    .extend(read(db, sql, &[results.as_str().into()], |row| {
-                        Ok((
-                            number(row, 0, "task_no")?,
-                            bytes(row, 1, "task_body.result")?,
-                        ))
-                    })?);
-            }
+        }
+        Load::Results { tasks, bytes } => {
+            let sql = until(
+                "SELECT value AS no, value AS place FROM json_each(?1)",
+                (
+                    "task_body",
+                    "task_no",
+                    "coalesce(octet_length(b.result), 0)",
+                ),
+                "?2",
+                "SELECT b.task_no, b.result FROM chosen c \
+                 CROSS JOIN task_body b ON b.task_no = c.no",
+            );
+            let tasks = list(tasks.iter().copied());
+            let limit = i64::try_from(*bytes).unwrap_or(i64::MAX);
+            let found = read(db, &sql, &[tasks.as_str().into(), limit.into()], |row| {
+                Ok((number(row, 0, "task_body.task_no")?, row.blob(1)))
+            })?;
+            let stored = |(no, result): (u32, Option<Bytes>)| result.map(|result| (no, result));
+            rows.results.extend(found.into_iter().filter_map(stored));
         }
         Load::Ready { pool, classes } => {
             let sql = format!(
@@ -246,7 +267,8 @@ fn load_one<C: Connection>(db: &C, load: &Load, rows: &mut Rows) -> Result<(), E
                 .unwrap_or(0);
         }
         Load::Events { limit } => {
-            let sql = format!("SELECT {EVENT} FROM event ORDER BY seq LIMIT ?1");
+            let sql =
+                events_until("SELECT seq AS no, seq AS place FROM event ORDER BY seq LIMIT ?1");
             rows.events
                 .extend(read(db, &sql, &[(*limit).into()], event)?);
         }
@@ -338,10 +360,12 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
         }
         Change::InsertTask(row, payload) => {
             run(
-                "INSERT INTO task (task_no, task_key, kind, pool_id, class, max_tries, spec_hash, \
-                 generation, state, deps_left, tries, attempts, last_attempt, ready_at, wake_at, \
+                "INSERT INTO task (task_no, task_key, kind, pool_id, class, max_tries, \
+                 max_attempts, spec_hash, generation, state, deps_left, tries, attempts, \
+                 last_attempt, ready_at, wake_at, \
                  inputs_hash, result_hash, result_digest) VALUES \
-                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, \
+                 ?19)",
                 &[
                     row.task_no.into(),
                     row.task_key.as_str().into(),
@@ -349,6 +373,7 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
                     row.pool_id.as_str().into(),
                     row.class.into(),
                     row.max_tries.into(),
+                    row.max_attempts.into(),
                     row.spec_hash.as_bytes().as_slice().into(),
                     row.generation.into(),
                     row.state.code().into(),
@@ -380,13 +405,14 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
         Change::UpdateTaskSpec(row) => {
             run(
                 "UPDATE task SET kind = ?2, pool_id = ?3, class = ?4, max_tries = ?5, \
-                 spec_hash = ?6 WHERE task_no = ?1",
+                 max_attempts = ?6, spec_hash = ?7 WHERE task_no = ?1",
                 &[
                     row.task_no.into(),
                     row.kind.as_str().into(),
                     row.pool_id.as_str().into(),
                     row.class.into(),
                     row.max_tries.into(),
+                    row.max_attempts.into(),
                     row.spec_hash.as_bytes().as_slice().into(),
                 ],
             )?;
@@ -407,11 +433,23 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
             &[row.child.into(), row.parent.into(), row.on.code().into()],
         ),
         Change::SetResult(no, result) => run(
-            "UPDATE task_body SET result = ?2 WHERE task_no = ?1",
+            "UPDATE task_body SET result = ?2, checkpoint = NULL, checkpoint_generation = NULL, \
+             checkpoint_no = NULL WHERE task_no = ?1",
             &[(*no).into(), (&**result).into()],
         ),
+        Change::SetCheckpoint(no, checkpoint) => run(
+            "UPDATE task_body SET checkpoint = ?2, checkpoint_generation = ?3, checkpoint_no = ?4 \
+             WHERE task_no = ?1",
+            &[
+                (*no).into(),
+                (&*checkpoint.value).into(),
+                checkpoint.generation.into(),
+                checkpoint.number.into(),
+            ],
+        ),
         Change::SetError(no, error) => run(
-            "UPDATE task_body SET error = ?2 WHERE task_no = ?1",
+            "UPDATE task_body SET error = ?2, checkpoint = NULL, checkpoint_generation = NULL, \
+             checkpoint_no = NULL WHERE task_no = ?1",
             &[(*no).into(), (&**error).into()],
         ),
         Change::InsertAttempt(row) => run(
@@ -449,6 +487,10 @@ pub(crate) fn write<C: Connection>(db: &C, change: &Change) -> Result<(), Error<
                 row.ended_at.into(),
                 row.error_class.map(Outcome::code).into(),
             ],
+        ),
+        Change::DeleteAttempt(task, attempt) => run(
+            "DELETE FROM attempt WHERE task_no = ?1 AND attempt = ?2",
+            &[(*task).into(), (*attempt).into()],
         ),
         Change::InsertSlot(row) => run(
             "INSERT INTO graph_slot (pool_id, slot_no, task_no, attempt, route, max_attempt_ms, \
@@ -566,6 +608,15 @@ fn update_task<C: Connection>(db: &C, row: &TaskRow, timer: bool) -> Result<(), 
         )?;
     }
     Ok(())
+}
+
+/// The incarnation of the graph, if it has rows.
+///
+/// # Errors
+///
+/// Fails if the statement fails.
+pub fn incarnation<C: Connection>(db: &C) -> Result<Option<Millis>, Error<C::Error>> {
+    read_int(db, "SELECT max(incarnation) FROM graph", &[])
 }
 
 /// The incarnation of a graph whose events were being pushed when the host stopped. A host that is

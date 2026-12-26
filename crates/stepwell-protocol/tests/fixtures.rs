@@ -50,9 +50,12 @@ fn types() -> BTreeMap<&'static str, Check> {
         ("events.response", check::<EventList>),
         ("graph.response", check::<GraphView>),
         ("graphs.response", check::<GraphList>),
+        ("heartbeat.request", check::<Heartbeat>),
         ("heartbeat.response", check::<Lease>),
         ("info.response", check::<Info>),
         ("inputs.response", check::<Inputs>),
+        ("pool.limited.request", check::<PoolSettings>),
+        ("pool.limited.response", check::<PoolView>),
         ("pool.request", check::<PoolSettings>),
         ("pool.response", check::<PoolView>),
         ("pool.tripped.response", check::<PoolView>),
@@ -184,7 +187,8 @@ fn codes_agree_with_their_text() {
         assert_eq!(ErrorCode::from(code.as_str()), *code);
         assert_eq!(
             code.is_retryable(),
-            code.status() >= 500 || *code == ErrorCode::GraphDeleting
+            code.status() >= 500
+                || matches!(code, ErrorCode::GraphDeleting | ErrorCode::RequestTimeout)
         );
     }
 }

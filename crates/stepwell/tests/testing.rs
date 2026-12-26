@@ -434,3 +434,53 @@ async fn a_route_without_an_executor_is_reported() {
     engine.client().submit("g", &graph).await.unwrap();
     engine.run_until_settled(&executor).await;
 }
+
+#[tokio::test]
+async fn a_second_owner_starts_at_once_if_owners_have_a_limit() {
+    let engine = Engine::new().pool("work", &Pool::new("work", 10).max_per_owner(8));
+    let client = engine.client();
+    let executor = Executor::new(engine.client(), "work")
+        .handle_fn("long", async |_| std::future::pending().await)
+        .handle_fn("short", async |_| Ok(Success::empty()));
+    let tasks = (0..100).map(|number| Task::new(format!("t-{number}"), "long", "work"));
+    let first = Graph::new("first").tasks(tasks);
+    let second = Graph::new("second").task(Task::new("t", "short", "work"));
+    let local = tokio::task::LocalSet::new();
+    let run = async || {
+        let list = client.claim("work", 100, Duration::ZERO).await.unwrap();
+        let count = list.attempts.len();
+        for message in list.attempts {
+            let executor = executor.clone();
+            tokio::task::spawn_local(async move { executor.process(message).await });
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        count
+    };
+    let test = async {
+        client.submit("a", &first).await.unwrap();
+        assert_eq!(run().await, 8);
+        client.submit("b", &second).await.unwrap();
+        assert_eq!(run().await, 1);
+    };
+    local.run_until(test).await;
+    // The clock has not moved.
+    assert_eq!(engine.state("b", "t"), Some(TaskState::Succeeded));
+    assert_eq!(client.pool("work").await.unwrap().used, 8);
+}
+
+#[tokio::test]
+async fn new_settings_replace_the_limit_of_an_owner() {
+    let engine = Engine::new();
+    let client = engine.client();
+    let limited = Pool::new("work", 4).max_per_owner(9);
+    let pool = client.configure_pool("work", &limited).await.unwrap();
+    assert_eq!(pool.max_per_owner, Some(9));
+    assert_eq!(client.pool("work").await.unwrap(), pool);
+    let invalid = limited.max_per_owner(0);
+    let error = client.configure_pool("work", &invalid).await.unwrap_err();
+    assert!(error.is(&ErrorCode::InvalidRequest));
+    let pool = client.configure_pool("work", &Pool::new("work", 4)).await;
+    assert_eq!(pool.unwrap().max_per_owner, None);
+}

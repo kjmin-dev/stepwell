@@ -48,7 +48,7 @@ Every load includes the graph or pool row itself. For a graph, it also includes 
 | `Delete` | All pool links |
 | `Start`, `Heartbeat` | The task, the attempt, the current attempt if different, and their slots. For `Start`, also the payload and the number of dependencies |
 | `Complete` | The same, and the direct dependents with their `deps_left` |
-| Resolve | The task with its stored result, and the key, condition, state, and result digest of each dependency |
+| Resolve | The task, and the key, condition, state, and result digest of each dependency. Then the stored results of the tasks that can reuse them, up to [4 MiB](core.md#resolve) in one transaction |
 | `Grant` | The pool link, the released slots of this pool, and the first ready tasks in each offered class, one per offer |
 | Report | The pool link, the slots of this pool, and the number of ready tasks in each class |
 | Settle | The number of tasks in each state if the graph has just settled. While deleting, the pool links and the slots in use |
@@ -61,6 +61,8 @@ Every load includes the graph or pool row itself. For a graph, it also includes 
 | `Configure`, `Resume`, `Stop`, `Timer` | The same, without the row of a sender |
 
 A pool loads all of its rows because deciding who gets a slot depends on all of them. There are at most 1,000 slots and one demand row per graph and class.
+
+A list of results, errors, or events ends at a number of bytes, for example 1 MiB for a page or a batch. The storage reads no more than one large value beyond that limit, because 500 results can have 32 MiB. It finds the length of each value first and then reads the values that fit, with one statement, so that both see the same state. The core decides where the list ends, so pages are the same on every database.
 
 An update of a task leaves out `wake_at` if it has not changed, because writing an indexed column also writes the index, even with the same value. On Cloudflare, each written index entry costs as much as a row.
 
@@ -89,7 +91,7 @@ The integer codes below are permanent, and retired codes are never reused.
 |---|---|---|---|---|
 | 0 | `blocked` | `granted` | `active` | `open` |
 | 1 | `ready` | `running` | `settled` | `tripped`: the circuit breaker is open |
-| 2 | `granted` | `succeeded` | `canceled` | `probing`: a trial grant is out |
+| 2 | `granted` | `succeeded` | `canceled` | `probing`: a few attempts test the service |
 | 3 | `running` | `failed` | `deleting` | `stopped`: waits for an operator |
 | 4 | `retry_wait` | `lost` | | |
 | 5 | `succeeded` | `superseded` | | |
@@ -107,20 +109,23 @@ The integer codes below are permanent, and retired codes are never reused.
 | 5 | | `operator` |
 | 6 | | `lost`: the executor disappeared |
 | 7 | | `unused`: no executor started |
+| 8 | | `interrupted` |
+| 9 | | `timeout` |
 
-`attempt.error_class` uses outcome codes 1 to 6 from the table above. `offered` is a flag with values 0 and 1. `class` is the priority class number from the protocol. Event types are stored under their protocol names, and `event.body` contains the event JSON without `seq`, `at`, and `type`. `task_body.error` contains the protocol's `error` JSON object.
+`attempt.error_class` uses the outcome codes from the table above except 0 and 7. `offered` is a flag with values 0 and 1. `class` is the priority class number from the protocol. Event types are stored under their protocol names, and `event.body` contains the event JSON without `seq`, `at`, and `type`. `task_body.error` contains the protocol's `error` JSON object.
 
 ### Hashes
 
 [core.md](core.md#hashes) defines the exact bytes of every hash and provides test vectors.
 
 - The first byte of a stored hash is the version of its definition (`1` for all current definitions).
-- Pool, class, and `max_tries` are not part of `spec_hash`. They change how a task is scheduled, not what it produces.
+- Pool, class, `max_tries`, and `max_attempts` are not part of `spec_hash`. They change how a task is scheduled, not what it produces.
 - Keys are sorted by the engine and never by the database, because databases sort differently.
 - Changing a field list needs a new purpose string and a new version. To compare against a stored hash, the engine computes the hash using the stored version, so an upgrade never causes finished work to run again.
 
 ### Columns that need an explanation
 
+- `task_body.checkpoint` holds what an attempt has saved for the next one. It is valid only if `checkpoint_generation` equals `task.generation`, so an amendment does not have to touch it. `checkpoint_no` orders the checkpoints of a generation.
 - `task` holds only scheduling columns, while payloads, results, and errors live in `task_body` so reading tasks for scheduling never touches large blobs.
 - `task.result_hash` records the `inputs_hash` that produced the stored result. When a later generation becomes ready with a matching `inputs_hash`, the engine reuses that result immediately without granting an attempt. A forced rerun sets this column to null, preventing reuse.
 - `graph.incarnation` distinguishes graphs that reuse the same ID. See [Identity](core.md#identity).
@@ -130,9 +135,11 @@ The integer codes below are permanent, and retired codes are never reused.
 - `pool_link.last_slot` is the highest slot number that the graph has seen from this pool, which makes repeated grants harmless.
 - `graph_slot.released_seq` is null while the slot is in use. Once released, it holds the sequence number of the first report containing that release, and the row is deleted when the pool confirms that report.
 - `graph_slot.wake_at` is set only for a slot whose attempt was superseded while running.
-- `pool.working` is the current limit, which drops below `capacity` after throttling. `pool.epoch_slot` separates attempts from before and after the last change to `pool.state`.
+- `pool.working` is the current limit, which drops below `capacity` after throttling. `pool.epoch_slot` separates attempts from before and after the last change to `pool.state`, except that the [trials](core.md#probing) of a `probing` pool still count once it is `open`.
+- `pool.max_per_owner` is null if owners have no limit.
+- `pool.state_until` is the end of the pause while a pool is `tripped`, and the earliest time for more trials while it is `probing`.
 - `task.ready_at` records when the current generation first became ready and is the baseline for queue wait times reported in events.
-- `attempt` rows remain until the graph is deleted, providing a record of the run and letting the engine verify late success reports from earlier attempts.
+- `attempt` rows of started attempts remain until the graph is deleted, providing a record of the run and letting the engine verify late success reports from earlier attempts.
 - Before an executor starts work, `attempt.lease_until` holds the time limit to start the attempt, while `started_at` and `deadline` remain null. Once an executor starts, `started_at` and `deadline` are set and `attempt.lease_until` tracks the heartbeat lease.
 
 ## Versions
