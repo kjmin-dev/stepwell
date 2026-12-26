@@ -59,6 +59,7 @@ After a failover, the old host may be gone without closing its connections, or i
 - PostgreSQL cancels a statement after 30 seconds, and both databases stop waiting for a lock after 10 seconds. If a statement has no answer after 40 seconds, the server therefore gives up the connection. Each statement has this time for itself, so a large submission can take longer. A rollback has 5 seconds. Only migrations wait without a limit.
 - An error that says that the database is read-only counts as a lost connection (`25006` on PostgreSQL; `1290`, `1836`, and `3100` on MySQL).
 - When a connection is lost, the server closes the idle ones too, and does not use those again that are busy at that moment. The next transactions open new connections, which lead to the new primary. Requests get the error `overloaded` in the meantime.
+- A connection that was not used for three minutes is closed. Databases, proxies, and firewalls also close idle connections, and MySQL reports this only when the next statement fails. On MySQL, the server also sets `wait_timeout` to ten minutes for its connections, in case the default of the database is shorter than three.
 - TCP keepalive checks a connection after 30 seconds without traffic, unless the address of the database contains another value.
 
 ## Timers

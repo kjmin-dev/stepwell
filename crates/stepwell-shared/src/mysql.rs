@@ -74,7 +74,8 @@ impl Connector {
             .setup(vec![
                 "SET NAMES utf8mb4, time_zone = '+00:00', \
                  sql_mode = 'STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES', \
-                 innodb_lock_wait_timeout = 10, group_concat_max_len = 1024",
+                 innodb_lock_wait_timeout = 10, group_concat_max_len = 1024, \
+                 wait_timeout = 600",
                 "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
             ]);
         if options.tls {
