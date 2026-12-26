@@ -171,8 +171,11 @@ fn error_of(response: &Response) -> Error {
     if let Ok(body) = serde_json::from_slice::<ErrorBody>(&response.body) {
         return Error::Api(body.error);
     }
-    // A proxy in front of the engine has answered.
-    let code = ErrorCode::Other(format!("http_{}", response.status));
+    // A proxy in front of the engine has answered. It can have a lower limit for bodies.
+    let code = match response.status {
+        413 => ErrorCode::TooLarge,
+        status => ErrorCode::Other(format!("http_{status}")),
+    };
     let text: String = String::from_utf8_lossy(&response.body)
         .chars()
         .take(200)

@@ -29,6 +29,8 @@ const START_FOR: Duration = Duration::from_secs(20);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shortest pause after a heartbeat that failed. The longest one is twice as long.
 const HEARTBEAT_RETRY: Duration = Duration::from_secs(1);
+/// Bytes of a result that the engine accepts.
+const MAX_RESULT: usize = 64 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -389,6 +391,13 @@ impl<T: Transport> Executor<T> {
             );
         }
         let outcome = match result {
+            // Even the refusal of a large body can get lost, and the work would run again.
+            Ok(Success { result, .. }) if result.get().len() > MAX_RESULT => {
+                let size = result.get().len();
+                let message = format!("the result has {size} bytes; the limit is {MAX_RESULT}");
+                tracing::error!(?attempt, size, "the result is too large");
+                failed(&Failure::permanent(message))
+            }
             Ok(Success { result, digest }) => Outcome::Succeeded(Succeeded { result, digest }),
             Err(failure) => failed(&failure),
         };
@@ -610,5 +619,13 @@ mod run {
         if let Err(error) = result {
             tracing::error!(%error, "the handling of an attempt has failed");
         }
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod tests {
+    #[test]
+    fn the_limit_of_a_result_is_the_one_of_the_engine() {
+        assert_eq!(super::MAX_RESULT, stepwell_core::constants::MAX_PAYLOAD);
     }
 }

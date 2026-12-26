@@ -42,7 +42,9 @@ let amended = client
 ```
 
 - The client provides one method for each request in the [client API](protocol.md#client-api) and the [pool API](protocol.md#pool-api), and one for the [engine information](protocol.md#engine-information).
-- Requests that fail with a retryable error or a connection failure are retried for up to 60 seconds by default. Retrying is safe because all requests can be repeated.
+- Requests that fail with a retryable error or a connection failure are retried for up to 60 seconds by default, the last time at the end. Retrying is safe because all requests can be repeated.
+- The SDK follows `Retry-After` for up to 30 seconds. The engine never asks for more, but a proxy might, and a finished result must not be given up because of that.
+- A 413 without a body from the engine comes from a proxy with a lower limit. It is reported as `too_large`.
 - `Error` has the variants `Api` (with the code and details), `Transport`, `Decode`, and `Configuration`. `error.is(&ErrorCode::NotFound)` checks for a code. Unknown codes are kept as text.
 - A payload is serialized once when the task is created. Retries send the same bytes because the engine compares bytes.
 
@@ -95,7 +97,7 @@ For each message, the SDK:
 
 Heartbeats are sent by the same Tokio task that runs the handler. A long computation therefore has to run on another thread, for example with `tokio::task::spawn_blocking`. Otherwise no heartbeat is sent, and the engine gives the attempt to another executor after 60 seconds.
 
-If the engine rejects a result, for example with `too_large`, the SDK reports a `permanent` failure instead.
+If the engine or a proxy rejects a result, for example with `too_large`, the SDK reports a `permanent` failure instead, because the work would only run again with the same end. A result above the [limit](protocol.md#limits) of 64 KiB is not sent at all.
 
 ### Running executors
 

@@ -221,6 +221,39 @@ async fn a_start_is_tried_until_its_time_is_over() {
     assert_eq!(*starts.lock().unwrap(), [Duration::ZERO, seconds(20)]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_result_that_is_too_large_is_not_sent() {
+    // Two quotation marks belong to the JSON text.
+    let limit = 64 * 1024 - 2;
+    let (_, sent) = reports(limit, |_, _| json(200, ACCEPTED)).await;
+    assert!(sent[0].1.contains("succeeded"));
+    let (processed, sent) = reports(limit + 1, |_, _| json(200, ACCEPTED)).await;
+    assert_eq!(processed, Processed::Reported { accepted: true });
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].1.contains(r#""class":"permanent""#),
+        "{}",
+        sent[0].1
+    );
+    assert!(sent[0].1.contains("65537 bytes; the limit is 65536"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_that_a_proxy_refuses_is_a_permanent_failure() {
+    let (processed, sent) = reports(20_000, |_, bytes| match bytes {
+        10_000.. => json(413, "<html>413 Request Entity Too Large</html>"),
+        _ => json(200, ACCEPTED),
+    })
+    .await;
+    assert_eq!(processed, Processed::Reported { accepted: true });
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent[1].1.contains(r#""class":"permanent""#),
+        "{}",
+        sent[1].1
+    );
+}
+
 /// Counts the requests of ten minutes to an engine that never waits.
 fn overloaded(body: &'static str) -> (Client<Fake>, Arc<AtomicU32>) {
     let count = Arc::new(AtomicU32::new(0));
