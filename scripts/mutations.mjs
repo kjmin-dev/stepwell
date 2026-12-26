@@ -21,6 +21,8 @@ const errors = [
   ["ignore the incarnation in the pool", pool, "Some(known) if known.incarnation > sender => return,", ""],
   ["forget that a graph waits after a retry", `${graph}/machine.rs`, "row.ready_at.get_or_insert(now);\n        let pool = row.pool_id.clone();\n        self.touch_now(&pool);", "row.ready_at.get_or_insert(now);"],
   ["count an attempt that nobody started", `${graph}/attempt.rs`, "self.release(&pool, slot, Outcome::Unused);\n            self.become_ready(no);", "self.release(&pool, slot, Outcome::Unused);\n            self.work.task_mut(no).tries += 1;\n            self.become_ready(no);"],
+  ["handle a due task without its attempt", `${graph}/machine.rs`, "&& has_attempt(task))", "&& (true || has_attempt(task)))"],
+  ["cancel a graph after its last task has finished", `${graph}/machine.rs`, "if must_settle {", "if must_settle && false {"],
   ["keep released slots during a recovery", `${graph}/work.rs`, "self.first.push(Change::DeleteAllSlots);", ""],
   ["grant more than the limit", pool, "PoolState::Open => pool.working.saturating_sub(used),", "PoolState::Open => (pool.working + 1).saturating_sub(used),"],
   ["let every new owner go first", pool, "let turn = row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);", "let turn = -row.next_turn;\n                row.next_turn += 1;\n                self.rows.turns.insert(owner, turn);"],
