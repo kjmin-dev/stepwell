@@ -2,16 +2,17 @@
 
 This project follows [semantic versioning](https://semver.org). [ROADMAP.md](ROADMAP.md#versions-before-10) describes what can change before 1.0.
 
-## Unreleased
+## 0.2.0
 
 The databases get a new version of the schema. The server and the Worker migrate SQLite on their own. With PostgreSQL or MySQL, run `stepwell-server migrate` before the new version starts. An engine of version 0.1.0 can still use the databases afterwards, but it ignores rates and delays, so use them only when all instances have the new version.
 
 - Tasks can start some time after their dependencies have finished
 - Pools can have a rate, a limit for the number of attempts that are granted in a period
-- A graph whose database does not answer no longer collects the slots of a pool
+- A graph whose database does not answer no longer collects the slots of a pool, and on a server with SQLite, a busy or damaged graph no longer delays the others
 - Attempts and jobs at other services survive when the engine was away for longer than their lease
 - After a failure of the database, events are pushed again within a second instead of a minute, and pools and graphs continue sooner as well
 - The SDK keeps a finished result for an hour while the engine is away, and tries to start an attempt for 45 seconds
+- Saving a checkpoint and reading inputs continue within seconds after a short outage. Before, a handler could wait up to 30 seconds longer and reach its time limit
 - Large requests share 256 MiB of memory, so a burst of them cannot end the server
 - `stepwell-server migrate` does not hold up running servers while it waits for a backup
 - A server with many finished graphs needs less memory and fewer open files

@@ -191,10 +191,10 @@ Both addresses are `127.0.0.1` by default, which cannot be reached from outside 
 
 ```sh
 mkdir stepwell && cd stepwell
-docker run --rm --user "$(id -u)" -v "$PWD:/data" ghcr.io/kjmin-dev/stepwell:v0.1.0 \
+docker run --rm --user "$(id -u)" -v "$PWD:/data" ghcr.io/kjmin-dev/stepwell:v0.2.0 \
   init --listen 0.0.0.0:7400 --admin-listen 0.0.0.0:7401
 docker run -d --name stepwell --user "$(id -u)" -v "$PWD:/data" \
-  -p 7400:7400 --stop-timeout 45 ghcr.io/kjmin-dev/stepwell:v0.1.0
+  -p 7400:7400 --stop-timeout 45 ghcr.io/kjmin-dev/stepwell:v0.2.0
 ```
 
 Do not publish port 7401 to the internet, because health checks and metrics have no authentication. The server does not terminate TLS, so put a proxy in front of port 7400 if requests come from another network.
