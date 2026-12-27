@@ -4,7 +4,7 @@
 
 stepwell is a small, durable task-graph engine in Rust that runs as a separate service. It is named after the stepped wells built to hold water through the dry season.
 
-> **Status: 0.1.0, the first release.** Everything below works and is tested, but nobody has used it in production yet. Until 1.0, a minor release can change the protocol, the SDK, and stored data. [ROADMAP.md](ROADMAP.md) lists what is left.
+> **Status: 0.2.0, an early release.** Everything below works and is tested, but nobody has used it in production yet. Until 1.0, a minor release can change the protocol, the SDK, and stored data. [ROADMAP.md](ROADMAP.md) lists what is left.
 
 stepwell is made for workloads that fan out into many slow, rate-limited, or unreliable calls:
 

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "examples/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT"
@@ -31,13 +31,13 @@ rustls-native-certs = "0.8"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.145", features = ["raw_value"] }
 sha2 = "0.11"
-stepwell = { path = "crates/stepwell", version = "0.1.0", default-features = false }
-stepwell-core = { path = "crates/stepwell-core", version = "0.1.0" }
-stepwell-host = { path = "crates/stepwell-host", version = "0.1.0" }
-stepwell-protocol = { path = "crates/stepwell-protocol", version = "0.1.0" }
-stepwell-shared = { path = "crates/stepwell-shared", version = "0.1.0" }
+stepwell = { path = "crates/stepwell", version = "0.2.0", default-features = false }
+stepwell-core = { path = "crates/stepwell-core", version = "0.2.0" }
+stepwell-host = { path = "crates/stepwell-host", version = "0.2.0" }
+stepwell-protocol = { path = "crates/stepwell-protocol", version = "0.2.0" }
+stepwell-shared = { path = "crates/stepwell-shared", version = "0.2.0" }
 stepwell-sim = { path = "crates/stepwell-sim" }
-stepwell-sqlite = { path = "crates/stepwell-sqlite", version = "0.1.0" }
+stepwell-sqlite = { path = "crates/stepwell-sqlite", version = "0.2.0" }
 tokio = "1.55"
 tokio-postgres = "0.7.19"
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }

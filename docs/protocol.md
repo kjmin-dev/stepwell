@@ -560,7 +560,7 @@ Pools cannot be deleted. A pool with capacity 0 grants no slots, and its tasks w
 `GET /v1/info` works with any scope:
 
 ```json
-{ "engine": "0.1.0", "host": "server", "protocols": ["v1"], "features": ["pool_rate", "task_delay"] }
+{ "engine": "0.2.0", "host": "server", "protocols": ["v1"], "features": ["pool_rate", "task_delay"] }
 ```
 
 `features` lists protocol additions that are not present in every release that serves `/v1`:
