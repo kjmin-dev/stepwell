@@ -166,19 +166,21 @@ Reference hardware for the standalone server and for each database is 4 virtual 
 
 ### Results
 
-These results do not come from the reference hardware. They were measured on 2026-12-26 with version 0.1.0 on a laptop with an Apple M1 (8 cores), where one server, the database, and the benchmark ran next to other programs. Expect differences of up to a factor of two between runs. On macOS, SQLite and PostgreSQL do not wait until the drive has emptied its own cache, so commits are faster than on a server with the same settings.
+These results do not come from the reference hardware. Version 0.2.0 was measured on 2026-12-27 on a laptop with an Apple M1 (8 cores), where one server, the database, and the benchmark ran next to other programs. Every value is the median of three runs, and of nine for the last two lines with MySQL. Expect differences of up to a factor of two between runs. On macOS, SQLite and PostgreSQL do not wait until the drive has emptied its own cache, so commits are faster than on a server with the same settings.
 
 | Scenario | SQLite | PostgreSQL 19 | MySQL 9.7 |
 |---|---|---|---|
-| Submitting a graph with 20,000 tasks | 0.21 s | 0.40 s | 1.45 s |
-| Amending one task in that graph | 0.15 s | 0.11 s | 0.09 s |
-| Tasks per second, one graph and one pool | 6,300 | 1,387 | 579 |
-| Tasks per second, 50 graphs and 10 pools | 6,178 | 2,379 | 1,243 |
-| Tasks per second, 1,000 graphs and one pool | 3,744 | 2,788 | 1,299 |
-| From the end of a task to the start of the next one, median | 1.4 ms | 3.3 ms | 7.0 ms |
-| The same, 99th percentile | 4.3 ms | 8.4 ms | 28.4 ms |
+| Submitting a graph with 20,000 tasks | 0.12 s | 0.26 s | 0.50 s |
+| Amending one task in that graph | 0.04 s | 0.06 s | 0.06 s |
+| Tasks per second, one graph and one pool | 17,848 | 5,097 | 2,496 |
+| Tasks per second, 50 graphs and 10 pools | 9,201 | 4,239 | 2,323 |
+| Tasks per second, 1,000 graphs and one pool | 9,215 | 3,559 | 1,614 |
+| From the end of a task to the start of the next one, median | 0.5 ms | 4.0 ms | 6.3 ms |
+| The same, 99th percentile | 0.9 ms | 6.4 ms | 17.4 ms |
 
-Each scenario ran 10,000 tasks. After all of them, the server used 430 MB of memory with SQLite, most of it for 1,000 open databases, and less than 120 MB with a shared database. With 1,000 graphs, the rate stays above half of that of a single graph.
+Each scenario ran 10,000 tasks. With 1,000 graphs, the rate stays above half of that of a single graph. After all of them, the server used about 540 MB of memory with SQLite, most of it for 1,000 open databases, which is slightly more than the goal. It gave this back within 25 seconds, except for 27 MB, because the graphs had settled. With a shared database, it used less than 150 MB.
+
+Version 0.1.0 reached about the same numbers on the same day. The differences between the versions were smaller than those between the runs. The higher numbers of this table compared with the one of 0.1.0 come from a benchmark that no longer waits between its questions, and from a computer that was less busy.
 
 On the local Workers runtime, one graph reached 67 to 150 tasks per second. Results from a Cloudflare account do not exist yet.
 
