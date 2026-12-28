@@ -316,6 +316,11 @@ impl Files {
         } else if is_new {
             // A refused submission leaves nothing behind.
             self.remove_if_empty(id, &mut database)?;
+            if let Some(database) = &*database {
+                // The statements that create the tables and their first rows are rarely needed
+                // again, but they take a third of the memory of all statements.
+                database.flush_prepared_statement_cache();
+            }
         }
         result.map(Some)
     }
@@ -512,7 +517,7 @@ impl Files {
             } else if !slot.is_resting.swap(true, Ordering::Relaxed)
                 && let Some(database) = &*lock(&slot.database)
             {
-                // Half of the memory belongs to compiled statements, and most of the rest to pages.
+                // More than half of the memory belongs to compiled statements and pages.
                 database.flush_prepared_statement_cache();
                 let _ = database.execute_batch("PRAGMA shrink_memory");
             }
@@ -730,6 +735,7 @@ impl Files {
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::StatementStatus;
     use stepwell_core::graph::{Event, Submission, TaskSpec};
 
     use super::*;
@@ -786,6 +792,34 @@ mod tests {
         submit(&files, &settled, 0).await;
         files.wake(settled.clone()).await.unwrap();
         assert!(is_open(&settled));
+        files.close();
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// How often a database has read the version of its schema with the statement in its cache.
+    fn cached_runs(files: &Files, id: &UnitId) -> i32 {
+        let slot = lock(&files.open)[id].clone();
+        let database = lock(&slot.database);
+        let sql = "SELECT schema_version, compatible_from FROM meta";
+        let statement = database.as_ref().unwrap().prepare_cached(sql).unwrap();
+        statement.get_status(StatementStatus::Run)
+    }
+
+    #[tokio::test]
+    async fn a_new_database_forgets_the_statements_that_created_it() {
+        let directory =
+            std::env::temp_dir().join(format!("stepwell-statements-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let id = UnitId::graph(name("n"), name("g"));
+        let files = Files::open(&directory, 8).unwrap();
+        submit(&files, &id, 1).await;
+        assert_eq!(cached_runs(&files, &id), 0);
+        files.close();
+        drop(files);
+        // A database that exists already keeps its statements after a transaction.
+        let files = Files::open(&directory, 8).unwrap();
+        submit(&files, &id, 1).await;
+        assert_eq!(cached_runs(&files, &id), 1);
         files.close();
         let _ = fs::remove_dir_all(&directory);
     }

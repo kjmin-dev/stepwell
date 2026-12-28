@@ -2,6 +2,10 @@
 
 This project follows [semantic versioning](https://semver.org). [ROADMAP.md](ROADMAP.md#versions-before-10) describes what can change before 1.0.
 
+## Unreleased
+
+- A server with SQLite needs about 15% less memory while many graphs are active
+
 ## 0.2.0
 
 The databases get a new version of the schema. The server and the Worker migrate SQLite on their own. With PostgreSQL or MySQL, run `stepwell-server migrate` before the new version starts. An engine of version 0.1.0 can still use the databases afterwards, but it ignores rates and delays, so use them only when all instances have the new version.

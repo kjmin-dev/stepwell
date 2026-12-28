@@ -91,7 +91,7 @@ Rules for changes:
 - **Every statement is constant.** Only the macro `statements!` creates one, so no text is put together at run time. If a condition is optional, there are two statements. Text for MySQL is the exception: the server writes values into it, because MySQL [accepts several statements only as text](storage-shared.md#round-trips).
 - **A column is entered in `tables` once**, in the same change as the schemas. A test compares the entries with every database.
 - **A value of another type is an error.** Reading never treats it as `NULL`, and writing has no such case, because the types of a column and of its values are the same entry.
-- **SQLite compiles a statement once for each connection.** It would compile it again for every new value of `LIMIT ?1`, and of some comparisons with integers. A `+` before the parameter, as in `LIMIT +?1`, prevents that. A test finds statements that need it.
+- **SQLite compiles a statement once for each connection,** or again after the server has [freed it](server.md#with-sqlite). It would also compile it again for every new value of `LIMIT ?1`, and of some comparisons with integers. A `+` before the parameter, as in `LIMIT +?1`, prevents that. A test finds statements that need it.
 - Migrations and the checks at the start of the server run once and are not in the list.
 
 ### Tests for every database
