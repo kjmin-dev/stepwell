@@ -180,6 +180,8 @@ These results do not come from the reference hardware. Version 0.2.0 was measure
 
 Each scenario ran 10,000 tasks. With 1,000 graphs, the rate stays above half of that of a single graph. After all of them, the server used about 540 MB of memory with SQLite, most of it for 1,000 open databases, which is slightly more than the goal. It gave this back within 25 seconds, except for 27 MB, because the graphs had settled. With a shared database, it used less than 150 MB.
 
+After 0.2.0, new databases began to [free the statements that created them](server.md#with-sqlite). On 2026-12-28, the server needed 446 MB after the same scenarios with this change, which is less than the goal, and 529 MB without it. Both are the median of three runs and include memory that macOS had compressed. The number of tasks per second did not change measurably.
+
 Version 0.1.0 reached about the same numbers on the same day. The differences between the versions were smaller than those between the runs. The higher numbers of this table compared with the one of 0.1.0 come from a benchmark that no longer waits between its questions, and from a computer that was less busy.
 
 On the local Workers runtime, one graph reached 67 to 150 tasks per second. Results from a Cloudflare account do not exist yet.
